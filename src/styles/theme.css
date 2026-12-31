@@ -10,7 +10,15 @@
   --hover: rgba(0, 0, 0, 0.06);
   --accent: #0067c0;
   --accent-soft: rgba(0, 103, 192, 0.16);
+  --ok-fg: #107c10;
+  --ok-bg: rgba(16, 124, 16, 0.14);
+  --warn-fg: #b45309;
+  --warn-bg: rgba(245, 158, 11, 0.16);
   --danger: #c42b1c;
+  --danger-bg: rgba(196, 43, 28, 0.1);
+  --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.45);
+  --scrollbar: rgba(0, 0, 0, 0.22);
+  --scrollbar-hover: rgba(0, 0, 0, 0.36);
   --shadow: 0 2px 4px rgba(0, 0, 0, 0.04), 0 8px 24px rgba(0, 0, 0, 0.14);
   --radius: 8px;
   --radius-sm: 4px;
@@ -38,7 +46,15 @@
     --hover: rgba(255, 255, 255, 0.08);
     --accent: #4cc2ff;
     --accent-soft: rgba(76, 194, 255, 0.18);
+    --ok-fg: #4ade80;
+    --ok-bg: rgba(74, 222, 128, 0.16);
+    --warn-fg: #fbbf24;
+    --warn-bg: rgba(251, 191, 36, 0.18);
     --danger: #ff99a4;
+    --danger-bg: rgba(255, 153, 164, 0.14);
+    --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    --scrollbar: rgba(255, 255, 255, 0.2);
+    --scrollbar-hover: rgba(255, 255, 255, 0.34);
     --shadow: 0 2px 6px rgba(0, 0, 0, 0.35), 0 12px 32px rgba(0, 0, 0, 0.45);
     --mask: rgba(0, 0, 0, 0.55);
     --selection: #4cc2ff;
@@ -57,7 +73,15 @@
   --hover: rgba(255, 255, 255, 0.08);
   --accent: #4cc2ff;
   --accent-soft: rgba(76, 194, 255, 0.18);
+  --ok-fg: #4ade80;
+  --ok-bg: rgba(74, 222, 128, 0.16);
+  --warn-fg: #fbbf24;
+  --warn-bg: rgba(251, 191, 36, 0.18);
   --danger: #ff99a4;
+  --danger-bg: rgba(255, 153, 164, 0.14);
+  --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --scrollbar: rgba(255, 255, 255, 0.2);
+  --scrollbar-hover: rgba(255, 255, 255, 0.34);
   --shadow: 0 2px 6px rgba(0, 0, 0, 0.35), 0 12px 32px rgba(0, 0, 0, 0.45);
   --mask: rgba(0, 0, 0, 0.55);
   --selection: #4cc2ff;
@@ -79,20 +103,48 @@ body {
   letter-spacing: 0.01em;
 }
 
-button, input, textarea {
+button, input, textarea, select {
   font: inherit;
   color: inherit;
+}
+
+select option {
+  background: var(--bg-solid);
+  color: var(--fg);
 }
 
 button {
   cursor: pointer;
 }
 
+button:disabled {
+  cursor: default;
+}
+
 button:focus-visible,
 input:focus-visible,
-textarea:focus-visible {
+textarea:focus-visible,
+select:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-hover);
 }
 
 .glass {
@@ -100,7 +152,7 @@ textarea:focus-visible {
   backdrop-filter: var(--glass);
   -webkit-backdrop-filter: var(--glass);
   border: 1px solid var(--stroke);
-  box-shadow: var(--shadow);
+  box-shadow: var(--glass-highlight), var(--shadow);
   border-radius: var(--radius);
 }
 

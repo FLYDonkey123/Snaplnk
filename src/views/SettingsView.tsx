@@ -541,11 +541,32 @@ export function SettingsView() {
           <span>快捷键与通用</span>
         </button>
         <div className="settings-nav-foot">
-          {isTauri() ? '系统凭据库加密保护' : '浏览器预览模式'}
+          <div>SnapInk（瞬墨）v0.1.0 · MIT</div>
+          <div>{isTauri() ? '系统凭据库加密保护' : '浏览器预览模式'}</div>
         </div>
       </aside>
 
       <main className="settings-main">
+        {shortcutConflict && (
+          <div className="settings-section" style={{ marginBottom: 14 }}>
+            <div className="alert-banner" role="alert">
+              <span className="alert-banner-main">
+                <ToolIcon name="alert" />
+                <span>{shortcutConflict}</span>
+              </span>
+              <span className="alert-banner-actions">
+                {tab !== 'general' && (
+                  <button type="button" className="btn" onClick={() => setTab('general')}>
+                    前往修改快捷键
+                  </button>
+                )}
+                <button type="button" className="btn ghost" onClick={() => setShortcutConflict(null)}>
+                  忽略
+                </button>
+              </span>
+            </div>
+          </div>
+        )}
         {tab === 'models' ? (
           <div className="settings-section">
             <div className="section-head">
@@ -855,12 +876,17 @@ export function SettingsView() {
                         </span>
                       )}
                       {testResult.status === 'error' && (
-                        <span className="badge error">
+                        <span className="badge error" title="请检查 Base URL（远程需 HTTPS）、Model 名称与 API Key">
                           <ToolIcon name="alert" />
                           <span>{testResult.message}</span>
                         </span>
                       )}
                     </div>
+                    {testResult.status === 'error' && (
+                      <span className="field-hint">
+                        排查建议：确认 Base URL 可访问（远程服务需 HTTPS）、Model 名称正确，且已填写有效 API Key。
+                      </span>
+                    )}
                   </div>
                 )}
               </div>
@@ -880,13 +906,6 @@ export function SettingsView() {
                 <h3 className="card-title">全局快捷键</h3>
                 <span className="field-hint">点击「修改」后按下新组合键，按 Esc 取消录入</span>
               </div>
-
-              {shortcutConflict && (
-                <div className="alert-banner" role="alert">
-                  <ToolIcon name="alert" />
-                  <span>{shortcutConflict}</span>
-                </div>
-              )}
 
               <div className="shortcut-list">
                 {ACTION_META.map(({ action, label, defaultAccelerator }) => {
@@ -1089,6 +1108,19 @@ export function SettingsView() {
                   </button>
                 )}
               </div>
+            </section>
+
+            <section className="settings-card glass" aria-label="关于瞬墨">
+              <div className="about-meta-row">
+                <div className="about-title">
+                  <span>SnapInk（瞬墨）v0.1.0</span>
+                  <span className="badge accent">MIT 开源许可</span>
+                </div>
+                <span className="field-hint">Tauri 2 · React 19 · 本地离线 PP-OCRv4</span>
+              </div>
+              <p className="card-desc">
+                开源轻量级桌面效率工具，集成截屏贴图、Epic Pen 实时屏幕批注、离线 OCR 识字与流式 AI 翻译。所有 API Key 仅加密写入系统凭据库，离线 OCR 全程本地推理且空闲自动释放内存。
+              </p>
             </section>
           </div>
         )}

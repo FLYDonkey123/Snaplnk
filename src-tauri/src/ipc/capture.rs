@@ -32,12 +32,16 @@ pub fn start(app: &AppHandle, input: CaptureStart) -> Reply<Frame> {
     let state = app.state::<Capture>();
     let mut active = state.0.try_lock().map_err(|_| busy())?;
     let window = app.get_webview_window("capture").ok_or_else(missing)?;
-    if let Some(session) = active.as_mut() {
-        session.ready.mode = input.mode;
-        present(&window, &session.ready)?;
-        return Ok(session.ready.frame.clone());
-    }
     let native = Native(app.clone());
+    // A repeated shortcut may follow a dock/DPI change. Never capture our old overlay.
+    if active.is_some() {
+        window.hide().map_err(failure)?;
+        if let Some(previous) = active.take() {
+            app.state::<FrameStore>()
+                .remove(&previous.ready.frame.frame_id);
+        }
+        native.flush_desktop().map_err(failure)?;
+    }
     let monitors = native.displays().map_err(failure)?;
     let pixels = match input.monitor_id {
         Some(id) => {

@@ -290,17 +290,17 @@
 }
 
 .badge.ok {
-  background: rgba(16, 124, 16, 0.14);
-  color: #16a34a;
+  background: var(--ok-bg);
+  color: var(--ok-fg);
 }
 
 .badge.warn {
-  background: rgba(245, 158, 11, 0.16);
-  color: #d97706;
+  background: var(--warn-bg);
+  color: var(--warn-fg);
 }
 
 .badge.error {
-  background: rgba(196, 43, 28, 0.14);
+  background: var(--danger-bg);
   color: var(--danger);
 }
 
@@ -339,6 +339,10 @@
 
 .btn:hover:not(:disabled) {
   background: var(--hover);
+}
+
+.btn:active:not(:disabled) {
+  transform: translateY(0.5px);
 }
 
 .btn:disabled {
@@ -491,13 +495,46 @@
 .alert-banner {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
-  padding: 8px 12px;
+  padding: 9px 12px;
   border-radius: var(--radius);
-  border: 1px solid rgba(196, 43, 28, 0.28);
-  background: rgba(196, 43, 28, 0.1);
+  border: 1px solid rgba(196, 43, 28, 0.3);
+  background: var(--danger-bg);
   color: var(--danger);
   font-size: 12px;
+}
+
+.alert-banner-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.alert-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.about-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.about-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 600;
 }
 
 @media (max-width: 720px) {

@@ -3,7 +3,7 @@ import { type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import { languageLabel } from '../engine/translateSession'
 import type { StreamChunk, TextTranslation } from '../types/ipc'
-import { call, isTauri } from './client'
+import { isTauri } from './client'
 
 export const TRANSLATION_CHUNK_EVENT = 'translation:chunk'
 

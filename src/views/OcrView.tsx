@@ -743,9 +743,21 @@ export function OcrView() {
     }
   }
 
+  function openSettingsGuide() {
+    if (!isTauri()) {
+      location.hash = '#settings'
+      return
+    }
+    notify('请从系统托盘打开「设置」→「大模型引擎」配置模型与 API Key')
+  }
+
   const showModelGuide =
     (tab === 'ocr' || engineTrack === 'ocr_llm') &&
     (modelMissingError || isModelMissing(modelInfo.state) || modelInfo.state === 'downloading')
+
+  const errorNeedsModelConfig = Boolean(
+    errorMessage && /api\s*key|密钥|凭据|未配置|unauthorized|401|403|视觉大模型|文本翻译模型|provider|网络|连接|超时/i.test(errorMessage),
+  )
 
   const scaleX = imageSize.width > 0 && displaySize.width > 0 ? displaySize.width / imageSize.width : 1
   const scaleY = imageSize.height > 0 && displaySize.height > 0 ? displaySize.height / imageSize.height : 1
@@ -959,8 +971,36 @@ export function OcrView() {
       <main className="ocr-main">
         {errorMessage && (
           <div className="alert-banner" role="alert">
-            <ToolIcon name="alert" />
-            <span>{errorMessage}</span>
+            <span className="alert-banner-main">
+              <ToolIcon name="alert" />
+              <span>{errorMessage}</span>
+            </span>
+            <span className="alert-banner-actions">
+              {errorNeedsModelConfig && (
+                <button type="button" className="btn" onClick={openSettingsGuide}>
+                  <ToolIcon name="settings" />
+                  <span>配置模型与 API Key</span>
+                </button>
+              )}
+              {tab === 'translate' && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    setErrorMessage(null)
+                    setTab('ocr')
+                    setEngineTrack('ocr_llm')
+                    void executePipeline({ tab: 'ocr', track: 'ocr_llm' })
+                  }}
+                >
+                  <ToolIcon name="ocr" />
+                  <span>切到离线识字</span>
+                </button>
+              )}
+              <button type="button" className="btn ghost" onClick={() => void executePipeline()}>
+                重试
+              </button>
+            </span>
           </div>
         )}
 

@@ -19,6 +19,22 @@
     "icon": [
       "icons/icon.ico",
       "icons/icon.png"
-    ]
+    ],
+    "targets": [
+      "nsis"
+    ],
+    "publisher": "SnapInk contributors",
+    "shortDescription": "Screen capture, annotation, OCR and translation",
+    "license": "MIT",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "SimpChinese",
+          "English"
+        ],
+        "displayLanguageSelector": true
+      }
+    }
   }
 }

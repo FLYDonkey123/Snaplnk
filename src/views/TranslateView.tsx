@@ -289,7 +289,7 @@ export function TranslateView() {
     stream.error &&
       (stream.errorCode === 'unauthorized' ||
         stream.errorCode === 'notFound' ||
-        /api\s*key|密钥|凭据|未配置|provider/i.test(stream.error)),
+        /api\s*key|密钥|凭据|未配置|provider|401|403|网络|连接|超时/i.test(stream.error)),
   )
 
   return (
@@ -420,10 +420,14 @@ export function TranslateView() {
                   </div>
                   <div>{stream.error}</div>
                   {needsConfigHint && (
-                    <div>
+                    <div className="action-row">
                       <button type="button" className="btn" onClick={openSettingsGuide}>
                         <ToolIcon name="settings" />
                         <span>前往设置配置模型与 API Key</span>
+                      </button>
+                      <button type="button" className="btn ghost" onClick={() => void handleTranslate()}>
+                        <ToolIcon name="refresh" />
+                        <span>重试</span>
                       </button>
                     </div>
                   )}

@@ -2,6 +2,7 @@ use crate::ipc::types::{Frame, FrameFormat, Rect};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tauri::http::{Request, Response};
 
@@ -11,10 +12,11 @@ struct Entry {
     bytes: Arc<Vec<u8>>,
     live: bool,
     ink: bool,
+    touched: Instant,
 }
 
-#[derive(Default)]
-pub struct FrameStore(Mutex<VecDeque<Entry>>);
+#[derive(Clone, Default)]
+pub struct FrameStore(Arc<Mutex<VecDeque<Entry>>>);
 
 impl FrameStore {
     pub fn insert(
@@ -44,9 +46,12 @@ impl FrameStore {
         self.0
             .lock()
             .ok()?
-            .iter()
+            .iter_mut()
             .find(|e| e.meta.frame_id == id)
-            .map(|e| (e.meta.clone(), e.bytes.clone()))
+            .map(|e| {
+                e.touched = Instant::now();
+                (e.meta.clone(), e.bytes.clone())
+            })
     }
 
     fn put(
@@ -93,8 +98,18 @@ impl FrameStore {
             bytes: Arc::new(bytes),
             live,
             ink,
+            touched: Instant::now(),
         });
         Ok(meta)
+    }
+
+    pub(crate) fn release_idle(&self, now: Instant) {
+        if let Ok(mut entries) = self.0.lock() {
+            entries.retain(|entry| {
+                entry.live
+                    || now.saturating_duration_since(entry.touched) < Duration::from_secs(300)
+            });
+        }
     }
 
     pub fn remove(&self, id: &str) {
@@ -218,5 +233,18 @@ mod tests {
             assert!(store.insert(rect(), FrameFormat::Rgba, vec![0; 4]).is_ok())
         }
         assert_eq!(store.respond(&request(&first.frame_id)).status(), 404);
+    }
+    #[test]
+    fn idle_sweep_only_releases_unowned_frames() {
+        let store = FrameStore::default();
+        let png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let live = store.live_png(rect(), png.clone()).unwrap();
+        let temp = store.ink_png(rect(), png).unwrap();
+        let now = Instant::now();
+        store.release_idle(now + Duration::from_secs(299));
+        assert!(store.is_ink(&temp.frame_id));
+        store.release_idle(now + Duration::from_secs(300));
+        assert!(store.get(&temp.frame_id).is_none());
+        assert!(store.get(&live.frame_id).is_some());
     }
 }

@@ -8,7 +8,38 @@ mod llm;
 mod ocr;
 use tauri::{menu::MenuBuilder, tray::TrayIconBuilder, Manager};
 
+fn install_panic_log(dir: std::path::PathBuf) {
+    // Never format PanicHookInfo, its payload or a backtrace.
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        let Some(site) = info.location() else { return };
+        let file = std::path::Path::new(site.file())
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            if let Ok(mut log) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("panic.log"))
+            {
+                let _ = writeln!(
+                    log,
+                    "{} {}:{}:{}",
+                    env!("CARGO_PKG_VERSION"),
+                    file,
+                    site.line(),
+                    site.column()
+                );
+            }
+        }
+    }));
+}
+
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    if let Ok(dir) = app.path().app_log_dir() {
+        install_panic_log(dir);
+    }
     let history = tauri::menu::Submenu::with_id(app, "pin-history-menu", "贴图历史", true)?;
     let menu = MenuBuilder::new(app)
         .text("capture", "截屏")
@@ -37,11 +68,13 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     windows::prewarm(app.handle())?;
     let models = app.state::<std::sync::Arc<ocr::Models>>();
     let weak = std::sync::Arc::downgrade(&models);
+    let frames = app.state::<frames::FrameStore>().inner().clone();
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             let Some(models) = weak.upgrade() else { break };
             models.release_idle();
+            frames.release_idle(std::time::Instant::now());
         }
     });
     Ok(())
