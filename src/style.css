@@ -1,13 +1,4 @@
-body {
-  margin: 0;
-  display: grid;
-  min-height: 100vh;
-  place-items: center;
-  font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
-  color: #183044;
-  background: linear-gradient(125deg, #eef8ff, #f6f5ff);
-}
-main { text-align: center }
-small { color: #155e88 }
-h1 { margin: .4em 0 }
-p { color: #526679; margin: 0 }
+@import "./styles/theme.css";
+@import "./styles/toolbar.css";
+@import "./styles/capture.css";
+@import "./styles/pin.css";

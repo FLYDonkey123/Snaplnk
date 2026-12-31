@@ -4,6 +4,7 @@
   "windows": [
     "capture",
     "pin",
+    "pin-*",
     "annotation",
     "annotation-toolbar",
     "translate",
@@ -12,6 +13,8 @@
   ],
   "permissions": [
     "core:event:allow-listen",
-    "core:event:allow-unlisten"
+    "core:event:allow-unlisten",
+    "core:window:allow-start-dragging",
+    "core:window:allow-scale-factor"
   ]
 }

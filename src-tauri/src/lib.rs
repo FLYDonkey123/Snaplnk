@@ -8,9 +8,11 @@ use tauri::{menu::MenuBuilder, tray::TrayIconBuilder, Emitter, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let history = tauri::menu::Submenu::with_id(app, "pin-history-menu", "贴图历史", true)?;
     let menu = MenuBuilder::new(app)
         .text("capture", "截屏")
         .text("pin", "贴图")
+        .item(&history)
         .text("annotation", "屏幕批注")
         .text("translate", "截屏翻译")
         .text("ocr", "截屏识字")
@@ -19,6 +21,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .text("settings", "设置")
         .text("quit", "退出")
         .build()?;
+    app.manage(history);
     TrayIconBuilder::new()
         .menu(&menu)
         .tooltip("瞬墨 · SnapInk")
@@ -68,11 +71,23 @@ pub fn run() {
         )
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(frames::FrameStore::default())
+        .manage(ipc::capture::Capture::default())
+        .manage(ipc::pins::Pins::default())
         .register_uri_scheme_protocol("snapink", |ctx, req| {
             ctx.app_handle().state::<frames::FrameStore>().respond(&req)
         })
         .invoke_handler(tauri::generate_handler![
             ipc::capture_get_monitors,
+            ipc::capture::capture_start,
+            ipc::capture::capture_detect_windows,
+            ipc::capture::capture_save_clipboard,
+            ipc::capture::capture_save_file,
+            ipc::capture::capture_close,
+            ipc::pins::pin_create,
+            ipc::pins::pin_set_opacity,
+            ipc::pins::pin_set_click_through,
+            ipc::pins::pin_close,
+            ipc::pins::pin_toggle_all,
             ipc::autostart_set,
             ipc::secret_set,
             ipc::secret_has

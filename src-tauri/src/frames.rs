@@ -1,11 +1,15 @@
 use crate::ipc::types::{Frame, FrameFormat, Rect};
-use std::{collections::VecDeque, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
 use tauri::http::{Request, Response};
 
 const LIMIT: usize = 128 * 1024 * 1024;
 struct Entry {
     meta: Frame,
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
+    live: bool,
 }
 
 #[derive(Default)]
@@ -17,6 +21,30 @@ impl FrameStore {
         bounds: Rect,
         format: FrameFormat,
         bytes: Vec<u8>,
+    ) -> Result<Frame, &'static str> {
+        self.put(bounds, format, bytes, false)
+    }
+
+    /// A visible pin or current capture must never silently lose its backing frame.
+    pub fn live_png(&self, bounds: Rect, bytes: Vec<u8>) -> Result<Frame, &'static str> {
+        self.put(bounds, FrameFormat::Png, bytes, true)
+    }
+
+    pub fn get(&self, id: &str) -> Option<(Frame, Arc<Vec<u8>>)> {
+        self.0
+            .lock()
+            .ok()?
+            .iter()
+            .find(|e| e.meta.frame_id == id)
+            .map(|e| (e.meta.clone(), e.bytes.clone()))
+    }
+
+    fn put(
+        &self,
+        bounds: Rect,
+        format: FrameFormat,
+        bytes: Vec<u8>,
+        live: bool,
     ) -> Result<Frame, &'static str> {
         if bounds.width == 0 || bounds.height == 0 || bytes.is_empty() || bytes.len() > LIMIT {
             return Err("invalid frame size");
@@ -43,11 +71,16 @@ impl FrameStore {
         while entries.len() >= 16
             || entries.iter().map(|e| e.bytes.len()).sum::<usize>() + bytes.len() > LIMIT
         {
-            entries.pop_front();
+            let index = entries
+                .iter()
+                .position(|e| !e.live)
+                .ok_or("live frame capacity reached")?;
+            entries.remove(index);
         }
         entries.push_back(Entry {
             meta: meta.clone(),
-            bytes,
+            bytes: Arc::new(bytes),
+            live,
         });
         Ok(meta)
     }
@@ -77,21 +110,16 @@ impl FrameStore {
             return response.status(405).body(vec![]).unwrap();
         }
         if uri.host() == Some("frame") && uri.query().is_none() {
-            if let Ok(entries) = self.0.lock() {
-                if let Some(e) = entries
-                    .iter()
-                    .find(|e| Some(e.meta.frame_id.as_str()) == uri.path().strip_prefix('/'))
-                {
-                    let mime = match e.meta.format {
-                        FrameFormat::Rgba => "application/octet-stream",
-                        FrameFormat::Png => "image/png",
-                        FrameFormat::Bmp => "image/bmp",
-                    };
-                    return response
-                        .header("Content-Type", mime)
-                        .body(e.bytes.clone())
-                        .unwrap();
-                }
+            if let Some((meta, bytes)) = uri.path().strip_prefix('/').and_then(|id| self.get(id)) {
+                let mime = match meta.format {
+                    FrameFormat::Rgba => "application/octet-stream",
+                    FrameFormat::Png => "image/png",
+                    FrameFormat::Bmp => "image/bmp",
+                };
+                return response
+                    .header("Content-Type", mime)
+                    .body(bytes.as_ref().clone())
+                    .unwrap();
             }
         }
         response.status(404).body(vec![]).unwrap()
@@ -141,6 +169,20 @@ mod tests {
             assert_eq!(response.headers()["Content-Type"], mime);
             assert_eq!(response.body(), &bytes);
         }
+    }
+    #[test]
+    fn live_frames_require_explicit_release() {
+        let store = FrameStore::default();
+        let make = || store.live_png(rect(), b"\x89PNG\r\n\x1a\n".to_vec());
+        let first = make().unwrap();
+        for _ in 1..16 {
+            make().unwrap();
+        }
+        assert!(make().is_err());
+        assert!(store.get(&first.frame_id).is_some());
+        store.remove(&first.frame_id);
+        assert!(store.get(&first.frame_id).is_none());
+        assert!(make().is_ok());
     }
     #[test]
     fn oldest_is_evicted() {

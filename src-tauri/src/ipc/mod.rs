@@ -1,3 +1,6 @@
+pub mod capture;
+mod images;
+pub mod pins;
 pub mod types;
 use crate::platform::{Native, ScreenCapturer, SecretStore};
 use tauri::AppHandle;

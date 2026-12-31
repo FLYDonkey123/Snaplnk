@@ -11,12 +11,37 @@ mod macos;
 pub use macos::Native;
 
 pub type Result<T> = std::result::Result<T, String>;
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Display {
+    #[serde(flatten)]
+    pub monitor: Monitor,
+    pub work_area: Rect,
+}
+pub fn byte_len(bounds: &Rect) -> Result<usize> {
+    let n = u64::from(bounds.width) * u64::from(bounds.height);
+    if n == 0 || n > 64 * 1024 * 1024 {
+        return Err("image exceeds 64 megapixels or is empty".into());
+    }
+    Ok(n as usize * 4)
+}
+pub trait Clipboard {
+    fn read_image(&self) -> Result<Option<Pixels>> {
+        Err("image clipboard unsupported".into())
+    }
+    fn write_image(&self, _image: Pixels) -> Result<()> {
+        Err("image clipboard unsupported".into())
+    }
+}
 pub struct Pixels {
     pub bounds: Rect,
     pub rgba: Vec<u8>,
 }
 
 pub trait ScreenCapturer {
+    fn displays(&self) -> Result<Vec<Display>> {
+        Err("display enumeration unsupported".into())
+    }
     fn monitors(&self) -> Result<Vec<Monitor>> {
         Err("monitor enumeration unsupported".into())
     }
@@ -63,11 +88,20 @@ pub trait WindowDetector {
 }
 
 pub trait OverlayController {
+    fn place_physical(&self, _w: &WebviewWindow, _bounds: &Rect) -> Result<()> {
+        Err("physical window positioning unsupported".into())
+    }
+    fn hide_overlay(&self, w: &WebviewWindow) -> Result<()> {
+        w.hide().map_err(|e| e.to_string())
+    }
     fn set_topmost(&self, w: &WebviewWindow, on: bool) -> tauri::Result<()> {
         w.set_always_on_top(on)
     }
-    fn set_click_through(&self, w: &WebviewWindow, on: bool) -> tauri::Result<()> {
-        w.set_ignore_cursor_events(on)
+    fn set_click_through(&self, w: &WebviewWindow, on: bool) -> Result<()> {
+        w.set_ignore_cursor_events(on).map_err(|e| e.to_string())
+    }
+    fn set_opacity(&self, _w: &WebviewWindow, _opacity: f64) -> Result<()> {
+        Err("window opacity unsupported".into())
     }
     fn skip_taskbar(&self, w: &WebviewWindow, on: bool) -> tauri::Result<()> {
         w.set_skip_taskbar(on)
@@ -98,7 +132,7 @@ mod tests {
                     id: x.to_string(),
                     name: String::new(),
                     primary: x == 0,
-                    scale_factor: 1.5,
+                    scale_factor: if x == 0 { 1.5 } else { 1.25 },
                     bounds: Rect {
                         x,
                         y,

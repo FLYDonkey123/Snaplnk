@@ -1,0 +1,156 @@
+.capture-root {
+  position: fixed;
+  inset: 0;
+  cursor: crosshair;
+  user-select: none;
+  touch-action: none;
+  overflow: hidden;
+}
+
+.capture-base {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.capture-mask {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.snap-box,
+.selection-ring,
+.size-tag {
+  position: absolute;
+  pointer-events: none;
+}
+
+.snap-box {
+  border: 1.5px solid var(--selection);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
+  z-index: 2;
+}
+
+.selection-ring {
+  z-index: 4;
+  cursor: move;
+  pointer-events: auto;
+}
+
+.selection-box {
+  position: absolute;
+  inset: 12px;
+  box-shadow: 0 0 0 1.5px var(--selection);
+  cursor: crosshair;
+}
+
+.vector-stage,
+.vector-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.vector-canvas { display: block; }
+
+.handle {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  background: #fff;
+  border: 1.5px solid var(--selection);
+  border-radius: 1px;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  z-index: 2;
+}
+
+.size-tag {
+  z-index: 5;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--selection);
+  color: #fff;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.capture-hint {
+  position: absolute;
+  left: 50%;
+  bottom: 28px;
+  transform: translateX(-50%);
+  z-index: 3;
+  padding: 6px 10px;
+  color: var(--fg);
+  pointer-events: none;
+  font-size: 12px;
+}
+
+.capture-status {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  font-size: 14px;
+  pointer-events: none;
+}
+
+.vector-text {
+  position: absolute;
+  z-index: 3;
+  min-width: 80px;
+  min-height: 28px;
+  margin: 0;
+  padding: 2px 4px;
+  border: 1px solid var(--accent);
+  border-radius: 2px;
+  background: rgba(0, 0, 0, 0.35);
+  resize: none;
+  line-height: 1.25;
+}
+
+.loupe {
+  position: fixed;
+  z-index: 25;
+  width: 168px;
+  padding: 6px;
+  pointer-events: none;
+}
+
+.loupe canvas {
+  display: block;
+  width: 154px;
+  height: 154px;
+  border-radius: 4px;
+  background: #111;
+}
+
+.loupe-label {
+  margin-top: 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--fg);
+}
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  z-index: 40;
+  padding: 8px 12px;
+  color: var(--fg);
+  font-size: 12px;
+  pointer-events: none;
+}

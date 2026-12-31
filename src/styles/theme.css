@@ -1,0 +1,144 @@
+:root {
+  color-scheme: light;
+  --fg: #1a1a1a;
+  --muted: #5d5d5d;
+  --bg: rgba(255, 255, 255, 0.72);
+  --bg-solid: #f3f3f3;
+  --app-bg: #f5f6f8;
+  --stroke: rgba(0, 0, 0, 0.08);
+  --stroke-strong: rgba(0, 0, 0, 0.14);
+  --hover: rgba(0, 0, 0, 0.06);
+  --accent: #0067c0;
+  --accent-soft: rgba(0, 103, 192, 0.16);
+  --danger: #c42b1c;
+  --shadow: 0 2px 4px rgba(0, 0, 0, 0.04), 0 8px 24px rgba(0, 0, 0, 0.14);
+  --radius: 8px;
+  --radius-sm: 4px;
+  --font: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --mono: "Cascadia Mono", "Cascadia Code", Consolas, monospace;
+  --glass: blur(20px) saturate(180%);
+  --mask: rgba(0, 0, 0, 0.45);
+  --selection: #0067c0;
+}
+
+:root.theme-light {
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(.theme-light) {
+    color-scheme: dark;
+    --fg: #f3f3f3;
+    --muted: #adadad;
+    --bg: rgba(32, 32, 32, 0.72);
+    --bg-solid: #202020;
+    --app-bg: #1c1c1c;
+    --stroke: rgba(255, 255, 255, 0.1);
+    --stroke-strong: rgba(255, 255, 255, 0.16);
+    --hover: rgba(255, 255, 255, 0.08);
+    --accent: #4cc2ff;
+    --accent-soft: rgba(76, 194, 255, 0.18);
+    --danger: #ff99a4;
+    --shadow: 0 2px 6px rgba(0, 0, 0, 0.35), 0 12px 32px rgba(0, 0, 0, 0.45);
+    --mask: rgba(0, 0, 0, 0.55);
+    --selection: #4cc2ff;
+  }
+}
+
+:root.theme-dark {
+  color-scheme: dark;
+  --fg: #f3f3f3;
+  --muted: #adadad;
+  --bg: rgba(32, 32, 32, 0.72);
+  --bg-solid: #202020;
+  --app-bg: #1c1c1c;
+  --stroke: rgba(255, 255, 255, 0.1);
+  --stroke-strong: rgba(255, 255, 255, 0.16);
+  --hover: rgba(255, 255, 255, 0.08);
+  --accent: #4cc2ff;
+  --accent-soft: rgba(76, 194, 255, 0.18);
+  --danger: #ff99a4;
+  --shadow: 0 2px 6px rgba(0, 0, 0, 0.35), 0 12px 32px rgba(0, 0, 0, 0.45);
+  --mask: rgba(0, 0, 0, 0.55);
+  --selection: #4cc2ff;
+}
+
+* { box-sizing: border-box; }
+
+html, body, #root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  font-family: var(--font);
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--fg);
+  background: var(--app-bg);
+  letter-spacing: 0.01em;
+}
+
+button, input, textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.glass {
+  background: var(--bg);
+  backdrop-filter: var(--glass);
+  -webkit-backdrop-filter: var(--glass);
+  border: 1px solid var(--stroke);
+  box-shadow: var(--shadow);
+  border-radius: var(--radius);
+}
+
+html[data-route="capture"],
+html[data-route="capture"] body,
+html[data-route="capture"] #root,
+html[data-route="pin"],
+html[data-route="pin"] body,
+html[data-route="pin"] #root {
+  background: transparent;
+  overflow: hidden;
+}
+
+.placeholder {
+  min-height: 100%;
+  display: grid;
+  place-items: center;
+  padding: 32px;
+}
+
+.placeholder-card {
+  width: min(420px, 100%);
+  padding: 28px 32px;
+  text-align: center;
+}
+
+.placeholder-card small {
+  color: var(--accent);
+  letter-spacing: 0.08em;
+}
+
+.placeholder-card h1 {
+  margin: 8px 0 6px;
+  font-size: 28px;
+  font-weight: 600;
+}
+
+.placeholder-card p {
+  margin: 0;
+  color: var(--muted);
+}

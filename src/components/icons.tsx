@@ -1,0 +1,32 @@
+import type { ReactNode } from 'react'
+
+function Glyph({ children }: { children: ReactNode }) {
+  return (
+    <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {children}
+    </svg>
+  )
+}
+
+export function ToolIcon({ name }: { name: string }) {
+  if (name === 'rect') return <Glyph><rect x="2.5" y="3.5" width="11" height="9" rx="1" /></Glyph>
+  if (name === 'ellipse') return <Glyph><ellipse cx="8" cy="8" rx="5.5" ry="4" /></Glyph>
+  if (name === 'line') return <Glyph><line x1="3" y1="13" x2="13" y2="3" /></Glyph>
+  if (name === 'arrow') return <Glyph><line x1="3" y1="13" x2="12" y2="4" /><polyline points="7,4 12,4 12,9" /></Glyph>
+  if (name === 'pen') return <Glyph><path d="M3 13c2-1 3-4 4-6s3-3 6-4" /><path d="M3 13c.4.8 1.2 1.2 2 .8" /></Glyph>
+  if (name === 'highlighter') return <Glyph><path d="M3 12.5 10 4.5l2 2-7 8z" fill="currentColor" stroke="none" opacity=".35" /><path d="M3 12.5 10 4.5l2 2-7 8z" /></Glyph>
+  if (name === 'text') return <Glyph><path d="M4 3.5h8M8 3.5v9" /></Glyph>
+  if (name === 'mosaic') return <Glyph><rect x="2.5" y="2.5" width="4.5" height="4.5" fill="currentColor" stroke="none" /><rect x="9" y="2.5" width="4.5" height="4.5" /><rect x="2.5" y="9" width="4.5" height="4.5" /><rect x="9" y="9" width="4.5" height="4.5" fill="currentColor" stroke="none" /></Glyph>
+  if (name === 'step') return <Glyph><circle cx="8" cy="8" r="5.5" /><path d="M8 5.2v3.2l2 1.4" /></Glyph>
+  if (name === 'eraser') return <Glyph><path d="M6 13h7" /><path d="m9.2 3.2 3.6 3.6-4.8 4.8H4.6L3 10.2z" /></Glyph>
+  if (name === 'undo') return <Glyph><path d="M6 4H3v3" /><path d="M3.5 7A5 5 0 1 1 4 11" /></Glyph>
+  if (name === 'redo') return <Glyph><path d="M10 4h3v3" /><path d="M12.5 7A5 5 0 1 0 12 11" /></Glyph>
+  if (name === 'ocr') return <Glyph><path d="M3 6V3h3M10 3h3v3M13 10v3h-3M6 13H3v-3" /><path d="M5 8h6" /></Glyph>
+  if (name === 'translate') return <Glyph><path d="M3 4h6M6 4c0 3-2 5-4 6" /><path d="M5 7h3" /><path d="M9 13l2-6 2 6M9.6 11.2h2.8" /></Glyph>
+  if (name === 'pin') return <Glyph><path d="M8 2.5 10 6l3 .4-2.4 2.1.7 3.2L8 10.2 4.7 11.7l.7-3.2L3 6.4 6 6z" /><path d="M8 10.2V14" /></Glyph>
+  if (name === 'save') return <Glyph><path d="M3 2.5h8l2 2V13.5H3z" /><path d="M5 2.5v4h5" /><path d="M5 13.5v-3h6v3" /></Glyph>
+  if (name === 'copy') return <Glyph><rect x="5" y="5" width="8" height="8" rx="1" /><path d="M3 11V3.5h7.5" /></Glyph>
+  if (name === 'close') return <Glyph><path d="M4 4l8 8M12 4 4 12" /></Glyph>
+  if (name === 'through') return <Glyph><path d="M3 8h4" /><path d="M8 5.5 10.5 8 8 10.5" /><path d="M2 2l12 12" /></Glyph>
+  return null
+}
