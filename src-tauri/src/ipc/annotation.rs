@@ -207,14 +207,30 @@ fn hide(app: &AppHandle, session: &mut Session) -> Reply<()> {
     let changed = session.state.mode != AnnotationMode::Draw;
     session.state = AnnotationState::default();
     session.previous = 0;
+    crate::windows::hidden(app, BOARD);
     broadcast(app, &session.state, changed)?;
     result
 }
-pub fn stop(app: &AppHandle) -> Reply<()> {
+// Both windows share one lifetime. Never wait on the UI thread for an
+// activation which may itself be waiting for a native window operation.
+pub(crate) fn destroy_idle(app: &AppHandle, ticket: u64) {
+    let controller = app.state::<Controller>();
+    let Ok(session) = controller.0.try_lock() else {
+        return;
+    };
+    if session.state.active {
+        return;
+    }
+    crate::windows::destroy_hidden(app, BOARD, ticket, &[TOOLS, BOARD]);
+}
+pub fn stop(app: &AppHandle, label: &str, generation: u64) -> Reply<()> {
     let Some(controller) = app.try_state::<Controller>() else {
         return Ok(());
     };
     let mut session = controller.0.lock().map_err(|_| busy())?;
+    if crate::windows::instance(app, label) != Some(generation) {
+        return Ok(());
+    }
     hide(app, &mut session)
 }
 
@@ -227,6 +243,9 @@ pub fn toggle(app: &AppHandle) -> Reply<bool> {
         return Ok(false);
     }
     let native = Native(app.clone());
+    if !crate::windows::before_open(app, BOARD) {
+        return Err(busy());
+    }
     session.previous = native.foreground();
     let board = obtain(app, BOARD).map_err(failure)?;
     let tools = obtain(app, TOOLS).map_err(failure)?;
@@ -310,7 +329,9 @@ fn canvas_action(state: &AnnotationState, event: Value) -> Value {
 
 #[tauri::command]
 pub async fn annotation_toggle(app: AppHandle) -> Reply<bool> {
-    toggle(&app)
+    tauri::async_runtime::spawn_blocking(move || toggle(&app))
+        .await
+        .map_err(failure)?
 }
 #[tauri::command]
 pub async fn annotation_get_state(app: AppHandle) -> Reply<AnnotationState> {
@@ -423,6 +444,8 @@ pub(crate) fn exercise(app: &AppHandle) -> Reply<()> {
     use serde_json::json;
     use std::time::Duration;
     use tauri::Listener;
+    assert!(app.get_webview_window(BOARD).is_none() && app.get_webview_window(TOOLS).is_none());
+    assert!(toggle(app)?);
     let board = window(app, BOARD)?;
     let tools = window(app, TOOLS)?;
     let native = Native(app.clone());
@@ -434,7 +457,6 @@ pub(crate) fn exercise(app: &AppHandle) -> Reply<()> {
             let _ = tx.send((label.clone(), e.payload().to_owned()));
         });
     }
-    assert!(toggle(app)?);
     assert!(board.is_visible().map_err(failure)? && tools.is_visible().map_err(failure)?);
     native.verify_annotation_style(&board, &tools, false);
     let undo = json!({"type":"undo"});

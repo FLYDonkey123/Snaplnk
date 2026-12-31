@@ -4,8 +4,13 @@ import {
   DEFAULT_CONFIG,
   DEFAULT_SETTINGS,
   extractOrigin,
+  getTraditionalPreset,
   isThemeMode,
+  isTraditionalEngineId,
   mergeShortcutsWithDefaults,
+  mergeTraditionalEngines,
+  sanitizeActiveTranslator,
+  traditionalSecretId,
   type AppConfig,
   type AppSettings,
   type ProbeInput,
@@ -37,31 +42,74 @@ function writeJson(key: string, value: unknown): void {
 }
 
 function previewSecretKey(providerId: string): string {
+  if (providerId.startsWith('translator:')) return providerId
   const config = readJson<AppConfig>(PREVIEW_CONFIG_KEY, DEFAULT_CONFIG)
   const found = config.providers.find((item) => item.id === providerId)
   const origin = extractOrigin(found?.baseUrl) ?? 'unknown'
   return `${providerId}@${origin}`
 }
 
+function normalizeConfig(raw: Partial<AppConfig> | null | undefined): AppConfig {
+  const providers = Array.isArray(raw?.providers) && raw.providers.length > 0
+    ? raw.providers
+    : structuredClone(DEFAULT_CONFIG.providers)
+  const engines = mergeTraditionalEngines(raw?.engines)
+  const activeTranslator =
+    raw?.activeTranslator &&
+    (raw.activeTranslator.kind === 'llm' || raw.activeTranslator.kind === 'traditional') &&
+    typeof raw.activeTranslator.id === 'string' &&
+    raw.activeTranslator.id.trim()
+      ? { kind: raw.activeTranslator.kind, id: raw.activeTranslator.id }
+      : null
+
+  return {
+    providers,
+    activeId: raw?.activeId ?? providers[0]?.id ?? null,
+    targetLanguage: raw?.targetLanguage || DEFAULT_CONFIG.targetLanguage,
+    visionId: raw?.visionId ?? null,
+    systemPrompt: raw?.systemPrompt ?? '',
+    engines,
+    activeTranslator,
+  }
+}
+
 export async function getConfig(): Promise<AppConfig> {
   if (!isTauri()) {
-    return readJson<AppConfig>(PREVIEW_CONFIG_KEY, DEFAULT_CONFIG)
+    return normalizeConfig(readJson<AppConfig>(PREVIEW_CONFIG_KEY, DEFAULT_CONFIG))
   }
-  return await invoke<AppConfig>('config_get')
+  const raw = await invoke<Partial<AppConfig>>('config_get')
+  return normalizeConfig(raw)
 }
 
 export async function saveConfig(config: AppConfig): Promise<void> {
+  const engines = mergeTraditionalEngines(config.engines).map((item) => ({
+    id: item.id,
+    kind: item.kind,
+    enabled: Boolean(item.enabled),
+    appId: item.appId?.trim() ? item.appId.trim() : null,
+    region: item.region?.trim() ? item.region.trim() : null,
+    customEndpoint: item.customEndpoint?.trim() ? item.customEndpoint.trim() : null,
+  }))
+  const providers = config.providers.map((item) => ({
+    id: item.id,
+    baseUrl: item.baseUrl.trim(),
+    model: item.model.trim(),
+    visionModel: item.visionModel?.trim() ? item.visionModel.trim() : null,
+  }))
+  const activeTranslator = sanitizeActiveTranslator({
+    providers,
+    activeId: config.activeId ?? null,
+    engines,
+    activeTranslator: config.activeTranslator ?? null,
+  })
   const payload: AppConfig = {
-    providers: config.providers.map((item) => ({
-      id: item.id,
-      baseUrl: item.baseUrl.trim(),
-      model: item.model.trim(),
-      visionModel: item.visionModel?.trim() ? item.visionModel.trim() : null,
-    })),
+    providers,
     activeId: config.activeId ?? null,
     targetLanguage: config.targetLanguage,
     visionId: config.visionId ?? null,
     systemPrompt: config.systemPrompt ?? '',
+    engines,
+    activeTranslator,
   }
   if (!isTauri()) {
     writeJson(PREVIEW_CONFIG_KEY, payload)
@@ -99,20 +147,47 @@ export async function deleteSecret(providerId: string): Promise<void> {
 }
 
 export async function testLlmConnection(probe: ProbeInput): Promise<number> {
-  const payload: ProbeInput = { providerId: probe.providerId }
+  const targetId = (probe.engineId ?? probe.providerId ?? '').trim()
+  const payload: ProbeInput = {}
+  if (probe.providerId !== undefined && probe.providerId.trim()) payload.providerId = probe.providerId.trim()
+  if (probe.engineId !== undefined && probe.engineId.trim()) payload.engineId = probe.engineId.trim()
   if (probe.baseUrl !== undefined) payload.baseUrl = probe.baseUrl.trim()
   if (probe.model !== undefined) payload.model = probe.model.trim()
   if (probe.apiKey !== undefined && probe.apiKey.trim()) payload.apiKey = probe.apiKey.trim()
+  if (probe.appId !== undefined && probe.appId.trim()) payload.appId = probe.appId.trim()
+  if (probe.region !== undefined && probe.region.trim()) payload.region = probe.region.trim()
+  if (probe.customEndpoint !== undefined && probe.customEndpoint.trim()) {
+    payload.customEndpoint = probe.customEndpoint.trim()
+  }
 
   if (!isTauri()) {
-    const config = readJson<AppConfig>(PREVIEW_CONFIG_KEY, DEFAULT_CONFIG)
-    const saved = config.providers.find((item) => item.id === probe.providerId)
+    const config = normalizeConfig(readJson<AppConfig>(PREVIEW_CONFIG_KEY, DEFAULT_CONFIG))
+    if (isTraditionalEngineId(targetId)) {
+      const preset = getTraditionalPreset(targetId)
+      const savedEngine = config.engines.find((e) => e.id === targetId)
+      await new Promise((resolve) => window.setTimeout(resolve, preset?.keyless ? 95 : 180))
+      if (preset?.keyless) {
+        return targetId === 'bing' ? 68 : 92
+      }
+      const effectiveAppId = payload.appId || savedEngine?.appId?.trim() || ''
+      if (preset?.requiresAppId && !effectiveAppId) {
+        throw new Error(`请先填写 ${preset.appIdLabel || 'AppID'}`)
+      }
+      const secretId = traditionalSecretId(targetId)
+      const hasKey = Boolean(payload.apiKey) || (secretId ? await hasSecret(secretId) : false)
+      if (!hasKey) {
+        throw new Error(`请先填写 ${preset?.secretLabel || '密钥'}`)
+      }
+      return 118
+    }
+
+    const saved = config.providers.find((item) => item.id === targetId)
     const url = payload.baseUrl || saved?.baseUrl || ''
     const model = payload.model || saved?.model || ''
     if (!url || !model) throw new Error('请填写 Base URL 和 Model')
     const isLocal = url.includes('127.0.0.1') || url.includes('localhost') || url.includes('[::1]')
     const sameOrigin = saved ? extractOrigin(saved.baseUrl) === extractOrigin(url) : false
-    const hasKey = Boolean(payload.apiKey) || (sameOrigin && (await hasSecret(probe.providerId)))
+    const hasKey = Boolean(payload.apiKey) || (sameOrigin && (await hasSecret(targetId)))
     await new Promise((resolve) => window.setTimeout(resolve, 240))
     if (!isLocal && !hasKey) {
       throw new Error('请先配置该服务的 API Key')
@@ -122,22 +197,23 @@ export async function testLlmConnection(probe: ProbeInput): Promise<number> {
   return await invoke<number>('llm_test_connection', { input: payload })
 }
 
+function normalizeSettings(raw: Partial<AppSettings> | null | undefined): AppSettings {
+  return {
+    ...DEFAULT_SETTINGS,
+    ...raw,
+    theme: isThemeMode(raw?.theme) ? raw.theme : 'system',
+    shortcuts: mergeShortcutsWithDefaults(raw?.shortcuts ?? []),
+    onboardingCompleted: typeof raw?.onboardingCompleted === 'boolean' ? raw.onboardingCompleted : false,
+  }
+}
+
 export async function getSettings(): Promise<AppSettings> {
   if (!isTauri()) {
-    const stored = readJson<AppSettings>(PREVIEW_SETTINGS_KEY, DEFAULT_SETTINGS)
-    return {
-      ...DEFAULT_SETTINGS,
-      ...stored,
-      theme: isThemeMode(stored.theme) ? stored.theme : 'system',
-      shortcuts: mergeShortcutsWithDefaults(stored.shortcuts ?? []),
-    }
+    const stored = readJson<Partial<AppSettings>>(PREVIEW_SETTINGS_KEY, DEFAULT_SETTINGS)
+    return normalizeSettings(stored)
   }
-  const result = await invoke<AppSettings>('settings_get')
-  return {
-    ...result,
-    theme: isThemeMode(result.theme) ? result.theme : 'system',
-    shortcuts: mergeShortcutsWithDefaults(result.shortcuts ?? []),
-  }
+  const result = await invoke<Partial<AppSettings>>('settings_get')
+  return normalizeSettings(result)
 }
 
 export async function updateSettings(preferences: SettingsUpdateInput): Promise<AppSettings> {
@@ -145,6 +221,9 @@ export async function updateSettings(preferences: SettingsUpdateInput): Promise<
     language: preferences.language,
     saveDirectory: preferences.saveDirectory,
     ...(preferences.theme ? { theme: preferences.theme } : {}),
+    ...(typeof preferences.onboardingCompleted === 'boolean'
+      ? { onboardingCompleted: preferences.onboardingCompleted }
+      : {}),
   }
   if (!isTauri()) {
     const current = await getSettings()
@@ -153,16 +232,16 @@ export async function updateSettings(preferences: SettingsUpdateInput): Promise<
       language: input.language,
       saveDirectory: input.saveDirectory,
       theme: input.theme ?? current.theme ?? 'system',
+      onboardingCompleted:
+        typeof input.onboardingCompleted === 'boolean'
+          ? input.onboardingCompleted
+          : current.onboardingCompleted,
     }
     writeJson(PREVIEW_SETTINGS_KEY, next)
     return next
   }
-  const result = await invoke<AppSettings>('settings_update', { input })
-  return {
-    ...result,
-    theme: isThemeMode(result.theme) ? result.theme : 'system',
-    shortcuts: mergeShortcutsWithDefaults(result.shortcuts ?? []),
-  }
+  const result = await invoke<Partial<AppSettings>>('settings_update', { input })
+  return normalizeSettings(result)
 }
 
 export async function updateShortcut(shortcut: Shortcut): Promise<void> {
@@ -219,13 +298,9 @@ export function subscribeSettingsEvents(handlers: SettingsEventHandlers): () => 
   }
 
   if (handlers.onSettingsChanged) {
-    attach<AppSettings>('settings:changed', (payload) => {
+    attach<Partial<AppSettings>>('settings:changed', (payload) => {
       if (payload && typeof payload === 'object') {
-        handlers.onSettingsChanged?.({
-          ...payload,
-          theme: isThemeMode(payload.theme) ? payload.theme : 'system',
-          shortcuts: mergeShortcutsWithDefaults(payload.shortcuts ?? []),
-        })
+        handlers.onSettingsChanged?.(normalizeSettings(payload))
       }
     })
   }

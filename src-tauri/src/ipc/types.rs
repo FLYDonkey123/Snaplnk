@@ -176,6 +176,9 @@ pub struct Secret {
 #[serde(rename_all = "camelCase")]
 pub struct TextTranslation {
     pub request_id: String,
+    #[serde(default)]
+    pub engine_id: Option<String>,
+    #[serde(default)]
     pub provider_id: String,
     pub text: String,
     pub target_language: String,
@@ -224,6 +227,8 @@ pub struct Shortcut {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
+    #[serde(default)]
+    pub onboarding_completed: bool,
     pub autostart: bool,
     pub shortcuts: Vec<Shortcut>,
     pub language: String,

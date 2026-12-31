@@ -50,5 +50,10 @@ export function ToolIcon({ name }: { name: string }) {
   if (name === 'refresh') return <Glyph><path d="M13 8a5 5 0 1 1-1.3-3.4" /><path d="M13 2.8v2.6h-2.6" /></Glyph>
   if (name === 'layers') return <Glyph><polygon points="8,2.5 13.5,5.5 8,8.5 2.5,5.5" /><path d="M2.5 8.5 8 11.5l5.5-3" /><path d="M2.5 11 8 14l5.5-3" /></Glyph>
   if (name === 'columns') return <Glyph><rect x="2.2" y="3" width="11.6" height="10" rx="1" /><path d="M8 3v10" /></Glyph>
+  if (name === 'bolt') return <Glyph><path d="M9 2 3.8 9h4.2L7 14l5.2-7H8z" /></Glyph>
+  if (name === 'globe') return <Glyph><circle cx="8" cy="8" r="5.6" /><ellipse cx="8" cy="8" rx="2.5" ry="5.6" /><path d="M2.6 8h10.8" /></Glyph>
+  if (name === 'shield') return <Glyph><path d="M8 2.2 13 4.2v3.6c0 3-2.1 5-5 6-2.9-1-5-3-5-6V4.2z" /><path d="M5.8 8.2 7.3 9.7 10.4 6.5" /></Glyph>
+  if (name === 'chevron-right') return <Glyph><path d="M6 3.5 10.5 8 6 12.5" /></Glyph>
+  if (name === 'chevron-left') return <Glyph><path d="M10 3.5 5.5 8 10 12.5" /></Glyph>
   return null
 }

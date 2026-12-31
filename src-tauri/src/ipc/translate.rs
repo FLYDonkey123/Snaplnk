@@ -1,5 +1,5 @@
 use super::{
-    config::lock,
+    config::{effective_config, lock, saved_key},
     images::{invalid, Reply},
     internal,
     types::*,
@@ -8,15 +8,21 @@ use crate::{
     config::{credential_name, endpoint, valid_id, Store},
     llm::{error, Connection},
     platform::{Native, SecretStore},
+    translators::TranslatorEngine,
 };
 use std::{collections::HashMap, sync::Mutex};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tokio::sync::oneshot;
 
-#[derive(serde::Deserialize)]
+#[derive(Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Probe {
+    #[serde(default)]
     provider_id: String,
+    engine_id: Option<String>,
+    app_id: Option<String>,
+    region: Option<String>,
+    custom_endpoint: Option<String>,
     base_url: Option<String>,
     model: Option<String>,
     api_key: Option<String>,
@@ -68,10 +74,74 @@ fn resolve(app: &AppHandle, input: Probe) -> Reply<(Connection, String)> {
     ))
 }
 
+pub(super) enum Route {
+    Traditional(TranslatorEngine),
+    Llm(Connection, String),
+}
+pub(super) fn route(app: &AppHandle, id: Option<String>) -> Reply<Route> {
+    probe_route(
+        app,
+        Probe {
+            provider_id: id.unwrap_or_default(),
+            ..Default::default()
+        },
+        false,
+    )
+}
+fn probe_route(app: &AppHandle, mut probe: Probe, testing: bool) -> Reply<Route> {
+    let cfg = if probe.engine_id.is_none() && probe.provider_id.is_empty() {
+        effective_config(app)?
+    } else {
+        lock(&app.state::<Store>())?.config.clone()
+    };
+    if let Some(id) = probe.engine_id.take() {
+        probe.provider_id = id;
+    }
+    if probe.provider_id.is_empty() {
+        probe.provider_id = cfg
+            .active_translator
+            .clone()
+            .ok_or_else(|| invalid("请先选择翻译引擎"))?
+            .id;
+    }
+    let id = probe
+        .provider_id
+        .strip_prefix("translator:")
+        .unwrap_or(&probe.provider_id);
+    if let Some(mut engine) = cfg.engine(id).cloned() {
+        if !testing && !engine.enabled {
+            return Err(invalid("翻译引擎未启用"));
+        }
+        if let Some(url) = probe.custom_endpoint.or(probe.base_url) {
+            engine.custom_endpoint = Some(url);
+        }
+        if probe.app_id.is_some() {
+            engine.app_id = probe.app_id;
+        }
+        if probe.region.is_some() {
+            engine.region = probe.region;
+        }
+        let key = match probe.api_key {
+            Some(key) if !key.trim().is_empty() => Some(key),
+            _ if engine.kind.needs_key() => saved_key(app, &engine.accounts().map_err(invalid)?)?,
+            _ => None,
+        };
+        return TranslatorEngine::new(engine, key).map(Route::Traditional);
+    }
+    let (connection, prompt) = resolve(app, probe)?;
+    Ok(Route::Llm(connection, prompt))
+}
+
 #[tauri::command]
 pub async fn llm_test_connection(app: AppHandle, input: Probe) -> Reply<u32> {
-    let (connection, _) = resolve(&app, input)?;
-    connection.test().await
+    match probe_route(&app, input, true)? {
+        Route::Traditional(engine) => {
+            let start = std::time::Instant::now();
+            engine.translate("Hello", "zh-CN").await?;
+            Ok(start.elapsed().as_millis() as u32)
+        }
+        Route::Llm(connection, _) => connection.test().await,
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -159,22 +229,14 @@ pub async fn llm_translate_stream(
     let TextTranslation {
         request_id,
         provider_id,
+        engine_id,
         text,
         target_language,
     } = input.request;
     if !valid_id(&request_id) || text.trim().is_empty() || target_language.trim().is_empty() {
         return Err(invalid("请求 ID、原文和目标语言不能为空"));
     }
-    let (connection, default_prompt) = resolve(
-        &app,
-        Probe {
-            provider_id,
-            base_url: None,
-            model: None,
-            api_key: None,
-        },
-    )?;
-    let prompt = input.system_prompt.unwrap_or(default_prompt);
+    let engine = route(&app, engine_id.or(Some(provider_id)))?;
     let cancel = app.state::<Streams>().start(window.label(), &request_id)?;
     tauri::async_runtime::spawn(async move {
         let jobs = app.state::<Streams>();
@@ -191,12 +253,27 @@ pub async fn llm_translate_stream(
             )
             .map_err(|_| internal("无法发送翻译结果".into()))
         };
-        let translate = connection.translate(&prompt, &target_language, &text, |delta| {
-            if !jobs.running(&request_id) {
-                return Err(cancelled());
+        let translate = async {
+            let push = |delta| {
+                if !jobs.running(&request_id) {
+                    return Err(cancelled());
+                }
+                send(delta, false, None)
+            };
+            match engine {
+                Route::Traditional(e) => push(e.translate(&text, &target_language).await?),
+                Route::Llm(connection, default) => {
+                    connection
+                        .translate(
+                            &input.system_prompt.unwrap_or(default),
+                            &target_language,
+                            &text,
+                            push,
+                        )
+                        .await
+                }
             }
-            send(delta, false, None)
-        });
+        };
         let result = tokio::select! {
             biased;
             _ = cancel => Err(cancelled()),
@@ -215,6 +292,17 @@ pub async fn llm_translate_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn traditional_probe_and_stream_payloads() {
+        let probe: Probe = serde_json::from_value(
+            serde_json::json!({"providerId":"tencent","appId":"id","region":"ap-beijing"}),
+        )
+        .unwrap();
+        assert_eq!(probe.app_id.as_deref(), Some("id"));
+        assert_eq!(probe.region.as_deref(), Some("ap-beijing"));
+        let stream:Translation=serde_json::from_value(serde_json::json!({"requestId":"test","engineId":"bing","text":"Hello","targetLanguage":"zh-CN"})).unwrap();
+        assert_eq!(stream.request.engine_id.as_deref(), Some("bing"));
+    }
     #[test]
     fn cancel_is_scoped_and_replacement_cancels_old_request() {
         let jobs = Streams::default();
@@ -270,7 +358,7 @@ pub(super) fn selected_connection(
             provider_id,
             base_url: Some(provider.provider.base_url.clone()),
             model: Some(model),
-            api_key: None,
+            ..Default::default()
         },
     )
 }

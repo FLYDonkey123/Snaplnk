@@ -1,6 +1,7 @@
 pub mod frames;
 pub mod ipc;
 pub mod platform;
+mod translators;
 mod windows;
 
 mod config;
@@ -66,6 +67,14 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .build(app)?;
     ipc::config::setup(app.handle())?;
     windows::prewarm(app.handle())?;
+    let first = app
+        .state::<config::Store>()
+        .data
+        .lock()
+        .is_ok_and(|d| !d.settings.settings.onboarding_completed);
+    if first {
+        windows::onboarding(app.handle())?;
+    }
     let models = app.state::<std::sync::Arc<ocr::Models>>();
     let weak = std::sync::Arc::downgrade(&models);
     let frames = app.state::<frames::FrameStore>().inner().clone();

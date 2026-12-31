@@ -1,7 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ToolIcon } from '../components/icons'
 import { createId } from '../engine/annotationEngine'
-import { DEFAULT_CONFIG, type AppConfig } from '../engine/configModel'
+import {
+  buildUnifiedTranslatorOptions,
+  decodeTranslatorValue,
+  DEFAULT_ACTIVE_TRANSLATOR,
+  DEFAULT_CONFIG,
+  encodeTranslatorValue,
+  getTranslatorDisplayName,
+  mergeTraditionalEngines,
+  readExtendedMeta,
+  resolveActiveTranslator,
+  TRADITIONAL_ENGINE_PRESETS,
+  type ActiveTranslator,
+  type AppConfig,
+  type ExtendedConfigMeta,
+} from '../engine/configModel'
 import {
   applyOcrDownloadProgress,
   computeOverlayFontSize,
@@ -34,7 +48,7 @@ import {
 } from '../engine/translateSession'
 import { frameUrl } from '../frame'
 import { call, errorText, isTauri } from '../ipc/client'
-import { getConfig } from '../ipc/config'
+import { getConfig, hasSecret, saveConfig } from '../ipc/config'
 import {
   cancelOcrModelDownload,
   getOcrModelStatus,
@@ -170,7 +184,10 @@ function parseVlmStructuredBlocks(raw: unknown, imgWidth: number, imgHeight: num
 
 export function OcrView() {
   const [config, setConfig] = useState<AppConfig>(() => structuredClone(DEFAULT_CONFIG))
-  const [configReady, setConfigReady] = useState(false)
+  const [meta, setMeta] = useState<ExtendedConfigMeta>(() => readExtendedMeta())
+  const [secretStatus, setSecretStatus] = useState<Record<string, boolean>>({})
+  const [translator, setTranslator] = useState<ActiveTranslator>(() => ({ ...DEFAULT_ACTIVE_TRANSLATOR }))
+  const [configState, setConfigState] = useState<'loading' | 'ready' | 'error'>('loading')
   const [session, setSession] = useState<OcrSessionPayload | null>(() => parseInitialSessionFromUrl())
   const [tab, setTab] = useState<OcrTab>(() => parseInitialSessionFromUrl()?.initialTab ?? 'translate')
   const [viewMode, setViewMode] = useState<TranslateViewMode>('overlay')
@@ -206,6 +223,92 @@ export function OcrView() {
   vlmStreamRef.current = vlmStream
   const toastTimerRef = useRef<number | null>(null)
   const autoRunAfterDownloadRef = useRef(false)
+  const configRef = useRef(config)
+  configRef.current = config
+  const configLoadedRef = useRef(false)
+  const translatorRef = useRef<ActiveTranslator | null>(null)
+  const lastDiskActiveKeyRef = useRef<string | null>(null)
+  const configLoadSeqRef = useRef(0)
+  const userSwitchSeqRef = useRef(0)
+  const saveConfigPromiseRef = useRef<Promise<void> | null>(null)
+  const aliveRef = useRef(true)
+
+  function isTranslatorValidIn(candidate: ActiveTranslator, cfg: AppConfig): boolean {
+    if (candidate.kind === 'traditional') {
+      return mergeTraditionalEngines(cfg.engines).some((e) => e.id === candidate.id && e.enabled)
+    }
+    return cfg.providers.some((p) => p.id === candidate.id)
+  }
+
+  async function refreshConfigAndSecrets(options?: { blockPipelineUntilReady?: boolean }): Promise<boolean> {
+    const loadSeq = ++configLoadSeqRef.current
+    const switchSeqAtStart = userSwitchSeqRef.current
+    if (options?.blockPipelineUntilReady) {
+      setConfigState('loading')
+    }
+    if (saveConfigPromiseRef.current) {
+      try {
+        await saveConfigPromiseRef.current
+      } catch {
+        // Ignore save failure before reloading
+      }
+    }
+    try {
+      const loaded = await getConfig()
+      if (!aliveRef.current || loadSeq !== configLoadSeqRef.current) return false
+      const nextMeta = readExtendedMeta()
+      const traditionalSecretIds = TRADITIONAL_ENGINE_PRESETS
+        .map((preset) => preset.secretProviderId)
+        .filter((id): id is string => Boolean(id))
+      const allIds = [...loaded.providers.map((p) => p.id), ...traditionalSecretIds]
+      const entries = await Promise.all(
+        allIds.map(async (id) => {
+          try {
+            return [id, await hasSecret(id)] as const
+          } catch {
+            return [id, false] as const
+          }
+        }),
+      )
+      if (!aliveRef.current || loadSeq !== configLoadSeqRef.current) return false
+      const secrets = Object.fromEntries(entries)
+      const resolved = resolveActiveTranslator(loaded, secrets, nextMeta.providerMeta)
+      const diskKey = loaded.activeTranslator ? encodeTranslatorValue(loaded.activeTranslator) : null
+
+      configLoadedRef.current = true
+      configRef.current = loaded
+      setConfig(loaded)
+      setMeta(nextMeta)
+      setSecretStatus(secrets)
+      setTargetLang(normalizeTargetLanguage(loaded.targetLanguage))
+
+      const diskChanged = lastDiskActiveKeyRef.current !== null && diskKey !== lastDiskActiveKeyRef.current
+      lastDiskActiveKeyRef.current = diskKey
+
+      // Preserve the user's explicit in-window selection when reusing the window unless Settings changed disk config.
+      if (userSwitchSeqRef.current === switchSeqAtStart) {
+        const currentSelected = translatorRef.current
+        const nextTranslator =
+          currentSelected && !diskChanged && isTranslatorValidIn(currentSelected, loaded)
+            ? currentSelected
+            : resolved
+        translatorRef.current = nextTranslator
+        setTranslator(nextTranslator)
+      }
+      setConfigState('ready')
+      return true
+    } catch (error) {
+      if (!aliveRef.current || loadSeq !== configLoadSeqRef.current) return false
+      if (!configLoadedRef.current) {
+        setConfigState('error')
+        setErrorMessage(`读取翻译配置失败：${errorText(error)}`)
+      } else if (options?.blockPipelineUntilReady) {
+        // Keep previously loaded valid config & selected engine if a background refresh fails
+        setConfigState('ready')
+      }
+      return false
+    }
+  }
 
   function notify(message: string) {
     setToast(message)
@@ -218,18 +321,19 @@ export function OcrView() {
 
   useEffect(() => {
     let alive = true
-    void Promise.allSettled([
-      getConfig().then((loaded) => {
-        if (!alive) return
-        setConfig(loaded)
-        setTargetLang(normalizeTargetLanguage(loaded.targetLanguage))
-      }),
-      getOcrModelStatus().then((info) => {
+    aliveRef.current = true
+
+    void refreshConfigAndSecrets({ blockPipelineUntilReady: true })
+    void getOcrModelStatus()
+      .then((info) => {
         if (alive) setModelInfo(info)
-      }),
-    ]).finally(() => {
-      if (alive) setConfigReady(true)
-    })
+      })
+      .catch(() => {})
+
+    const onFocus = () => {
+      void refreshConfigAndSecrets()
+    }
+    window.addEventListener('focus', onFocus)
 
     const applyIncomingSession = (incoming: OcrSessionPayload) => {
       runSeqRef.current += 1
@@ -256,6 +360,7 @@ export function OcrView() {
       setActiveBlockId(null)
       setHoverTip(null)
       setLoading(false)
+      void refreshConfigAndSecrets({ blockPipelineUntilReady: true })
     }
 
     const offSession = subscribeOcrSession((incoming) => {
@@ -317,6 +422,8 @@ export function OcrView() {
 
     return () => {
       alive = false
+      aliveRef.current = false
+      window.removeEventListener('focus', onFocus)
       offSession()
       offProgress()
       offChunks()
@@ -341,7 +448,9 @@ export function OcrView() {
       setImageUrl(null)
       setImageSize({ width: 0, height: 0 })
       setDisplaySize({ width: 0, height: 0 })
-      setErrorMessage(null)
+      if (configLoadedRef.current) {
+        setErrorMessage(null)
+      }
       try {
         let blob: Blob | null = null
         if (isTauri() && current.frameId && current.frameId !== 'demo-ocr') {
@@ -412,10 +521,23 @@ export function OcrView() {
     setOcrEditableText(mergeBlockLines(blocks, smartMerge))
   }, [blocks, smartMerge])
 
-  const textProviderId = useMemo(
-    () => config.activeId ?? config.providers[0]?.id ?? '',
-    [config],
+  const unifiedOptions = useMemo(
+    () => buildUnifiedTranslatorOptions(config, meta.providerMeta, secretStatus),
+    [config, meta.providerMeta, secretStatus],
   )
+  const traditionalOptions = useMemo(
+    () => unifiedOptions.filter((opt) => opt.kind === 'traditional'),
+    [unifiedOptions],
+  )
+  const llmOptions = useMemo(
+    () => unifiedOptions.filter((opt) => opt.kind === 'llm'),
+    [unifiedOptions],
+  )
+  const activeTranslator = useMemo(() => {
+    const encoded = encodeTranslatorValue(translator)
+    if (unifiedOptions.some((opt) => opt.value === encoded)) return translator
+    return resolveActiveTranslator(config, secretStatus, meta.providerMeta)
+  }, [translator, unifiedOptions, config, secretStatus, meta.providerMeta])
   const vlmProviderId = useMemo(
     () => config.visionId ?? config.activeId ?? config.providers[0]?.id ?? '',
     [config],
@@ -425,6 +547,7 @@ export function OcrView() {
     tab?: OcrTab
     track?: OcrEngineTrack
     lang?: TargetLanguageCode
+    translator?: ActiveTranslator
   }) {
     const currentSession = session
     if (!currentSession || imageSize.width <= 0 || imageSize.height <= 0) return
@@ -432,7 +555,15 @@ export function OcrView() {
     const runTab = override?.tab ?? tab
     const runTrack = override?.track ?? engineTrack
     const runLang = override?.lang ?? targetLang
+    const runTranslator = override?.translator ?? translatorRef.current
+    const currentConfig = configRef.current
     const seq = ++runSeqRef.current
+
+    if (runTab === 'translate' && !configLoadedRef.current) {
+      setErrorMessage('翻译配置尚未就绪，请点击重试重新加载配置')
+      setLoading(false)
+      return
+    }
 
     if (vlmStreamRef.current.activeRequestId) {
       const oldId = vlmStreamRef.current.activeRequestId
@@ -551,15 +682,15 @@ export function OcrView() {
         return
       }
 
-      if (!textProviderId) {
-        throw { code: 'notFound', message: '尚未配置文本翻译模型，请前往设置中心配置模型与 API Key' }
+      if (!runTranslator) {
+        throw { code: 'notFound', message: '尚未选择可用的翻译引擎，请重试加载配置或前往设置中心检查' }
       }
 
       const translated = await translateBlocks({
-        providerId: textProviderId,
+        providerId: runTranslator.id,
         blocks: enriched.map((b) => ({ id: b.id, text: b.text })),
         targetLanguage: runLang,
-        systemPrompt: config.systemPrompt,
+        ...(runTranslator.kind === 'llm' ? { systemPrompt: currentConfig.systemPrompt } : {}),
       })
       if (seq !== runSeqRef.current) return
 
@@ -592,12 +723,13 @@ export function OcrView() {
     }
   }
 
-  // Trigger pipeline only after config_get is ready and the current frame canvas has decoded
+  // Trigger pipeline only after config_get succeeded (or on pure OCR tab) and the current frame canvas has decoded
   useEffect(() => {
-    if (!configReady || !imageUrl || imageSize.width <= 0 || imageSize.height <= 0) return
+    if (!imageUrl || imageSize.width <= 0 || imageSize.height <= 0) return
     if (!session || canvasFrameIdRef.current !== session.frameId) return
+    if (tab === 'translate' && configState !== 'ready') return
     void executePipeline()
-  }, [configReady, imageUrl, imageSize.width, imageSize.height, session?.frameId, modelInfo.state === 'ready'])
+  }, [configState, tab, imageUrl, imageSize.width, imageSize.height, session?.frameId, modelInfo.state === 'ready'])
 
   async function handleDownloadModel() {
     autoRunAfterDownloadRef.current = true
@@ -648,6 +780,43 @@ export function OcrView() {
     setTargetLang(nextLang)
     if (tab === 'translate') {
       void executePipeline({ lang: nextLang })
+    }
+  }
+
+  async function handleTranslatorSwitch(next: ActiveTranslator, rerun = true) {
+    userSwitchSeqRef.current += 1
+    translatorRef.current = next
+    setTranslator(next)
+    const currentConfig = configRef.current
+    const nextEngines =
+      next.kind === 'traditional'
+        ? mergeTraditionalEngines(currentConfig.engines).map((item) =>
+            item.id === next.id ? { ...item, enabled: true } : item,
+          )
+        : currentConfig.engines
+    const nextConfig: AppConfig = {
+      ...currentConfig,
+      engines: nextEngines,
+      activeTranslator: next,
+      ...(next.kind === 'llm' ? { activeId: next.id } : {}),
+    }
+    configRef.current = nextConfig
+    setConfig(nextConfig)
+    if (configLoadedRef.current) {
+      const saveTask = saveConfig(nextConfig)
+        .then(() => {
+          lastDiskActiveKeyRef.current = encodeTranslatorValue(next)
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (saveConfigPromiseRef.current === saveTask) {
+            saveConfigPromiseRef.current = null
+          }
+        })
+      saveConfigPromiseRef.current = saveTask
+    }
+    if (rerun && tab === 'translate' && engineTrack === 'ocr_llm' && configLoadedRef.current) {
+      void executePipeline({ translator: next })
     }
   }
 
@@ -748,8 +917,13 @@ export function OcrView() {
       location.hash = '#settings'
       return
     }
-    notify('请从系统托盘打开「设置」→「大模型引擎」配置模型与 API Key')
+    notify('请从系统托盘打开「设置」→「翻译引擎」配置密钥')
   }
+
+  const activeTranslatorDisplay = useMemo(
+    () => getTranslatorDisplayName(activeTranslator, config, meta.providerMeta),
+    [activeTranslator, config, meta.providerMeta],
+  )
 
   const showModelGuide =
     (tab === 'ocr' || engineTrack === 'ocr_llm') &&
@@ -899,7 +1073,7 @@ export function OcrView() {
                   aria-pressed={engineTrack === 'ocr_llm'}
                   onClick={() => handleTrackChange('ocr_llm')}
                 >
-                  <span>离线 OCR + LLM</span>
+                  <span>离线 OCR + 翻译</span>
                 </button>
                 <button
                   type="button"
@@ -909,6 +1083,34 @@ export function OcrView() {
                   <span>视觉模型 VLM</span>
                 </button>
               </div>
+
+              {engineTrack === 'ocr_llm' && (
+                <select
+                  className="model-select"
+                  aria-label="翻译引擎"
+                  title={`当前引擎：${activeTranslatorDisplay.label}（${activeTranslatorDisplay.kindTag}）`}
+                  value={encodeTranslatorValue(activeTranslator)}
+                  onChange={(event) => {
+                    const parsed = decodeTranslatorValue(event.target.value)
+                    if (parsed) void handleTranslatorSwitch(parsed)
+                  }}
+                >
+                  {traditionalOptions.length > 0 && (
+                    <optgroup label="极速机翻">
+                      {traditionalOptions.map((opt) => (
+                        <option key={opt.value} value={opt.value}>{opt.label}</option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {llmOptions.length > 0 && (
+                    <optgroup label="大模型">
+                      {llmOptions.map((opt) => (
+                        <option key={opt.value} value={opt.value}>{opt.label}</option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+              )}
 
               <select
                 className="lang-select"
@@ -976,10 +1178,28 @@ export function OcrView() {
               <span>{errorMessage}</span>
             </span>
             <span className="alert-banner-actions">
+              {errorNeedsModelConfig &&
+                tab === 'translate' &&
+                !(engineTrack === 'ocr_llm' && activeTranslator.kind === 'traditional' && activeTranslator.id === 'bing') && (
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() => {
+                      setErrorMessage(null)
+                      setEngineTrack('ocr_llm')
+                      const bing: ActiveTranslator = { kind: 'traditional', id: 'bing' }
+                      void handleTranslatorSwitch(bing, false)
+                      void executePipeline({ tab: 'translate', track: 'ocr_llm', translator: bing })
+                    }}
+                  >
+                    <ToolIcon name="bolt" />
+                    <span>切至免 Key Bing 翻译</span>
+                  </button>
+                )}
               {errorNeedsModelConfig && (
                 <button type="button" className="btn" onClick={openSettingsGuide}>
                   <ToolIcon name="settings" />
-                  <span>配置模型与 API Key</span>
+                  <span>配置引擎与密钥</span>
                 </button>
               )}
               {tab === 'translate' && (
@@ -997,7 +1217,18 @@ export function OcrView() {
                   <span>切到离线识字</span>
                 </button>
               )}
-              <button type="button" className="btn ghost" onClick={() => void executePipeline()}>
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() => {
+                  if (configState === 'error') {
+                    setErrorMessage(null)
+                    void refreshConfigAndSecrets({ blockPipelineUntilReady: true })
+                    return
+                  }
+                  void executePipeline()
+                }}
+              >
                 重试
               </button>
             </span>
@@ -1012,7 +1243,7 @@ export function OcrView() {
                 <span className="badge accent">离线 OCR 引擎按需下载</span>
                 <h3>本地离线 OCR 模型尚未下载</h3>
                 <p>
-                  首次使用离线识字或「离线 OCR + LLM」双轨翻译前，需下载约 15–20 MB 的本地模型权重。识别完全离线运行，且空闲后自动释放内存。
+                  首次使用离线识字或「离线 OCR + 翻译」双轨翻译前，需下载约 15–20 MB 的本地模型权重。识别完全离线运行，且空闲后自动释放内存。
                 </p>
 
                 {modelInfo.state === 'downloading' ? (

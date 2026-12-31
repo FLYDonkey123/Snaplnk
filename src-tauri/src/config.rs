@@ -1,4 +1,5 @@
 use crate::ipc::types::{Action, Provider, Settings, Shortcut};
+use crate::translators::{presets, TranslatorEngineConfig};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -20,6 +21,10 @@ pub struct Model {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Models {
+    #[serde(default = "presets")]
+    pub engines: Vec<TranslatorEngineConfig>,
+    #[serde(default)]
+    pub active_translator: Option<ActiveTranslator>,
     pub providers: Vec<Model>,
     pub active_id: Option<String>,
     pub target_language: String,
@@ -29,15 +34,53 @@ pub struct Models {
     #[serde(default)]
     pub system_prompt: String,
 }
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TranslatorKind {
+    Llm,
+    Traditional,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ActiveTranslator {
+    pub kind: TranslatorKind,
+    pub id: String,
+}
+impl Default for ActiveTranslator {
+    fn default() -> Self {
+        Self {
+            kind: TranslatorKind::Traditional,
+            id: "bing".into(),
+        }
+    }
+}
 impl Models {
+    pub fn engine(&self, id: &str) -> Option<&TranslatorEngineConfig> {
+        self.engines.iter().find(|e| e.id == id)
+    }
+
     pub fn find(&self, id: &str) -> Option<&Model> {
         self.providers.iter().find(|p| p.provider.id == id)
     }
     pub fn validate(&self) -> Result<(), &'static str> {
         let mut ids = std::collections::HashSet::new();
+        for engine in &self.engines {
+            if !valid_id(&engine.id) || engine.id.contains(':') || !ids.insert(&engine.id) {
+                return Err("翻译引擎 ID 无效或重复");
+            }
+            engine.url(false)?;
+        }
+        if let Some(active) = &self.active_translator {
+            let valid = match active.kind {
+                TranslatorKind::Traditional => self.engine(&active.id).is_some_and(|e| e.enabled),
+                TranslatorKind::Llm => self.find(&active.id).is_some(),
+            };
+            if !valid {
+                return Err("所选翻译引擎不存在或未启用");
+            }
+        }
         for item in &self.providers {
             let p = &item.provider;
-            if !valid_id(&p.id) || !ids.insert(&p.id) {
+            if p.id.starts_with("translator:") || !valid_id(&p.id) || !ids.insert(&p.id) {
                 return Err("提供方 ID 为空、重复或过长");
             }
             endpoint(&p.base_url)?;
@@ -62,8 +105,8 @@ pub fn valid_id(id: &str) -> bool {
 pub fn credential_name(id: &str, url: &reqwest::Url) -> String {
     format!("{}:{}@{}", id.len(), id, url.origin().ascii_serialization())
 }
-pub fn endpoint(url: &str) -> Result<reqwest::Url, &'static str> {
-    let mut u = reqwest::Url::parse(url.trim()).map_err(|_| "服务地址无效")?;
+pub fn service_url(url: &str) -> Result<reqwest::Url, &'static str> {
+    let u = reqwest::Url::parse(url.trim()).map_err(|_| "服务地址无效")?;
     if u.host().is_none()
         || !u.username().is_empty()
         || u.password().is_some()
@@ -78,6 +121,10 @@ pub fn endpoint(url: &str) -> Result<reqwest::Url, &'static str> {
     {
         return Err("远程服务必须使用 HTTPS，本机服务可使用 HTTP");
     }
+    Ok(u)
+}
+pub fn endpoint(url: &str) -> Result<reqwest::Url, &'static str> {
+    let mut u = service_url(url)?;
     let path = u.path().trim_end_matches('/');
     if !path.ends_with("/chat/completions") {
         u.set_path(&format!("{path}/chat/completions"));
@@ -121,6 +168,8 @@ impl Default for Models {
             ("ollama", "http://127.0.0.1:11434/v1", "qwen2.5", None),
         ];
         Self {
+            engines: crate::translators::presets(),
+            active_translator: Some(ActiveTranslator::default()),
             providers: presets
                 .into_iter()
                 .map(|(id, url, model, vision)| Model {
@@ -172,6 +221,7 @@ impl Default for General {
         .collect();
         Self {
             settings: Settings {
+                onboarding_completed: false,
                 autostart: false,
                 shortcuts,
                 language: "zh-CN".into(),
@@ -223,7 +273,12 @@ fn read(path: &Path) -> io::Result<Data> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Data::default()),
         Err(e) => return Err(e),
     };
-    let data: Data = serde_json::from_slice(&bytes)?;
+    let raw: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let legacy = raw["settings"].get("onboardingCompleted").is_none();
+    let mut data: Data = serde_json::from_value(raw)?;
+    if legacy {
+        data.settings.settings.onboarding_completed = true;
+    }
     data.config.validate().map_err(io::Error::other)?;
     Ok(data)
 }
@@ -231,6 +286,34 @@ fn read(path: &Path) -> io::Result<Data> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn onboarding_and_legacy_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let store = Store::open(path.clone());
+        let mut data = store.data.lock().unwrap();
+        assert!(!data.settings.settings.onboarding_completed);
+        assert_eq!(data.config.engines.len(), 6);
+        let active = data.config.active_translator.as_ref().unwrap();
+        assert!(active.kind == TranslatorKind::Traditional && active.id == "bing");
+        let mut next = data.clone();
+        next.settings.settings.onboarding_completed = true;
+        store.commit(&mut data, next).unwrap();
+        assert!(read(&path).unwrap().settings.settings.onboarding_completed);
+        let mut legacy = serde_json::to_value(&*data).unwrap();
+        legacy["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("onboardingCompleted");
+        for field in ["engines", "activeTranslator"] {
+            legacy["config"].as_object_mut().unwrap().remove(field);
+        }
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let old = read(&path).unwrap();
+        assert!(old.settings.settings.onboarding_completed);
+        assert_eq!(old.config.engines.len(), 6);
+        assert_eq!(old.config.active_id.as_deref(), Some("deepseek"));
+    }
     #[test]
     fn presets_and_urls() {
         let m = Models::default();
@@ -267,6 +350,8 @@ mod tests {
         let mut guard = store.data.lock().unwrap();
         store.commit(&mut guard, Data::default()).unwrap();
         let mut json = serde_json::to_value(&*guard).unwrap();
+        json["config"]["engines"][2]["apiKey"] = "sentinel-secret".into();
+        json["config"]["engines"][2]["secretKey"] = "sentinel-secret".into();
         json["config"]["apiKey"] = "sentinel-secret".into();
         json["config"]["providers"][0]["apiKey"] = "sentinel-secret".into();
         json["config"]["targetLanguage"] = "en".into();

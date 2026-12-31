@@ -2,9 +2,17 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { ToolIcon } from '../components/icons'
 import { createId } from '../engine/annotationEngine'
 import {
+  buildUnifiedTranslatorOptions,
+  decodeTranslatorValue,
+  DEFAULT_ACTIVE_TRANSLATOR,
   DEFAULT_CONFIG,
-  inferProviderLabel,
+  encodeTranslatorValue,
+  getTranslatorDisplayName,
+  mergeTraditionalEngines,
   readExtendedMeta,
+  resolveActiveTranslator,
+  TRADITIONAL_ENGINE_PRESETS,
+  type ActiveTranslator,
   type AppConfig,
   type ExtendedConfigMeta,
 } from '../engine/configModel'
@@ -20,7 +28,6 @@ import {
   normalizeTargetLanguage,
   pushTranslationHistory,
   readTranslationHistory,
-  resolveActiveProviderId,
   saveTranslationHistory,
   SOURCE_LANGUAGES,
   swapLanguages,
@@ -30,7 +37,7 @@ import {
   type TargetLanguageCode,
   type TranslationHistoryItem,
 } from '../engine/translateSession'
-import { getConfig, saveConfig } from '../ipc/config'
+import { getConfig, hasSecret, saveConfig } from '../ipc/config'
 import { errorText, isTauri } from '../ipc/client'
 import {
   cancelTranslateStream,
@@ -48,9 +55,10 @@ function formatTime(timestamp: number): string {
 export function TranslateView() {
   const [config, setConfig] = useState<AppConfig>(() => structuredClone(DEFAULT_CONFIG))
   const [meta, setMeta] = useState<ExtendedConfigMeta>(() => readExtendedMeta())
+  const [secretStatus, setSecretStatus] = useState<Record<string, boolean>>({})
   const [sourceLang, setSourceLang] = useState<SourceLanguageCode>('auto')
   const [targetLang, setTargetLang] = useState<TargetLanguageCode>('zh-CN')
-  const [providerId, setProviderId] = useState<string>('')
+  const [translator, setTranslator] = useState<ActiveTranslator>(() => ({ ...DEFAULT_ACTIVE_TRANSLATOR }))
   const [inputText, setInputText] = useState('')
   const [stream, setStream] = useState<StreamState>(createInitialStreamState)
   const [history, setHistory] = useState<TranslationHistoryItem[]>(() => readTranslationHistory())
@@ -59,6 +67,12 @@ export function TranslateView() {
 
   const streamRef = useRef(stream)
   streamRef.current = stream
+  const configRef = useRef(config)
+  configRef.current = config
+  const configLoadedRef = useRef(false)
+  const opSeqRef = useRef(0)
+  const userOverrodeTranslatorRef = useRef(false)
+  const saveConfigPromiseRef = useRef<Promise<void> | null>(null)
   const pendingMetaRef = useRef<{
     requestId: string
     sourceLang: SourceLanguageCode
@@ -68,6 +82,17 @@ export function TranslateView() {
     modelLabel: string
   } | null>(null)
   const toastTimerRef = useRef<number | null>(null)
+
+  function discardInFlightStream(): void {
+    const activeId = streamRef.current.activeRequestId
+    pendingMetaRef.current = null
+    const cancelled = cancelStream(streamRef.current)
+    streamRef.current = cancelled
+    setStream(cancelled)
+    if (activeId) {
+      void cancelTranslateStream(activeId)
+    }
+  }
 
   function notify(message: string) {
     setToast(message)
@@ -81,20 +106,50 @@ export function TranslateView() {
   useEffect(() => {
     let alive = true
     const loadConfig = async () => {
+      const seqAtStart = opSeqRef.current
+      if (saveConfigPromiseRef.current) {
+        try {
+          await saveConfigPromiseRef.current
+        } catch {
+          // Ignore save failure before reloading
+        }
+      }
       try {
         const loaded = await getConfig()
         if (!alive) return
+        const nextMeta = readExtendedMeta()
+        const traditionalSecretIds = TRADITIONAL_ENGINE_PRESETS
+          .map((preset) => preset.secretProviderId)
+          .filter((id): id is string => Boolean(id))
+        const allIds = [...loaded.providers.map((p) => p.id), ...traditionalSecretIds]
+        const secretEntries = await Promise.all(
+          allIds.map(async (id) => {
+            try {
+              return [id, await hasSecret(id)] as const
+            } catch {
+              return [id, false] as const
+            }
+          }),
+        )
+        if (!alive) return
+        const secrets = Object.fromEntries(secretEntries)
+        configLoadedRef.current = true
+        configRef.current = loaded
         setConfig(loaded)
-        setMeta(readExtendedMeta())
+        setMeta(nextMeta)
+        setSecretStatus(secrets)
         setTargetLang(normalizeTargetLanguage(loaded.targetLanguage))
-        setProviderId((prev) => resolveActiveProviderId(loaded.providers, loaded.activeId, prev))
+        if (!userOverrodeTranslatorRef.current && opSeqRef.current === seqAtStart) {
+          setTranslator(resolveActiveTranslator(loaded, secrets, nextMeta.providerMeta))
+        }
       } catch {
-        // Keep defaults
+        // Keep configLoadedRef false on initial failure so we never overwrite disk config with defaults
       }
     }
     void loadConfig()
     const onFocus = () => {
       setMeta(readExtendedMeta())
+      userOverrodeTranslatorRef.current = false
       void loadConfig()
     }
     window.addEventListener('focus', onFocus)
@@ -140,20 +195,68 @@ export function TranslateView() {
     }
   }, [])
 
-  const activeProvider = useMemo(
-    () => config.providers.find((item) => item.id === providerId) ?? config.providers[0] ?? null,
-    [config.providers, providerId],
+  const unifiedOptions = useMemo(
+    () => buildUnifiedTranslatorOptions(config, meta.providerMeta, secretStatus),
+    [config, meta.providerMeta, secretStatus],
   )
 
-  async function handleProviderSwitch(nextId: string) {
-    setProviderId(nextId)
-    const nextConfig: AppConfig = { ...config, activeId: nextId || null }
-    setConfig(nextConfig)
-    try {
-      await saveConfig(nextConfig)
-    } catch {
-      // Non-blocking quick switch
+  const traditionalOptions = useMemo(
+    () => unifiedOptions.filter((opt) => opt.kind === 'traditional'),
+    [unifiedOptions],
+  )
+
+  const llmOptions = useMemo(
+    () => unifiedOptions.filter((opt) => opt.kind === 'llm'),
+    [unifiedOptions],
+  )
+
+  const activeTranslator = useMemo(() => {
+    const encoded = encodeTranslatorValue(translator)
+    if (unifiedOptions.some((opt) => opt.value === encoded)) return translator
+    return resolveActiveTranslator(config, secretStatus, meta.providerMeta)
+  }, [translator, unifiedOptions, config, secretStatus, meta.providerMeta])
+
+  const activeDisplay = useMemo(
+    () => getTranslatorDisplayName(activeTranslator, config, meta.providerMeta),
+    [activeTranslator, config, meta.providerMeta],
+  )
+
+  async function handleTranslatorSwitch(next: ActiveTranslator): Promise<number> {
+    const seq = ++opSeqRef.current
+    userOverrodeTranslatorRef.current = true
+    discardInFlightStream()
+    setTranslator(next)
+
+    const currentConfig = configRef.current
+    const nextEngines =
+      next.kind === 'traditional'
+        ? mergeTraditionalEngines(currentConfig.engines).map((item) =>
+            item.id === next.id ? { ...item, enabled: true } : item,
+          )
+        : currentConfig.engines
+    const nextConfig: AppConfig = {
+      ...currentConfig,
+      engines: nextEngines,
+      activeTranslator: next,
+      ...(next.kind === 'llm' ? { activeId: next.id } : {}),
     }
+    configRef.current = nextConfig
+    setConfig(nextConfig)
+    if (!configLoadedRef.current) {
+      return seq
+    }
+    const saveTask = saveConfig(nextConfig)
+      .catch(() => {
+        // Non-blocking quick switch
+      })
+      .finally(() => {
+        if (saveConfigPromiseRef.current === saveTask) {
+          saveConfigPromiseRef.current = null
+        }
+      })
+    saveConfigPromiseRef.current = saveTask
+    await saveTask
+    return seq
   }
 
   function handleSwapLanguages() {
@@ -162,22 +265,16 @@ export function TranslateView() {
     setTargetLang(swapped.target)
   }
 
-  async function handleTranslate() {
+  async function handleTranslate(overrideTranslator?: ActiveTranslator) {
     const text = inputText.trim()
     if (!text) {
       notify('请输入需要翻译的文本')
       return
     }
-    if (!activeProvider) {
-      setStream({
-        activeRequestId: null,
-        streaming: false,
-        output: '',
-        error: '尚未配置大模型提供方，请先在设置中心添加模型并配置 API Key。',
-        errorCode: 'notFound',
-      })
-      return
-    }
+    opSeqRef.current += 1
+    const targetTranslator = overrideTranslator ?? activeTranslator
+    const currentConfig = configRef.current
+    const display = getTranslatorDisplayName(targetTranslator, currentConfig, meta.providerMeta)
 
     // Rotate activeRequestId synchronously before cancelling the old stream so no
     // stale chunks or late failures from the previous request can bleed into the new run.
@@ -191,8 +288,8 @@ export function TranslateView() {
       sourceLang,
       targetLang,
       sourceText: text,
-      providerId: activeProvider.id,
-      modelLabel: activeProvider.model || inferProviderLabel(activeProvider, meta.providerMeta),
+      providerId: targetTranslator.id,
+      modelLabel: `${display.label}（${display.kindTag}）`,
     }
 
     if (previousRequestId) {
@@ -202,10 +299,10 @@ export function TranslateView() {
     try {
       await startTranslateStream({
         requestId,
-        providerId: activeProvider.id,
+        providerId: targetTranslator.id,
         text,
         targetLanguage: targetLang,
-        systemPrompt: config.systemPrompt,
+        ...(targetTranslator.kind === 'llm' ? { systemPrompt: currentConfig.systemPrompt } : {}),
       })
     } catch (error) {
       if (streamRef.current.activeRequestId !== requestId) return
@@ -224,6 +321,7 @@ export function TranslateView() {
   }
 
   async function handleCancel() {
+    opSeqRef.current += 1
     const activeId = streamRef.current.activeRequestId
     pendingMetaRef.current = null
     const cancelled = cancelStream(streamRef.current)
@@ -260,7 +358,17 @@ export function TranslateView() {
       location.hash = '#settings'
       return
     }
-    notify('请从系统托盘打开「设置」→「大模型引擎」配置 API Key')
+    notify('请从系统托盘打开「设置」→「翻译引擎」配置密钥')
+  }
+
+  async function handleFallbackToBing() {
+    const bing: ActiveTranslator = { kind: 'traditional', id: 'bing' }
+    const seq = await handleTranslatorSwitch(bing)
+    // Abort delayed fallback if the user switched engines or started a newer request during saveConfig
+    if (opSeqRef.current !== seq || streamRef.current.activeRequestId !== null) return
+    if (inputText.trim()) {
+      void handleTranslate(bing)
+    }
   }
 
   function applyHistoryItem(item: TranslationHistoryItem) {
@@ -332,19 +440,27 @@ export function TranslateView() {
         <div className="topbar-right">
           <select
             className="model-select"
-            aria-label="当前文本翻译模型"
-            title="快捷切换文本模型"
-            value={activeProvider?.id ?? ''}
-            onChange={(event) => void handleProviderSwitch(event.target.value)}
+            aria-label="当前翻译引擎"
+            title="一键切换传统极速机翻或大模型引擎"
+            value={encodeTranslatorValue(activeTranslator)}
+            onChange={(event) => {
+              const parsed = decodeTranslatorValue(event.target.value)
+              if (parsed) void handleTranslatorSwitch(parsed)
+            }}
           >
-            {config.providers.length === 0 ? (
-              <option value="">未配置模型</option>
-            ) : (
-              config.providers.map((provider) => (
-                <option key={provider.id} value={provider.id}>
-                  {inferProviderLabel(provider, meta.providerMeta)} · {provider.model}
-                </option>
-              ))
+            {traditionalOptions.length > 0 && (
+              <optgroup label="极速机翻">
+                {traditionalOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
+              </optgroup>
+            )}
+            {llmOptions.length > 0 && (
+              <optgroup label="大模型">
+                {llmOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
+              </optgroup>
             )}
           </select>
 
@@ -421,9 +537,15 @@ export function TranslateView() {
                   <div>{stream.error}</div>
                   {needsConfigHint && (
                     <div className="action-row">
+                      {!(activeTranslator.kind === 'traditional' && activeTranslator.id === 'bing') && (
+                        <button type="button" className="btn primary" onClick={() => void handleFallbackToBing()}>
+                          <ToolIcon name="bolt" />
+                          <span>切至免 Key Bing 翻译</span>
+                        </button>
+                      )}
                       <button type="button" className="btn" onClick={openSettingsGuide}>
                         <ToolIcon name="settings" />
-                        <span>前往设置配置模型与 API Key</span>
+                        <span>前往设置配置密钥</span>
                       </button>
                       <button type="button" className="btn ghost" onClick={() => void handleTranslate()}>
                         <ToolIcon name="refresh" />
@@ -439,23 +561,25 @@ export function TranslateView() {
                 </>
               ) : stream.streaming ? (
                 <span className="translate-placeholder">
-                  正在连接模型并实时生成译文…
+                  正在使用 {activeDisplay.label} 翻译…
                   <span className="stream-caret" aria-hidden="true" />
                 </span>
               ) : (
-                <span className="translate-placeholder">译文将在此实时流式呈现</span>
+                <span className="translate-placeholder">
+                  译文将在此实时呈现（当前：{activeDisplay.label} · {activeDisplay.kindTag}）
+                </span>
               )}
             </div>
 
             <div className="pane-footer">
               <span className="pane-meta">
                 {stream.streaming
-                  ? '流式生成中…'
+                  ? activeTranslator.kind === 'traditional'
+                    ? '极速机翻中…'
+                    : '流式生成中…'
                   : stream.output
                     ? `译文 ${stream.output.length} 字 · ${languageLabel(targetLang)}`
-                    : activeProvider
-                      ? `模型：${activeProvider.model}`
-                      : '未选择模型'}
+                    : `${activeDisplay.kindTag} · ${activeDisplay.label}`}
               </span>
               <div className="pane-actions">
                 {stream.streaming && (

@@ -1,3 +1,8 @@
+import type {
+  BlockTranslationRequest,
+  ConnectionProbe,
+  TextTranslation,
+} from '../types/ipc'
 import {
   AnnotationEngine,
   clampPoint,
@@ -22,10 +27,24 @@ import {
   type AnnotationAction,
 } from './annotationSession'
 import {
+  buildUnifiedTranslatorOptions,
   createProviderFromPreset,
+  decodeTranslatorValue,
+  DEFAULT_CONFIG,
+  DEFAULT_EXTENDED_META,
+  detectShortcutDuplicates,
+  encodeTranslatorValue,
   formatKeyToAccelerator,
   hasEndpointOriginChanged,
+  mergeTraditionalEngines,
+  nextOnboardingStep,
+  prevOnboardingStep,
   PROVIDER_PRESETS,
+  resolveActiveTranslator,
+  sanitizeActiveTranslator,
+  shouldShowOnboarding,
+  TRADITIONAL_ENGINE_PRESETS,
+  traditionalSecretId,
 } from './configModel'
 import {
   applyStreamChunk,
@@ -407,5 +426,188 @@ export function runEngineSelfCheck(): void {
   assert(
     hasRenderableOverlayBoxes([{ bounds: { x: 20, y: 30, width: 200, height: 36 }, hasBox: true }], 800, 600) === true,
     'valid localized block renders in overlay mode',
+  )
+
+  // v0.2.0 M1: 6 traditional MT engines, keyless Bing fallback, unified options & 3-step onboarding state machine
+  assert(TRADITIONAL_ENGINE_PRESETS.length === 6, 'all 6 traditional MT presets registered')
+  const presetIds = TRADITIONAL_ENGINE_PRESETS.map((item) => item.id)
+  for (const id of ['bing', 'google', 'tencent', 'baidu', 'youdao', 'deepl'] as const) {
+    assert(presetIds.includes(id), `traditional preset ${id} exists`)
+  }
+  assert(traditionalSecretId('bing') === null && traditionalSecretId('google') === null, 'bing/google are keyless')
+  assert(traditionalSecretId('tencent') === 'translator:tencent', 'tencent secret ID convention')
+  assert(traditionalSecretId('baidu') === 'translator:baidu', 'baidu secret ID convention')
+  assert(traditionalSecretId('youdao') === 'translator:youdao', 'youdao secret ID convention')
+  assert(traditionalSecretId('deepl') === 'translator:deepl', 'deepl secret ID convention')
+
+  const mergedEngines = mergeTraditionalEngines([
+    { id: 'tencent', kind: 'tencent', enabled: true, appId: 'AKID-test', region: 'ap-shanghai', customEndpoint: null },
+  ])
+  assert(mergedEngines.length === 6, 'mergeTraditionalEngines fills all 6 presets')
+  assert(
+    mergedEngines.find((e) => e.id === 'bing')?.enabled === true &&
+      mergedEngines.find((e) => e.id === 'google')?.enabled === true,
+    'bing and google default enabled',
+  )
+  assert(
+    mergedEngines.find((e) => e.id === 'tencent')?.enabled === true &&
+      mergedEngines.find((e) => e.id === 'tencent')?.region === 'ap-shanghai' &&
+      mergedEngines.find((e) => e.id === 'baidu')?.enabled === false,
+    'mergeTraditionalEngines preserves user fields and defaults unconfigured API engines to disabled',
+  )
+
+  // Default fallback to keyless Bing when no LLM key is configured
+  const unconfiguredResolved = resolveActiveTranslator(
+    { ...DEFAULT_CONFIG, activeTranslator: null },
+    { deepseek: false, qwen: false },
+    DEFAULT_EXTENDED_META.providerMeta,
+  )
+  assert(
+    unconfiguredResolved.kind === 'traditional' && unconfiguredResolved.id === 'bing',
+    'unconfigured LLM falls back to keyless bing translator',
+  )
+
+  const configuredLlmResolved = resolveActiveTranslator(
+    { ...DEFAULT_CONFIG, activeId: 'deepseek', activeTranslator: null },
+    { deepseek: true },
+    DEFAULT_EXTENDED_META.providerMeta,
+  )
+  assert(
+    configuredLlmResolved.kind === 'llm' && configuredLlmResolved.id === 'deepseek',
+    'configured LLM with saved key is selected when activeTranslator is unset',
+  )
+
+  const disabledFallback = sanitizeActiveTranslator({
+    ...DEFAULT_CONFIG,
+    engines: mergedEngines.map((e) => (e.id === 'google' ? { ...e, enabled: false } : e)),
+    activeTranslator: { kind: 'traditional', id: 'google' },
+  })
+  assert(
+    disabledFallback?.kind === 'traditional' && disabledFallback.id === 'bing',
+    'disabling active traditional engine falls back to enabled bing',
+  )
+
+  // Unified translator list merging (enabled traditional MT + configured LLM)
+  const unified = buildUnifiedTranslatorOptions(
+    { providers: DEFAULT_CONFIG.providers, engines: mergedEngines },
+    DEFAULT_EXTENDED_META.providerMeta,
+    { 'translator:tencent': true },
+  )
+  const unifiedTrad = unified.filter((opt) => opt.kind === 'traditional')
+  const unifiedLlm = unified.filter((opt) => opt.kind === 'llm')
+  assert(
+    unifiedTrad.length === 3 &&
+      unifiedTrad.every((opt) => opt.groupLabel === '极速机翻') &&
+      unifiedLlm.length === DEFAULT_CONFIG.providers.length &&
+      unifiedLlm.every((opt) => opt.groupLabel === '大模型'),
+    'unified options merge enabled traditional engines and LLM providers with clear group labels',
+  )
+  const encoded = encodeTranslatorValue({ kind: 'traditional', id: 'bing' })
+  const decoded = decodeTranslatorValue(encoded)
+  assert(decoded?.kind === 'traditional' && decoded.id === 'bing', 'translator value encode/decode round-trip')
+
+  // Onboarding 3-step state machine & trigger detection
+  assert(shouldShowOnboarding({ onboardingCompleted: false }) === true, 'shows onboarding on first launch')
+  assert(shouldShowOnboarding({ onboardingCompleted: true }) === false, 'hides onboarding once completed')
+  assert(
+    shouldShowOnboarding({ onboardingCompleted: true }, '?onboarding=1') === true,
+    'search query ?onboarding=1 forces onboarding open',
+  )
+  assert(
+    shouldShowOnboarding({ onboardingCompleted: true }, '', '#settings?onboarding=1') === true,
+    'hash query #settings?onboarding=1 forces onboarding open',
+  )
+  assert(
+    nextOnboardingStep(0) === 1 &&
+      nextOnboardingStep(1) === 2 &&
+      nextOnboardingStep(2) === 2 &&
+      prevOnboardingStep(2) === 1 &&
+      prevOnboardingStep(1) === 0 &&
+      prevOnboardingStep(0) === 0,
+    'onboarding step transitions clamp cleanly across 3 steps',
+  )
+  const dupShortcuts = detectShortcutDuplicates([
+    { action: 'capture', accelerator: 'F1' },
+    { action: 'pin', accelerator: 'f1' },
+    { action: 'translate', accelerator: 'Alt+T' },
+  ])
+  assert(
+    dupShortcuts.has('capture') && dupShortcuts.has('pin') && !dupShortcuts.has('translate'),
+    'detectShortcutDuplicates flags colliding shortcuts case-insensitively',
+  )
+
+  // v0.2.0 M1 P1 blind-review assertions: Tencent region alignment, IPC optional engineId/customEndpoint,
+  // local keyless LLM resolution, and stream invalidation on engine switch
+  const tencentPreset = TRADITIONAL_ENGINE_PRESETS.find((item) => item.id === 'tencent')
+  assert(tencentPreset?.defaultRegion === 'ap-guangzhou', 'tencent preset defaults to ap-guangzhou matching backend')
+  const nullRegionMerged = mergeTraditionalEngines([
+    { id: 'tencent', kind: 'tencent', enabled: true, appId: 'AKID', region: null, customEndpoint: null },
+  ])
+  assert(
+    nullRegionMerged.find((e) => e.id === 'tencent')?.region === 'ap-guangzhou',
+    'mergeTraditionalEngines fills null tencent region with ap-guangzhou',
+  )
+
+  const probeFixture: ConnectionProbe = {
+    engineId: 'tencent',
+    appId: 'AKID',
+    region: 'ap-guangzhou',
+    customEndpoint: 'https://tmt.tencentcloudapi.com/',
+  }
+  const streamFixture: TextTranslation = {
+    requestId: 'req-mt',
+    engineId: 'google',
+    text: 'Hello',
+    targetLanguage: 'zh-CN',
+  }
+  const blockFixture: BlockTranslationRequest = {
+    blocks: [{ id: 'b1', text: 'Hello' }],
+    engineId: 'google',
+    targetLanguage: 'zh-CN',
+  }
+  assert(
+    probeFixture.engineId === 'tencent' &&
+      probeFixture.customEndpoint === 'https://tmt.tencentcloudapi.com/' &&
+      streamFixture.engineId === 'google' &&
+      blockFixture.engineId === 'google',
+    'IPC types accept optional engineId and probe customEndpoint',
+  )
+
+  const ollamaResolved = resolveActiveTranslator(
+    {
+      ...DEFAULT_CONFIG,
+      providers: [
+        ...DEFAULT_CONFIG.providers,
+        { id: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5', visionModel: null },
+      ],
+      activeId: 'ollama',
+      activeTranslator: null,
+    },
+    undefined,
+    DEFAULT_EXTENDED_META.providerMeta,
+  )
+  assert(
+    ollamaResolved.kind === 'llm' && ollamaResolved.id === 'ollama',
+    'local keyless LLM resolves even without secretStatus map',
+  )
+
+  // Engine switch immediately invalidates active stream so stale chunks cannot mutate output
+  let switchingStream = beginStream('req-old-engine')
+  switchingStream = applyStreamChunk(switchingStream, {
+    requestId: 'req-old-engine',
+    delta: 'partial ',
+    done: false,
+    error: null,
+  })
+  switchingStream = cancelStream(switchingStream)
+  const afterStaleChunk = applyStreamChunk(switchingStream, {
+    requestId: 'req-old-engine',
+    delta: 'stale-tail',
+    done: true,
+    error: null,
+  })
+  assert(
+    afterStaleChunk.activeRequestId === null && afterStaleChunk.output === 'partial ',
+    'cancelling stream on engine switch blocks stale chunks from overwriting output',
   )
 }

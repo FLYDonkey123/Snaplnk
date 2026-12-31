@@ -1,32 +1,202 @@
-import type { Action, Config, Preferences, Provider, Settings, Shortcut } from '../types/ipc'
+import type {
+  Action,
+  ActiveTranslator,
+  Config,
+  Preferences,
+  Provider,
+  Settings,
+  Shortcut,
+  TraditionalEngineConfig,
+  TraditionalEngineId,
+  TranslatorKind,
+} from '../types/ipc'
 
 export type ThemeMode = 'system' | 'light' | 'dark'
+export type { ActiveTranslator, TraditionalEngineConfig, TraditionalEngineId, TranslatorKind }
 
 export interface ModelProvider extends Provider {
   visionModel?: string | null
 }
 
-export interface AppConfig extends Omit<Config, 'providers'> {
+export interface AppConfig extends Omit<Config, 'providers' | 'engines' | 'activeTranslator'> {
   providers: ModelProvider[]
   activeId: string | null
   targetLanguage: string
   visionId?: string | null
   systemPrompt?: string
+  engines: TraditionalEngineConfig[]
+  activeTranslator: ActiveTranslator | null
 }
 
 export interface AppSettings extends Settings {
   theme?: ThemeMode
+  onboardingCompleted: boolean
 }
 
 export interface SettingsUpdateInput extends Preferences {
   theme?: ThemeMode
+  onboardingCompleted?: boolean
 }
 
 export interface ProbeInput {
-  providerId: string
+  providerId?: string
+  engineId?: string
   baseUrl?: string
   model?: string
   apiKey?: string
+  appId?: string
+  region?: string
+  customEndpoint?: string
+}
+
+export interface TraditionalEnginePreset {
+  id: TraditionalEngineId
+  kind: TraditionalEngineId
+  label: string
+  shortLabel: string
+  keyless: boolean
+  defaultEnabled: boolean
+  requiresAppId: boolean
+  appIdLabel?: string
+  appIdPlaceholder?: string
+  secretLabel?: string
+  secretPlaceholder?: string
+  supportsRegion?: boolean
+  defaultRegion?: string
+  regionOptions?: readonly { value: string; label: string }[]
+  secretProviderId: string | null
+  badge: string
+  freeQuota: string
+  hint: string
+}
+
+export const TENCENT_REGIONS: readonly { value: string; label: string }[] = [
+  { value: 'ap-guangzhou', label: '华南地区（广州 · ap-guangzhou，默认）' },
+  { value: 'ap-beijing', label: '华北地区（北京 · ap-beijing）' },
+  { value: 'ap-shanghai', label: '华东地区（上海 · ap-shanghai）' },
+  { value: 'ap-chengdu', label: '西南地区（成都 · ap-chengdu）' },
+  { value: 'ap-chongqing', label: '西南地区（重庆 · ap-chongqing）' },
+  { value: 'ap-hongkong', label: '港澳台（中国香港 · ap-hongkong）' },
+  { value: 'ap-singapore', label: '亚太东南（新加坡 · ap-singapore）' },
+  { value: 'na-siliconvalley', label: '美国西部（硅谷 · na-siliconvalley）' },
+] as const
+
+export const TRADITIONAL_ENGINE_PRESETS: readonly TraditionalEnginePreset[] = [
+  {
+    id: 'bing',
+    kind: 'bing',
+    label: '微软 Bing 翻译',
+    shortLabel: 'Bing 翻译',
+    keyless: true,
+    defaultEnabled: true,
+    requiresAppId: false,
+    secretProviderId: null,
+    badge: '免费·免 Key',
+    freeQuota: '免费 · 免 Key · 装完即用',
+    hint: '微软 Edge / Bing 免费机翻通道，无需配置密钥即可极速翻译',
+  },
+  {
+    id: 'google',
+    kind: 'google',
+    label: 'Google 翻译',
+    shortLabel: 'Google 翻译',
+    keyless: true,
+    defaultEnabled: true,
+    requiresAppId: false,
+    secretProviderId: null,
+    badge: '免费·免 Key',
+    freeQuota: '免费 · 免 Key · 语种全面',
+    hint: 'Google 免费翻译通道，免密钥开箱即用，支持海量语种',
+  },
+  {
+    id: 'tencent',
+    kind: 'tencent',
+    label: '腾讯翻译 TMT',
+    shortLabel: '腾讯翻译',
+    keyless: false,
+    defaultEnabled: false,
+    requiresAppId: true,
+    appIdLabel: 'SecretId',
+    appIdPlaceholder: '填写腾讯云 API SecretId',
+    secretLabel: 'SecretKey',
+    secretPlaceholder: '填写腾讯云 API SecretKey（加密写入系统凭据库）',
+    supportsRegion: true,
+    defaultRegion: 'ap-guangzhou',
+    regionOptions: TENCENT_REGIONS,
+    secretProviderId: 'translator:tencent',
+    badge: '官方 API',
+    freeQuota: '免费额度 500 万字符/月',
+    hint: '腾讯云机器翻译 TMT，TC3-HMAC-SHA256 签名，中文互译质量极佳',
+  },
+  {
+    id: 'baidu',
+    kind: 'baidu',
+    label: '百度翻译',
+    shortLabel: '百度翻译',
+    keyless: false,
+    defaultEnabled: false,
+    requiresAppId: true,
+    appIdLabel: 'AppID',
+    appIdPlaceholder: '填写百度翻译开放平台 AppID',
+    secretLabel: '密钥 (Secret)',
+    secretPlaceholder: '填写百度翻译密钥（加密写入系统凭据库）',
+    secretProviderId: 'translator:baidu',
+    badge: '官方 API',
+    freeQuota: '免费额度 100 万字符/月',
+    hint: '百度通用翻译开放平台，国内网络直连稳定',
+  },
+  {
+    id: 'youdao',
+    kind: 'youdao',
+    label: '有道智云',
+    shortLabel: '有道智云',
+    keyless: false,
+    defaultEnabled: false,
+    requiresAppId: true,
+    appIdLabel: '应用 ID (AppKey)',
+    appIdPlaceholder: '填写有道智云应用 ID (AppKey)',
+    secretLabel: '应用密钥 (AppSecret)',
+    secretPlaceholder: '填写有道智云应用密钥（加密写入系统凭据库）',
+    secretProviderId: 'translator:youdao',
+    badge: '官方 API',
+    freeQuota: '新用户赠 50 元体验金',
+    hint: '网易有道智云文本翻译 API，学术与词典类短语准确度高',
+  },
+  {
+    id: 'deepl',
+    kind: 'deepl',
+    label: 'DeepL',
+    shortLabel: 'DeepL',
+    keyless: false,
+    defaultEnabled: false,
+    requiresAppId: false,
+    secretLabel: 'Auth Key（自动区分 Free / Pro）',
+    secretPlaceholder: '输入 DeepL Auth Key（以 :fx 结尾自动走 Free 端）',
+    secretProviderId: 'translator:deepl',
+    badge: '官方 API',
+    freeQuota: 'Free API 免费 50 万字符/月',
+    hint: '欧洲及英日中高质量神经机翻，自动根据 Auth Key 区分 Free 与 Pro 接口',
+  },
+] as const
+
+export const TRADITIONAL_ENGINE_IDS = new Set<string>(
+  TRADITIONAL_ENGINE_PRESETS.map((item) => item.id),
+)
+
+export const DEFAULT_TRADITIONAL_ENGINES: TraditionalEngineConfig[] = TRADITIONAL_ENGINE_PRESETS.map(
+  (preset) => ({
+    id: preset.id,
+    kind: preset.kind,
+    enabled: preset.defaultEnabled,
+    appId: null,
+    region: preset.defaultRegion ?? null,
+    customEndpoint: null,
+  }),
+)
+
+export const DEFAULT_ACTIVE_TRANSLATOR: ActiveTranslator = {
+  kind: 'traditional',
+  id: 'bing',
 }
 
 export interface ProviderPreset {
@@ -142,6 +312,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   language: 'zh-CN',
   saveDirectory: null,
   theme: 'system',
+  onboardingCompleted: false,
 }
 
 export const DEFAULT_CONFIG: AppConfig = {
@@ -163,6 +334,8 @@ export const DEFAULT_CONFIG: AppConfig = {
   visionId: 'qwen',
   targetLanguage: 'zh-CN',
   systemPrompt: '',
+  engines: structuredClone(DEFAULT_TRADITIONAL_ENGINES),
+  activeTranslator: { ...DEFAULT_ACTIVE_TRANSLATOR },
 }
 
 export const DEFAULT_EXTENDED_META: ExtendedConfigMeta = {
@@ -367,4 +540,279 @@ export function saveExtendedMeta(meta: ExtendedConfigMeta): void {
   } catch {
     // Ignore storage errors
   }
+}
+
+export function isTraditionalEngineId(id: string | null | undefined): id is TraditionalEngineId {
+  return Boolean(id && TRADITIONAL_ENGINE_IDS.has(id))
+}
+
+export function getTraditionalPreset(id: string | null | undefined): TraditionalEnginePreset | null {
+  if (!id) return null
+  return TRADITIONAL_ENGINE_PRESETS.find((item) => item.id === id) ?? null
+}
+
+export function traditionalSecretId(engineId: string): string | null {
+  return getTraditionalPreset(engineId)?.secretProviderId ?? null
+}
+
+export function mergeTraditionalEngines(
+  engines?: readonly TraditionalEngineConfig[] | null,
+): TraditionalEngineConfig[] {
+  const byId = new Map<string, TraditionalEngineConfig>()
+  if (Array.isArray(engines)) {
+    for (const item of engines) {
+      if (item && typeof item.id === 'string') byId.set(item.id, item)
+    }
+  }
+  const merged: TraditionalEngineConfig[] = TRADITIONAL_ENGINE_PRESETS.map((preset) => {
+    const saved = byId.get(preset.id)
+    if (!saved) {
+      return {
+        id: preset.id,
+        kind: preset.kind,
+        enabled: preset.defaultEnabled,
+        appId: null,
+        region: preset.defaultRegion ?? null,
+        customEndpoint: null,
+      }
+    }
+    return {
+      id: preset.id,
+      kind: saved.kind || preset.kind,
+      enabled: Boolean(saved.enabled),
+      appId: saved.appId ?? null,
+      region: saved.region ?? preset.defaultRegion ?? null,
+      customEndpoint: saved.customEndpoint ?? null,
+    }
+  })
+  for (const [id, extra] of byId.entries()) {
+    if (!TRADITIONAL_ENGINE_IDS.has(id)) merged.push(extra)
+  }
+  return merged
+}
+
+export function pickFallbackTraditionalEngineId(
+  engines: readonly TraditionalEngineConfig[],
+): string | null {
+  const bing = engines.find((e) => e.id === 'bing' && e.enabled)
+  if (bing) return bing.id
+  const google = engines.find((e) => e.id === 'google' && e.enabled)
+  if (google) return google.id
+  return engines.find((e) => e.enabled)?.id ?? null
+}
+
+/**
+ * Resolve the effective translator.
+ * - Respects a valid explicit `activeTranslator` (enabled traditional engine or existing LLM provider).
+ * - When an LLM provider is selected without a saved key (or `activeTranslator` is unset and no LLM key exists),
+ *   falls back to keyless `bing` (or the first enabled traditional engine) when `allowKeylessFallback` is true.
+ */
+export function resolveActiveTranslator(
+  config: Pick<AppConfig, 'providers' | 'activeId' | 'engines' | 'activeTranslator'>,
+  secretStatus?: Readonly<Record<string, boolean>>,
+  providerMeta?: Readonly<Record<string, ProviderMeta>>,
+  options?: { fallbackToKeylessWhenUnconfigured?: boolean },
+): ActiveTranslator {
+  const engines = mergeTraditionalEngines(config.engines)
+  const fallbackTraditionalId = pickFallbackTraditionalEngineId(engines)
+  const explicit = config.activeTranslator
+
+  const hasLlmCredential = (provider: Provider): boolean => {
+    if (!providerRequiresApiKey(provider, providerMeta ? { ...providerMeta } : {})) return true
+    if (!secretStatus) return false
+    return Boolean(secretStatus[provider.id])
+  }
+
+  if (explicit) {
+    if (explicit.kind === 'traditional') {
+      const found = engines.find((e) => e.id === explicit.id && e.enabled)
+      if (found) return { kind: 'traditional', id: found.id }
+    } else if (explicit.kind === 'llm') {
+      const provider = config.providers.find((p) => p.id === explicit.id)
+      if (provider) {
+        if (options?.fallbackToKeylessWhenUnconfigured && secretStatus && !hasLlmCredential(provider) && fallbackTraditionalId) {
+          return { kind: 'traditional', id: fallbackTraditionalId }
+        }
+        return { kind: 'llm', id: provider.id }
+      }
+    }
+  }
+
+  const activeLlm = config.providers.find((p) => p.id === config.activeId) ?? null
+  if (activeLlm && hasLlmCredential(activeLlm)) {
+    return { kind: 'llm', id: activeLlm.id }
+  }
+
+  if (fallbackTraditionalId) {
+    return { kind: 'traditional', id: fallbackTraditionalId }
+  }
+
+  if (activeLlm) return { kind: 'llm', id: activeLlm.id }
+  if (config.providers[0]) return { kind: 'llm', id: config.providers[0].id }
+  return { ...DEFAULT_ACTIVE_TRANSLATOR }
+}
+
+/**
+ * Ensure `activeTranslator` satisfies backend `Models::validate()` invariants before saving.
+ */
+export function sanitizeActiveTranslator(
+  config: Pick<AppConfig, 'providers' | 'activeId' | 'engines' | 'activeTranslator'>,
+): ActiveTranslator | null {
+  const engines = mergeTraditionalEngines(config.engines)
+  const current = config.activeTranslator
+  if (current?.kind === 'traditional') {
+    if (engines.some((e) => e.id === current.id && e.enabled)) return current
+  } else if (current?.kind === 'llm') {
+    if (config.providers.some((p) => p.id === current.id)) return current
+  }
+  const fallbackTrad = pickFallbackTraditionalEngineId(engines)
+  if (fallbackTrad) return { kind: 'traditional', id: fallbackTrad }
+  const fallbackLlm = config.providers.find((p) => p.id === config.activeId)?.id ?? config.providers[0]?.id
+  if (fallbackLlm) return { kind: 'llm', id: fallbackLlm }
+  return null
+}
+
+export interface UnifiedTranslatorOption {
+  value: string
+  kind: TranslatorKind
+  id: string
+  label: string
+  shortLabel: string
+  groupLabel: '极速机翻' | '大模型'
+  badgeText: string
+  keyless: boolean
+  ready: boolean
+}
+
+export function encodeTranslatorValue(translator: ActiveTranslator): string {
+  return `${translator.kind}:${translator.id}`
+}
+
+export function decodeTranslatorValue(raw: string): ActiveTranslator | null {
+  const idx = raw.indexOf(':')
+  if (idx <= 0) return null
+  const kind = raw.slice(0, idx)
+  const id = raw.slice(idx + 1)
+  if ((kind !== 'traditional' && kind !== 'llm') || !id) return null
+  return { kind, id }
+}
+
+export function buildUnifiedTranslatorOptions(
+  config: Pick<AppConfig, 'providers' | 'engines'>,
+  providerMeta: Record<string, ProviderMeta>,
+  secretStatus?: Readonly<Record<string, boolean>>,
+): UnifiedTranslatorOption[] {
+  const options: UnifiedTranslatorOption[] = []
+  const engines = mergeTraditionalEngines(config.engines)
+
+  for (const engine of engines) {
+    if (!engine.enabled) continue
+    const preset = getTraditionalPreset(engine.id)
+    const label = preset?.label ?? engine.id
+    const shortLabel = preset?.shortLabel ?? label
+    const keyless = Boolean(preset?.keyless)
+    const secretId = preset?.secretProviderId ?? null
+    const hasKey = keyless || (secretId ? Boolean(secretStatus?.[secretId]) : false)
+    const hasAppId = !preset?.requiresAppId || Boolean(engine.appId?.trim())
+    options.push({
+      value: encodeTranslatorValue({ kind: 'traditional', id: engine.id }),
+      kind: 'traditional',
+      id: engine.id,
+      label: keyless ? `${label}（免 Key · 极速机翻）` : `${label}（极速机翻）`,
+      shortLabel,
+      groupLabel: '极速机翻',
+      badgeText: keyless ? '免 Key · 极速机翻' : '极速机翻',
+      keyless,
+      ready: hasKey && hasAppId,
+    })
+  }
+
+  for (const provider of config.providers) {
+    const baseLabel = inferProviderLabel(provider, providerMeta)
+    const needsKey = providerRequiresApiKey(provider, providerMeta)
+    const hasKey = !needsKey || Boolean(secretStatus?.[provider.id])
+    options.push({
+      value: encodeTranslatorValue({ kind: 'llm', id: provider.id }),
+      kind: 'llm',
+      id: provider.id,
+      label: `${baseLabel} · ${provider.model}（大模型）`,
+      shortLabel: provider.model || baseLabel,
+      groupLabel: '大模型',
+      badgeText: '大模型',
+      keyless: !needsKey,
+      ready: hasKey,
+    })
+  }
+
+  return options
+}
+
+export function getTranslatorDisplayName(
+  translator: ActiveTranslator | null | undefined,
+  config: Pick<AppConfig, 'providers'>,
+  providerMeta: Record<string, ProviderMeta>,
+): { label: string; kindTag: string; keyless: boolean } {
+  if (!translator) {
+    return { label: '微软 Bing 翻译', kindTag: '极速机翻', keyless: true }
+  }
+  if (translator.kind === 'traditional') {
+    const preset = getTraditionalPreset(translator.id)
+    return {
+      label: preset?.label ?? translator.id,
+      kindTag: preset?.keyless ? '极速机翻 · 免 Key' : '极速机翻',
+      keyless: Boolean(preset?.keyless),
+    }
+  }
+  const provider = config.providers.find((p) => p.id === translator.id)
+  if (!provider) {
+    return { label: translator.id, kindTag: '大模型', keyless: false }
+  }
+  return {
+    label: `${inferProviderLabel(provider, providerMeta)} · ${provider.model}`,
+    kindTag: '大模型',
+    keyless: !providerRequiresApiKey(provider, providerMeta),
+  }
+}
+
+export const ONBOARDING_STEPS = ['shortcuts', 'engine', 'try'] as const
+export type OnboardingStep = 0 | 1 | 2
+
+export function nextOnboardingStep(step: OnboardingStep): OnboardingStep {
+  return (step < 2 ? step + 1 : 2) as OnboardingStep
+}
+
+export function prevOnboardingStep(step: OnboardingStep): OnboardingStep {
+  return (step > 0 ? step - 1 : 0) as OnboardingStep
+}
+
+export function shouldShowOnboarding(
+  settings: Pick<AppSettings, 'onboardingCompleted'>,
+  search = '',
+  hash = '',
+): boolean {
+  const queryFromHash = hash.includes('?') ? hash.slice(hash.indexOf('?') + 1) : ''
+  const searchParams = new URLSearchParams(search)
+  const hashParams = new URLSearchParams(queryFromHash)
+  if (searchParams.get('onboarding') === '1' || hashParams.get('onboarding') === '1') {
+    return true
+  }
+  return settings.onboardingCompleted === false
+}
+
+export function detectShortcutDuplicates(shortcuts: readonly Shortcut[]): Set<Action> {
+  const seen = new Map<string, Action[]>()
+  for (const item of shortcuts) {
+    const key = item.accelerator.trim().toLowerCase()
+    if (!key) continue
+    const list = seen.get(key) ?? []
+    list.push(item.action)
+    seen.set(key, list)
+  }
+  const duplicates = new Set<Action>()
+  for (const actions of seen.values()) {
+    if (actions.length > 1) {
+      for (const action of actions) duplicates.add(action)
+    }
+  }
+  return duplicates
 }

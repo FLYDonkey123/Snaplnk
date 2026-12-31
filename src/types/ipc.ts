@@ -5,6 +5,8 @@ export type AnnotationMode = "draw" | "passthrough"
 export type Action = "capture" | "pin" | "annotation" | "translate" | "ocr"
 export type ModelState = "missing" | "not_downloaded" | "downloading" | "ready" | "failed" | "error"
 export type ThemeMode = "system" | "light" | "dark"
+export type TranslatorKind = "llm" | "traditional"
+export type TraditionalEngineId = "bing" | "google" | "tencent" | "baidu" | "youdao" | "deepl"
 export type ErrorCode = "invalidInput" | "notFound" | "unsupported" | "conflict" | "unauthorized" | "cancelled" | "internal"
 
 export interface Rect {
@@ -78,12 +80,28 @@ export interface Provider {
   visionModel?: string | null
 }
 
+export interface TraditionalEngineConfig {
+  id: TraditionalEngineId | string
+  kind: string
+  enabled: boolean
+  appId?: string | null
+  region?: string | null
+  customEndpoint?: string | null
+}
+
+export interface ActiveTranslator {
+  kind: TranslatorKind
+  id: string
+}
+
 export interface Config {
   providers: Provider[]
   activeId: string | null
   targetLanguage: string
   visionId?: string | null
   systemPrompt?: string
+  engines?: TraditionalEngineConfig[]
+  activeTranslator?: ActiveTranslator | null
 }
 
 export interface ProviderRef {
@@ -91,10 +109,14 @@ export interface ProviderRef {
 }
 
 export interface ConnectionProbe {
-  providerId: string
+  providerId?: string
+  engineId?: string
   baseUrl?: string
   model?: string
   apiKey?: string
+  appId?: string
+  region?: string
+  customEndpoint?: string
 }
 
 export interface Secret {
@@ -104,7 +126,8 @@ export interface Secret {
 
 export interface TextTranslation {
   requestId: string
-  providerId: string
+  providerId?: string
+  engineId?: string
   text: string
   targetLanguage: string
   systemPrompt?: string
@@ -181,6 +204,7 @@ export interface BlockTranslationRequest {
   blocks: Array<{ id: string; text: string }>
   targetLanguage: string
   providerId?: string | null
+  engineId?: string | null
   systemPrompt?: string
 }
 
@@ -226,12 +250,14 @@ export interface Settings {
   language: string
   saveDirectory: string | null
   theme?: ThemeMode
+  onboardingCompleted?: boolean
 }
 
 export interface Preferences {
   language: string
   saveDirectory: string | null
   theme?: ThemeMode
+  onboardingCompleted?: boolean
 }
 
 export interface Switch {

@@ -1,27 +1,41 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { OnboardingModal } from '../components/OnboardingModal'
 import { ToolIcon } from '../components/icons'
 import {
   ACTION_META,
   applyThemeMode,
+  buildUnifiedTranslatorOptions,
   createProviderFromPreset,
+  decodeTranslatorValue,
   DEFAULT_CONFIG,
   DEFAULT_SETTINGS,
   DEFAULT_SYSTEM_PROMPT,
+  encodeTranslatorValue,
   formatKeyToAccelerator,
+  getTraditionalPreset,
+  getTranslatorDisplayName,
   hasEndpointOriginChanged,
   inferProviderLabel,
+  mergeTraditionalEngines,
   PROVIDER_PRESETS,
   providerRequiresApiKey,
   readExtendedMeta,
   readThemeMode,
+  resolveActiveTranslator,
+  sanitizeActiveTranslator,
   saveExtendedMeta,
   saveThemeMode,
+  shouldShowOnboarding,
+  TRADITIONAL_ENGINE_PRESETS,
+  type ActiveTranslator,
   type AppConfig,
   type AppSettings,
   type ExtendedConfigMeta,
   type ModelProvider,
   type ProviderPreset,
   type ThemeMode,
+  type TraditionalEngineConfig,
+  type TraditionalEnginePreset,
 } from '../engine/configModel'
 import { TARGET_LANGUAGES, normalizeTargetLanguage } from '../engine/translateSession'
 import {
@@ -51,10 +65,11 @@ import {
   startOcrModelDownload,
   subscribeOcrDownloadProgress,
 } from '../ipc/ocr'
-import { errorText, isTauri } from '../ipc/client'
+import { call, errorText, isTauri } from '../ipc/client'
 import type { Action } from '../types/ipc'
 
 type NavTab = 'models' | 'general'
+type EngineSubTab = 'traditional' | 'llm'
 
 interface TestResult {
   status: 'idle' | 'testing' | 'ok' | 'error'
@@ -64,9 +79,14 @@ interface TestResult {
 
 export function SettingsView() {
   const [tab, setTab] = useState<NavTab>('models')
+  const [engineTab, setEngineTab] = useState<EngineSubTab>('traditional')
   const [config, setConfig] = useState<AppConfig>(() => structuredClone(DEFAULT_CONFIG))
   const [meta, setMeta] = useState<ExtendedConfigMeta>(() => readExtendedMeta())
   const [settings, setSettings] = useState<AppSettings>(() => structuredClone(DEFAULT_SETTINGS))
+  const [settingsLoaded, setSettingsLoaded] = useState(false)
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false)
+  const [manualOnboardingOpen, setManualOnboardingOpen] = useState(false)
+  const [onboardingError, setOnboardingError] = useState<string | null>(null)
   const [theme, setTheme] = useState<ThemeMode>(() => readThemeMode())
   const [selectedId, setSelectedId] = useState<string>(DEFAULT_CONFIG.providers[0]?.id ?? '')
   const [secretStatus, setSecretStatus] = useState<Record<string, boolean>>({})
@@ -75,8 +95,16 @@ export function SettingsView() {
   const [showKeyDraft, setShowKeyDraft] = useState(false)
   const [savingProvider, setSavingProvider] = useState(false)
   const [testResult, setTestResult] = useState<TestResult>({ status: 'idle' })
+
+  // Traditional engine drafts & per-engine states
+  const [engineSecretDrafts, setEngineSecretDrafts] = useState<Record<string, string>>({})
+  const [engineShowSecret, setEngineShowSecret] = useState<Record<string, boolean>>({})
+  const [engineSaving, setEngineSaving] = useState<Record<string, boolean>>({})
+  const [engineTestResults, setEngineTestResults] = useState<Record<string, TestResult>>({})
+
   const [recordingAction, setRecordingAction] = useState<Action | null>(null)
   const [shortcutConflict, setShortcutConflict] = useState<string | null>(null)
+  const [conflictActions, setConflictActions] = useState<Set<Action>>(() => new Set())
   const [saveDirDraft, setSaveDirDraft] = useState('')
   const [ocrModel, setOcrModel] = useState<OcrModelInfo>(DEFAULT_OCR_MODEL_INFO)
   const [ocrBusy, setOcrBusy] = useState(false)
@@ -97,12 +125,17 @@ export function SettingsView() {
   }
 
   async function refreshSecrets(providers: readonly ModelProvider[], alive: () => boolean) {
+    const traditionalSecretIds = TRADITIONAL_ENGINE_PRESETS
+      .map((preset) => preset.secretProviderId)
+      .filter((id): id is string => Boolean(id))
+
+    const allIds = [...providers.map((p) => p.id), ...traditionalSecretIds]
     const entries = await Promise.all(
-      providers.map(async (provider) => {
+      allIds.map(async (id) => {
         try {
-          return [provider.id, await hasSecret(provider.id)] as const
+          return [id, await hasSecret(id)] as const
         } catch {
-          return [provider.id, false] as const
+          return [id, false] as const
         }
       }),
     )
@@ -122,12 +155,15 @@ export function SettingsView() {
           loadedConfig.providers.length > 0
             ? loadedConfig.providers
             : structuredClone(DEFAULT_CONFIG.providers)
+        const engines = mergeTraditionalEngines(loadedConfig.engines)
         const normalized: AppConfig = {
           providers,
           activeId: loadedConfig.activeId ?? providers[0]?.id ?? null,
           visionId: loadedConfig.visionId ?? null,
           targetLanguage: normalizeTargetLanguage(loadedConfig.targetLanguage),
           systemPrompt: loadedConfig.systemPrompt ?? '',
+          engines,
+          activeTranslator: loadedConfig.activeTranslator ?? null,
         }
         setConfig(normalized)
         setSavedUrls(snapshotUrls(providers))
@@ -136,7 +172,7 @@ export function SettingsView() {
         )
         await refreshSecrets(providers, isAlive)
       } catch (error) {
-        if (alive) notify(`读取模型配置失败：${errorText(error)}`)
+        if (alive) notify(`读取翻译引擎配置失败：${errorText(error)}`)
       }
 
       try {
@@ -150,6 +186,8 @@ export function SettingsView() {
         }
       } catch (error) {
         if (alive) notify(`读取通用设置失败：${errorText(error)}`)
+      } finally {
+        if (alive) setSettingsLoaded(true)
       }
 
       try {
@@ -173,6 +211,11 @@ export function SettingsView() {
       onShortcutConflict: (conflict) => {
         if (!alive) return
         const actionName = ACTION_META.find((item) => item.action === conflict.action)?.label ?? conflict.action
+        setConflictActions((prev) => {
+          const next = new Set(prev)
+          next.add(conflict.action)
+          return next
+        })
         setShortcutConflict(`快捷键 ${conflict.accelerator}（${actionName}）与其他程序冲突，已保留原绑定`)
       },
     })
@@ -224,6 +267,27 @@ export function SettingsView() {
     [config.providers, selectedId],
   )
 
+  const activeTranslator = useMemo(
+    () => resolveActiveTranslator(config, secretStatus, meta.providerMeta),
+    [config, secretStatus, meta.providerMeta],
+  )
+
+  const unifiedOptions = useMemo(
+    () => buildUnifiedTranslatorOptions(config, meta.providerMeta, secretStatus),
+    [config, meta.providerMeta, secretStatus],
+  )
+
+  const activeSummary = useMemo(
+    () => getTranslatorDisplayName(activeTranslator, config, meta.providerMeta),
+    [activeTranslator, config, meta.providerMeta],
+  )
+
+  const onboardingOpen =
+    manualOnboardingOpen ||
+    (settingsLoaded &&
+      !onboardingDismissed &&
+      shouldShowOnboarding(settings, location.search, location.hash))
+
   function updateExtended(updater: (prev: ExtendedConfigMeta) => ExtendedConfigMeta) {
     setMeta((prev) => {
       const next = updater(prev)
@@ -237,6 +301,139 @@ export function SettingsView() {
     setApiKeyDraft('')
     setShowKeyDraft(false)
     setTestResult({ status: 'idle' })
+  }
+
+  function patchEngine(engineId: string, patch: Partial<TraditionalEngineConfig>) {
+    setConfig((prev) => ({
+      ...prev,
+      engines: mergeTraditionalEngines(prev.engines).map((item) =>
+        item.id === engineId ? { ...item, ...patch } : item,
+      ),
+    }))
+    setEngineTestResults((prev) => ({ ...prev, [engineId]: { status: 'idle' } }))
+  }
+
+  async function handleToggleEngineEnabled(engine: TraditionalEngineConfig) {
+    const nextEnabled = !engine.enabled
+    const nextEngines = mergeTraditionalEngines(config.engines).map((item) =>
+      item.id === engine.id ? { ...item, enabled: nextEnabled } : item,
+    )
+    const nextTranslator = sanitizeActiveTranslator({
+      ...config,
+      engines: nextEngines,
+      activeTranslator: config.activeTranslator,
+    })
+    const nextConfig: AppConfig = {
+      ...config,
+      engines: nextEngines,
+      activeTranslator: nextTranslator,
+    }
+    setConfig(nextConfig)
+    try {
+      await saveConfig(nextConfig)
+      const label = getTraditionalPreset(engine.id)?.label ?? engine.id
+      notify(nextEnabled ? `已启用 ${label}` : `已停用 ${label}`)
+    } catch (error) {
+      setConfig(config)
+      notify(errorText(error))
+    }
+  }
+
+  async function handleSetActiveTranslator(target: ActiveTranslator, showToast = true) {
+    const nextEngines =
+      target.kind === 'traditional'
+        ? mergeTraditionalEngines(config.engines).map((item) =>
+            item.id === target.id ? { ...item, enabled: true } : item,
+          )
+        : config.engines
+
+    const nextConfig: AppConfig = {
+      ...config,
+      engines: nextEngines,
+      activeTranslator: target,
+      ...(target.kind === 'llm' ? { activeId: target.id } : {}),
+    }
+    setConfig(nextConfig)
+    try {
+      await saveConfig(nextConfig)
+      if (showToast) {
+        const display = getTranslatorDisplayName(target, nextConfig, meta.providerMeta)
+        notify(`已设默认翻译引擎：${display.label}`)
+      }
+    } catch (error) {
+      setConfig(config)
+      notify(errorText(error))
+    }
+  }
+
+  async function handleSaveTraditionalEngine(preset: TraditionalEnginePreset) {
+    const engine = config.engines.find((item) => item.id === preset.id)
+    if (!engine) return
+    setEngineSaving((prev) => ({ ...prev, [preset.id]: true }))
+    try {
+      const nextEngines = mergeTraditionalEngines(config.engines).map((item) =>
+        item.id === preset.id
+          ? {
+              ...item,
+              enabled: true,
+              appId: item.appId?.trim() || null,
+              region: preset.supportsRegion ? item.region?.trim() || preset.defaultRegion || null : item.region,
+            }
+          : item,
+      )
+      const nextConfig: AppConfig = { ...config, engines: nextEngines }
+      await saveConfig(nextConfig)
+      setConfig(nextConfig)
+
+      const secretId = preset.secretProviderId
+      const draft = (engineSecretDrafts[preset.id] ?? '').trim()
+      if (secretId && draft) {
+        await setSecret(secretId, draft)
+        setEngineSecretDrafts((prev) => ({ ...prev, [preset.id]: '' }))
+        setEngineShowSecret((prev) => ({ ...prev, [preset.id]: false }))
+      }
+      if (secretId) {
+        const stored = await hasSecret(secretId)
+        setSecretStatus((prev) => ({ ...prev, [secretId]: stored }))
+      }
+      notify(`${preset.label} 配置已保存`)
+    } catch (error) {
+      notify(errorText(error))
+    } finally {
+      setEngineSaving((prev) => ({ ...prev, [preset.id]: false }))
+    }
+  }
+
+  async function handleDeleteTraditionalSecret(preset: TraditionalEnginePreset) {
+    if (!preset.secretProviderId) return
+    try {
+      await deleteSecret(preset.secretProviderId)
+      setSecretStatus((prev) => ({ ...prev, [preset.secretProviderId!]: false }))
+      setEngineSecretDrafts((prev) => ({ ...prev, [preset.id]: '' }))
+      notify(`已清除 ${preset.label} 密钥`)
+    } catch (error) {
+      notify(errorText(error))
+    }
+  }
+
+  async function handleTestTraditionalEngine(preset: TraditionalEnginePreset) {
+    const engine = config.engines.find((item) => item.id === preset.id)
+    setEngineTestResults((prev) => ({ ...prev, [preset.id]: { status: 'testing' } }))
+    try {
+      const draftKey = (engineSecretDrafts[preset.id] ?? '').trim()
+      const latencyMs = await testLlmConnection({
+        providerId: preset.id,
+        ...(engine?.appId?.trim() ? { appId: engine.appId.trim() } : {}),
+        ...(preset.supportsRegion && engine?.region?.trim() ? { region: engine.region.trim() } : {}),
+        ...(draftKey ? { apiKey: draftKey } : {}),
+      })
+      setEngineTestResults((prev) => ({ ...prev, [preset.id]: { status: 'ok', latencyMs } }))
+    } catch (error) {
+      setEngineTestResults((prev) => ({
+        ...prev,
+        [preset.id]: { status: 'error', message: errorText(error) },
+      }))
+    }
   }
 
   function addPreset(preset: ProviderPreset) {
@@ -352,11 +549,19 @@ export function SettingsView() {
     const removedId = selectedProvider.id
     const remaining = config.providers.filter((item) => item.id !== removedId)
     const fallbackId = remaining[0]?.id ?? null
-    const nextConfig: AppConfig = {
+    const draftConfig: AppConfig = {
       ...config,
       providers: remaining,
       activeId: config.activeId === removedId ? fallbackId : config.activeId,
       visionId: config.visionId === removedId ? null : config.visionId,
+      activeTranslator:
+        config.activeTranslator?.kind === 'llm' && config.activeTranslator.id === removedId
+          ? null
+          : config.activeTranslator,
+    }
+    const nextConfig: AppConfig = {
+      ...draftConfig,
+      activeTranslator: sanitizeActiveTranslator(draftConfig),
     }
     // Delete the OS credential BEFORE removing the provider from saved config,
     // because backend secret_delete resolves (providerId, origin) from the saved provider entry.
@@ -411,7 +616,7 @@ export function SettingsView() {
     }
   }
 
-  async function commitShortcut(action: Action, accelerator: string) {
+  async function commitShortcut(action: Action, accelerator: string): Promise<boolean> {
     setShortcutConflict(null)
     try {
       await updateShortcut({ action, accelerator })
@@ -421,10 +626,62 @@ export function SettingsView() {
           item.action === action ? { action, accelerator } : item,
         ),
       }))
+      setConflictActions((prev) => {
+        if (!prev.has(action)) return prev
+        const next = new Set(prev)
+        next.delete(action)
+        return next
+      })
       notify(`快捷键已更新为 ${accelerator}`)
+      return true
     } catch (error) {
       const reason = errorText(error)
+      setConflictActions((prev) => {
+        const next = new Set(prev)
+        next.add(action)
+        return next
+      })
       setShortcutConflict(`快捷键 ${accelerator} 设置失败（${reason}），已保留原绑定`)
+      return false
+    }
+  }
+
+  async function handleFinishOnboarding(action: 'capture' | 'tray' | 'skip') {
+    setOnboardingError(null)
+    try {
+      const updated = await updateSettings({
+        language: settings.language,
+        saveDirectory: settings.saveDirectory,
+        theme,
+        onboardingCompleted: true,
+      })
+      setSettings(updated)
+      setOnboardingDismissed(true)
+      setManualOnboardingOpen(false)
+    } catch (error) {
+      const message = `保存引导状态失败：${errorText(error)}`
+      setOnboardingError(message)
+      notify(message)
+      return
+    }
+
+    if (action === 'capture') {
+      if (isTauri()) {
+        try {
+          await call('capture_start', { mode: 'capture', monitorId: null })
+        } catch (error) {
+          notify(`启动截屏失败：${errorText(error)}`)
+        }
+      } else {
+        location.hash = '#capture'
+      }
+      return
+    }
+
+    if (action === 'tray') {
+      notify('已完成引导，关闭设置窗口后瞬墨将静默驻留系统托盘')
+    } else {
+      notify('已跳过引导，可随时在「快捷键与通用」中重新查看')
     }
   }
 
@@ -436,6 +693,7 @@ export function SettingsView() {
         language: settings.language,
         saveDirectory: settings.saveDirectory,
         theme: next,
+        onboardingCompleted: settings.onboardingCompleted,
       })
       setSettings(updated)
     } catch (error) {
@@ -461,6 +719,7 @@ export function SettingsView() {
         language: settings.language,
         saveDirectory: saveDirDraft.trim() || null,
         theme,
+        onboardingCompleted: settings.onboardingCompleted,
       })
       setSettings(updated)
       setSaveDirDraft(updated.saveDirectory ?? '')
@@ -515,6 +774,192 @@ export function SettingsView() {
       hasEndpointOriginChanged(savedUrls[selectedProvider.id], selectedProvider.baseUrl),
   )
 
+  const keylessPresets = TRADITIONAL_ENGINE_PRESETS.filter((item) => item.keyless)
+  const apiPresets = TRADITIONAL_ENGINE_PRESETS.filter((item) => !item.keyless)
+
+  const traditionalOptions = unifiedOptions.filter((opt) => opt.kind === 'traditional')
+  const llmOptions = unifiedOptions.filter((opt) => opt.kind === 'llm')
+
+  const renderTraditionalEngineCard = (preset: TraditionalEnginePreset) => {
+    const engine = config.engines.find((item) => item.id === preset.id) ?? {
+      id: preset.id,
+      kind: preset.kind,
+      enabled: preset.defaultEnabled,
+      appId: null,
+      region: preset.defaultRegion ?? null,
+      customEndpoint: null,
+    }
+    const isDefault = activeTranslator.kind === 'traditional' && activeTranslator.id === preset.id
+    const secretId = preset.secretProviderId
+    const hasKey = preset.keyless || (secretId ? Boolean(secretStatus[secretId]) : false)
+    const draftKey = engineSecretDrafts[preset.id] ?? ''
+    const showSecret = Boolean(engineShowSecret[preset.id])
+    const saving = Boolean(engineSaving[preset.id])
+    const probe = engineTestResults[preset.id] ?? { status: 'idle' }
+
+    return (
+      <div
+        key={preset.id}
+        className={`mt-engine-card${isDefault ? ' is-default' : ''}${!engine.enabled ? ' is-disabled' : ''}`}
+      >
+        <div className="mt-engine-head">
+          <div className="mt-engine-title-block">
+            <div className="mt-engine-title-row">
+              <span className="mt-engine-name">
+                <ToolIcon name={preset.keyless ? 'bolt' : 'globe'} />
+                <span>{preset.label}</span>
+              </span>
+              <span className={`badge ${preset.keyless ? 'ok' : 'accent'}`}>{preset.badge}</span>
+              {isDefault && <span className="badge ok">当前默认</span>}
+              {!preset.keyless && (
+                <span className={`badge ${hasKey ? 'ok' : 'warn'}`}>
+                  {hasKey ? '已加密存储' : '未配置密钥'}
+                </span>
+              )}
+            </div>
+            <div className="mt-engine-quota">{preset.freeQuota} · {preset.hint}</div>
+          </div>
+
+          <div className="mt-engine-head-actions">
+            {!isDefault && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void handleSetActiveTranslator({ kind: 'traditional', id: preset.id })}
+              >
+                设为默认
+              </button>
+            )}
+            <button
+              type="button"
+              role="switch"
+              aria-checked={engine.enabled}
+              aria-label={`启用 ${preset.label}`}
+              className="toggle-switch"
+              onClick={() => void handleToggleEngineEnabled(engine)}
+            >
+              <i />
+            </button>
+          </div>
+        </div>
+
+        {!preset.keyless && (
+          <div className="mt-engine-fields">
+            <div className="slot-grid">
+              {preset.requiresAppId && (
+                <div className="field">
+                  <label htmlFor={`mt-appid-${preset.id}`}>{preset.appIdLabel}</label>
+                  <input
+                    id={`mt-appid-${preset.id}`}
+                    className="ui-input"
+                    value={engine.appId ?? ''}
+                    placeholder={preset.appIdPlaceholder}
+                    onChange={(event) => patchEngine(preset.id, { appId: event.target.value })}
+                  />
+                </div>
+              )}
+
+              {preset.supportsRegion && preset.regionOptions && (
+                <div className="field">
+                  <label htmlFor={`mt-region-${preset.id}`}>服务地域 (Region)</label>
+                  <select
+                    id={`mt-region-${preset.id}`}
+                    className="ui-select"
+                    value={engine.region || preset.defaultRegion || 'ap-guangzhou'}
+                    onChange={(event) => patchEngine(preset.id, { region: event.target.value })}
+                  >
+                    {preset.regionOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+
+            <div className="field">
+              <div className="field-label-row">
+                <label htmlFor={`mt-secret-${preset.id}`}>{preset.secretLabel}</label>
+                <span className="field-hint">密钥经系统凭据库 DPAPI 加密存储，不明文回显</span>
+              </div>
+              <div className="secret-row">
+                <input
+                  id={`mt-secret-${preset.id}`}
+                  className="ui-input"
+                  type={showSecret ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  value={draftKey}
+                  placeholder={
+                    hasKey
+                      ? '已安全保存（不明文回显），输入新密钥可覆盖'
+                      : preset.secretPlaceholder
+                  }
+                  onChange={(event) =>
+                    setEngineSecretDrafts((prev) => ({ ...prev, [preset.id]: event.target.value }))
+                  }
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  aria-label={showSecret ? '隐藏输入' : '显示当前输入'}
+                  onClick={() =>
+                    setEngineShowSecret((prev) => ({ ...prev, [preset.id]: !prev[preset.id] }))
+                  }
+                >
+                  <ToolIcon name={showSecret ? 'eye-off' : 'eye'} />
+                </button>
+                {hasKey && (
+                  <button
+                    type="button"
+                    className="btn danger"
+                    onClick={() => void handleDeleteTraditionalSecret(preset)}
+                  >
+                    清除密钥
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div className="action-row">
+          {!preset.keyless && (
+            <button
+              type="button"
+              className="btn primary"
+              disabled={saving}
+              onClick={() => void handleSaveTraditionalEngine(preset)}
+            >
+              <ToolIcon name="save" />
+              <span>{saving ? '保存中…' : '保存配置'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn"
+            disabled={probe.status === 'testing' || saving}
+            onClick={() => void handleTestTraditionalEngine(preset)}
+          >
+            <ToolIcon name="bolt" />
+            <span>{probe.status === 'testing' ? '测试连接中…' : '测试连接'}</span>
+          </button>
+
+          {probe.status === 'ok' && (
+            <span className="badge ok">
+              <ToolIcon name="check" />
+              <span>连接成功 · {probe.latencyMs} ms</span>
+            </span>
+          )}
+          {probe.status === 'error' && (
+            <span className="badge error">
+              <ToolIcon name="alert" />
+              <span>{probe.message}</span>
+            </span>
+          )}
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div className="settings-layout">
       <aside className="settings-nav" aria-label="设置导航">
@@ -528,8 +973,8 @@ export function SettingsView() {
           aria-current={tab === 'models' ? 'page' : undefined}
           onClick={() => setTab('models')}
         >
-          <ToolIcon name="sparkles" />
-          <span>大模型引擎</span>
+          <ToolIcon name="translate" />
+          <span>翻译引擎</span>
         </button>
         <button
           type="button"
@@ -541,7 +986,7 @@ export function SettingsView() {
           <span>快捷键与通用</span>
         </button>
         <div className="settings-nav-foot">
-          <div>SnapInk（瞬墨）v0.1.0 · MIT</div>
+          <div>SnapInk（瞬墨）v0.2.0 · MIT</div>
           <div>{isTauri() ? '系统凭据库加密保护' : '浏览器预览模式'}</div>
         </div>
       </aside>
@@ -567,54 +1012,51 @@ export function SettingsView() {
             </div>
           </div>
         )}
+
         {tab === 'models' ? (
           <div className="settings-section">
             <div className="section-head">
               <div>
-                <h2>大模型引擎</h2>
-                <p>配置 OpenAI 兼容模型提供方，密钥按提供方与域名绑定并加密写入系统凭据库。</p>
+                <h2>翻译引擎</h2>
+                <p>免 Key 传统机翻装完即用，同时支持官方机翻 API 与 OpenAI 兼容大模型，密钥全部加密写入系统凭据库。</p>
               </div>
             </div>
 
             <section className="settings-card glass">
               <div className="card-title-row">
-                <h3 className="card-title">模型槽位分配</h3>
-                <span className="badge accent">文本 / 视觉独立槽</span>
+                <h3 className="card-title">当前默认翻译引擎</h3>
+                <span className={`badge ${activeSummary.keyless ? 'ok' : 'accent'}`}>
+                  {activeSummary.kindTag}
+                </span>
               </div>
               <div className="slot-grid">
                 <div className="field">
-                  <label htmlFor="slot-text">文本翻译模型槽</label>
+                  <label htmlFor="default-active-translator">默认文本与截屏翻译引擎</label>
                   <select
-                    id="slot-text"
+                    id="default-active-translator"
                     className="ui-select"
-                    value={config.activeId ?? ''}
-                    onChange={(event) => void handleSlotChange('text', event.target.value || null)}
+                    value={encodeTranslatorValue(activeTranslator)}
+                    onChange={(event) => {
+                      const parsed = decodeTranslatorValue(event.target.value)
+                      if (parsed) void handleSetActiveTranslator(parsed)
+                    }}
                   >
-                    {config.providers.map((provider) => (
-                      <option key={provider.id} value={provider.id}>
-                        {inferProviderLabel(provider, meta.providerMeta)} · {provider.model}
-                      </option>
-                    ))}
+                    {traditionalOptions.length > 0 && (
+                      <optgroup label="传统机翻引擎（极速/免 Key）">
+                        {traditionalOptions.map((opt) => (
+                          <option key={opt.value} value={opt.value}>{opt.label}</option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {llmOptions.length > 0 && (
+                      <optgroup label="大模型引擎（高质/流式）">
+                        {llmOptions.map((opt) => (
+                          <option key={opt.value} value={opt.value}>{opt.label}</option>
+                        ))}
+                      </optgroup>
+                    )}
                   </select>
-                  <span className="field-hint">用于输入翻译浮窗与划词/OCR 文本翻译</span>
-                </div>
-
-                <div className="field">
-                  <label htmlFor="slot-vlm">视觉模型 (VLM) 槽</label>
-                  <select
-                    id="slot-vlm"
-                    className="ui-select"
-                    value={config.visionId ?? ''}
-                    onChange={(event) => void handleSlotChange('vlm', event.target.value || null)}
-                  >
-                    <option value="">未单独指定（跟随文本槽）</option>
-                    {config.providers.map((provider) => (
-                      <option key={provider.id} value={provider.id}>
-                        {inferProviderLabel(provider, meta.providerMeta)} · {provider.visionModel || provider.model}
-                      </option>
-                    ))}
-                  </select>
-                  <span className="field-hint">用于 Phase 4 截屏视觉直译（优先使用该提供方的 Vision Model）</span>
+                  <span className="field-hint">未配置大模型 API Key 时默认回落免 Key 微软 Bing 翻译</span>
                 </div>
 
                 <div className="field">
@@ -629,268 +1071,383 @@ export function SettingsView() {
                       <option key={lang.code} value={lang.code}>{lang.label}</option>
                     ))}
                   </select>
-                  <span className="field-hint">翻译浮窗启动时的默认译文语种</span>
+                  <span className="field-hint">输入翻译浮窗与截屏翻译默认目标语种</span>
                 </div>
               </div>
             </section>
 
-            <section className="settings-card glass">
-              <div className="card-title-row">
-                <h3 className="card-title">一键新增预设供应商</h3>
-                <span className="field-hint">点击快速添加到配置列表</span>
-              </div>
-              <div className="preset-grid">
-                {PROVIDER_PRESETS.map((preset) => (
-                  <button
-                    key={preset.key}
-                    type="button"
-                    className="preset-chip"
-                    title={preset.hint}
-                    onClick={() => addPreset(preset)}
-                  >
-                    <ToolIcon name="plus" />
-                    <span>{preset.label}</span>
-                  </button>
-                ))}
-              </div>
-            </section>
+            <div className="engine-subtabs" role="tablist" aria-label="翻译引擎分组">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={engineTab === 'traditional'}
+                className="engine-subtab"
+                onClick={() => setEngineTab('traditional')}
+              >
+                <ToolIcon name="bolt" />
+                <span>传统机翻引擎（极速/免 Key）</span>
+                <span className="badge ok">
+                  {config.engines.filter((e) => e.enabled).length}/{TRADITIONAL_ENGINE_PRESETS.length} 启用
+                </span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={engineTab === 'llm'}
+                className="engine-subtab"
+                onClick={() => setEngineTab('llm')}
+              >
+                <ToolIcon name="sparkles" />
+                <span>大模型引擎（高质/流式）</span>
+                <span className="badge muted">{config.providers.length} 个提供方</span>
+              </button>
+            </div>
 
-            <section className="settings-card glass">
-              <div className="card-title-row">
-                <h3 className="card-title">提供方配置与连通性测试</h3>
-                {selectedProvider && (
-                  <span className={`badge ${selectedHasSecret ? 'ok' : selectedNeedsKey ? 'warn' : 'muted'}`}>
-                    {selectedHasSecret
-                      ? '已加密存至系统凭据库'
-                      : selectedNeedsKey
-                        ? '未配置'
-                        : '本地免密钥'}
-                  </span>
-                )}
-              </div>
+            {engineTab === 'traditional' ? (
+              <>
+                <section className="settings-card glass">
+                  <div className="card-title-row">
+                    <h3 className="card-title">免 Key 开箱即用</h3>
+                    <span className="badge ok">零配置 · 装完即译</span>
+                  </div>
+                  <div className="mt-engine-list">
+                    {keylessPresets.map(renderTraditionalEngineCard)}
+                  </div>
+                </section>
 
-              <div className="provider-workspace">
-                <div className="provider-list" role="listbox" aria-label="已配置模型列表">
-                  {config.providers.map((provider) => {
-                    const active = selectedProvider?.id === provider.id
-                    const hasKey = Boolean(secretStatus[provider.id])
-                    const needsKey = providerRequiresApiKey(provider, meta.providerMeta)
-                    return (
-                      <button
-                        key={provider.id}
-                        type="button"
-                        role="option"
-                        aria-selected={active}
-                        className="provider-item"
-                        onClick={() => selectProvider(provider.id)}
-                      >
-                        <div className="provider-item-top">
-                          <span>{inferProviderLabel(provider, meta.providerMeta)}</span>
-                          <span className={`badge ${hasKey ? 'ok' : needsKey ? 'warn' : 'muted'}`}>
-                            {hasKey ? '已存' : needsKey ? '待填' : '本地'}
-                          </span>
-                        </div>
-                        <span className="provider-item-sub">{provider.model || '未填模型'}</span>
-                      </button>
-                    )
-                  })}
-                </div>
-
-                {selectedProvider && (
-                  <div className="provider-editor">
+                <section className="settings-card glass">
+                  <div className="card-title-row">
+                    <h3 className="card-title">官方 API 引擎</h3>
+                    <span className="badge accent">系统凭据库 DPAPI 加密</span>
+                  </div>
+                  <p className="card-desc">
+                    适合对稳定性或大额度有更高要求的场景，填写官方控制台申请的密钥即可直接启用。
+                  </p>
+                  <div className="mt-engine-list">
+                    {apiPresets.map(renderTraditionalEngineCard)}
+                  </div>
+                </section>
+              </>
+            ) : (
+              <>
+                <section className="settings-card glass">
+                  <div className="card-title-row">
+                    <h3 className="card-title">大模型槽位分配</h3>
+                    <span className="badge accent">文本 / 视觉独立槽</span>
+                  </div>
+                  <div className="slot-grid">
                     <div className="field">
-                      <label htmlFor="provider-label">显示名称</label>
-                      <input
-                        id="provider-label"
-                        className="ui-input"
-                        value={meta.providerMeta[selectedProvider.id]?.label ?? inferProviderLabel(selectedProvider, meta.providerMeta)}
-                        placeholder="如 DeepSeek / Qwen-VL"
-                        onChange={(event) => {
-                          const value = event.target.value
-                          updateExtended((prev) => ({
-                            ...prev,
-                            providerMeta: {
-                              ...prev.providerMeta,
-                              [selectedProvider.id]: {
-                                ...prev.providerMeta[selectedProvider.id],
-                                label: value,
-                              },
-                            },
-                          }))
-                        }}
-                      />
+                      <label htmlFor="slot-text">文本大模型槽</label>
+                      <select
+                        id="slot-text"
+                        className="ui-select"
+                        value={config.activeId ?? ''}
+                        onChange={(event) => void handleSlotChange('text', event.target.value || null)}
+                      >
+                        {config.providers.map((provider) => (
+                          <option key={provider.id} value={provider.id}>
+                            {inferProviderLabel(provider, meta.providerMeta)} · {provider.model}
+                          </option>
+                        ))}
+                      </select>
+                      <span className="field-hint">切换至大模型模式时优先使用的文本模型</span>
                     </div>
 
                     <div className="field">
-                      <label htmlFor="provider-base-url">Base URL</label>
-                      <input
-                        id="provider-base-url"
-                        className="ui-input"
-                        value={selectedProvider.baseUrl}
-                        placeholder="https://api.deepseek.com/v1"
-                        onChange={(event) => patchSelectedProvider({ baseUrl: event.target.value })}
-                      />
-                      {originChangedWarning && (
-                        <div className="alert-banner" role="alert">
-                          <ToolIcon name="alert" />
-                          <span>检测到 Base URL 域名已变更，后端密钥按提供方与域名绑定，保存后需重新输入 API Key。</span>
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="slot-grid">
-                      <div className="field">
-                        <label htmlFor="provider-model">文本 Model</label>
-                        <input
-                          id="provider-model"
-                          className="ui-input"
-                          value={selectedProvider.model}
-                          placeholder="deepseek-chat"
-                          onChange={(event) => patchSelectedProvider({ model: event.target.value })}
-                        />
-                      </div>
-
-                      <div className="field">
-                        <label htmlFor="provider-vision-model">视觉 Model（可选）</label>
-                        <input
-                          id="provider-vision-model"
-                          className="ui-input"
-                          value={selectedProvider.visionModel ?? ''}
-                          placeholder="如 qwen-vl-max / glm-4v-flash"
-                          onChange={(event) =>
-                            patchSelectedProvider({ visionModel: event.target.value || null })
-                          }
-                        />
-                      </div>
-                    </div>
-
-                    <div className="field">
-                      <div className="field-label-row">
-                        <label htmlFor="provider-api-key">API Key</label>
-                        <span className={`badge ${selectedHasSecret && !originChangedWarning ? 'ok' : selectedNeedsKey ? 'warn' : 'muted'}`}>
-                          {originChangedWarning
-                            ? '域名已变更 · 需重填密钥'
-                            : selectedHasSecret
-                              ? '已加密存至系统凭据库'
-                              : selectedNeedsKey
-                                ? '未配置'
-                                : '本地模型可选'}
-                        </span>
-                      </div>
-                      <div className="secret-row">
-                        <input
-                          id="provider-api-key"
-                          className="ui-input"
-                          type={showKeyDraft ? 'text' : 'password'}
-                          autoComplete="new-password"
-                          value={apiKeyDraft}
-                          placeholder={
-                            originChangedWarning
-                              ? 'Base URL 域名已变更，请输入新域名对应的 API Key'
-                              : selectedHasSecret
-                                ? '已安全保存（不明文回显），输入新密钥可覆盖'
-                                : selectedNeedsKey
-                                  ? '输入 API Key（保存后加密写入系统凭据库）'
-                                  : '本地 Ollama 通常无需填写'
-                          }
-                          onChange={(event) => setApiKeyDraft(event.target.value)}
-                        />
-                        <button
-                          type="button"
-                          className="btn"
-                          aria-label={showKeyDraft ? '隐藏输入' : '显示当前输入'}
-                          onClick={() => setShowKeyDraft((value) => !value)}
-                        >
-                          <ToolIcon name={showKeyDraft ? 'eye-off' : 'eye'} />
-                        </button>
-                        {selectedHasSecret && (
-                          <button
-                            type="button"
-                            className="btn danger"
-                            title="从系统凭据库删除已保存的 API Key"
-                            onClick={() => void handleDeleteSecret()}
-                          >
-                            清除密钥
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="field">
-                      <div className="field-label-row">
-                        <label htmlFor="system-prompt">自定义翻译系统 Prompt</label>
-                        <button
-                          type="button"
-                          className="btn ghost"
-                          onClick={() => setConfig((prev) => ({ ...prev, systemPrompt: DEFAULT_SYSTEM_PROMPT }))}
-                        >
-                          填入推荐模板
-                        </button>
-                      </div>
-                      <textarea
-                        id="system-prompt"
-                        className="ui-textarea"
-                        value={config.systemPrompt ?? ''}
-                        placeholder={DEFAULT_SYSTEM_PROMPT}
-                        onChange={(event) =>
-                          setConfig((prev) => ({ ...prev, systemPrompt: event.target.value }))
-                        }
-                      />
-                    </div>
-
-                    <div className="action-row">
-                      <button
-                        type="button"
-                        className="btn primary"
-                        disabled={savingProvider}
-                        onClick={() => void persistConfigAndSecret(true)}
+                      <label htmlFor="slot-vlm">视觉模型 (VLM) 槽</label>
+                      <select
+                        id="slot-vlm"
+                        className="ui-select"
+                        value={config.visionId ?? ''}
+                        onChange={(event) => void handleSlotChange('vlm', event.target.value || null)}
                       >
-                        <ToolIcon name="save" />
-                        <span>{savingProvider ? '保存中…' : '保存配置'}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={testResult.status === 'testing' || savingProvider}
-                        onClick={() => void handleTestConnection()}
-                      >
-                        <ToolIcon name="sparkles" />
-                        <span>{testResult.status === 'testing' ? '测试连接中…' : '测试连接'}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        className="btn danger"
-                        disabled={config.providers.length <= 1}
-                        onClick={() => void handleRemoveProvider()}
-                      >
-                        <ToolIcon name="clear" />
-                        <span>删除</span>
-                      </button>
-
-                      {testResult.status === 'ok' && (
-                        <span className="badge ok">
-                          <ToolIcon name="check" />
-                          <span>连接成功 · {testResult.latencyMs} ms</span>
-                        </span>
-                      )}
-                      {testResult.status === 'error' && (
-                        <span className="badge error" title="请检查 Base URL（远程需 HTTPS）、Model 名称与 API Key">
-                          <ToolIcon name="alert" />
-                          <span>{testResult.message}</span>
-                        </span>
-                      )}
+                        <option value="">未单独指定（跟随文本槽）</option>
+                        {config.providers.map((provider) => (
+                          <option key={provider.id} value={provider.id}>
+                            {inferProviderLabel(provider, meta.providerMeta)} · {provider.visionModel || provider.model}
+                          </option>
+                        ))}
+                      </select>
+                      <span className="field-hint">用于截屏视觉直译（优先使用该提供方的 Vision Model）</span>
                     </div>
-                    {testResult.status === 'error' && (
-                      <span className="field-hint">
-                        排查建议：确认 Base URL 可访问（远程服务需 HTTPS）、Model 名称正确，且已填写有效 API Key。
+                  </div>
+                </section>
+
+                <section className="settings-card glass">
+                  <div className="card-title-row">
+                    <h3 className="card-title">一键新增预设供应商</h3>
+                    <span className="field-hint">点击快速添加到配置列表</span>
+                  </div>
+                  <div className="preset-grid">
+                    {PROVIDER_PRESETS.map((preset) => (
+                      <button
+                        key={preset.key}
+                        type="button"
+                        className="preset-chip"
+                        title={preset.hint}
+                        onClick={() => addPreset(preset)}
+                      >
+                        <ToolIcon name="plus" />
+                        <span>{preset.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+
+                <section className="settings-card glass">
+                  <div className="card-title-row">
+                    <h3 className="card-title">提供方配置与连通性测试</h3>
+                    {selectedProvider && (
+                      <span className={`badge ${selectedHasSecret ? 'ok' : selectedNeedsKey ? 'warn' : 'muted'}`}>
+                        {selectedHasSecret
+                          ? '已加密存至系统凭据库'
+                          : selectedNeedsKey
+                            ? '未配置'
+                            : '本地免密钥'}
                       </span>
                     )}
                   </div>
-                )}
-              </div>
-            </section>
+
+                  <div className="provider-workspace">
+                    <div className="provider-list" role="listbox" aria-label="已配置模型列表">
+                      {config.providers.map((provider) => {
+                        const active = selectedProvider?.id === provider.id
+                        const isDefaultLlm =
+                          activeTranslator.kind === 'llm' && activeTranslator.id === provider.id
+                        const hasKey = Boolean(secretStatus[provider.id])
+                        const needsKey = providerRequiresApiKey(provider, meta.providerMeta)
+                        return (
+                          <button
+                            key={provider.id}
+                            type="button"
+                            role="option"
+                            aria-selected={active}
+                            className="provider-item"
+                            onClick={() => selectProvider(provider.id)}
+                          >
+                            <div className="provider-item-top">
+                              <span>{inferProviderLabel(provider, meta.providerMeta)}</span>
+                              <span className={`badge ${isDefaultLlm ? 'accent' : hasKey ? 'ok' : needsKey ? 'warn' : 'muted'}`}>
+                                {isDefaultLlm ? '默认' : hasKey ? '已存' : needsKey ? '待填' : '本地'}
+                              </span>
+                            </div>
+                            <span className="provider-item-sub">{provider.model || '未填模型'}</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+
+                    {selectedProvider && (
+                      <div className="provider-editor">
+                        <div className="field">
+                          <label htmlFor="provider-label">显示名称</label>
+                          <input
+                            id="provider-label"
+                            className="ui-input"
+                            value={meta.providerMeta[selectedProvider.id]?.label ?? inferProviderLabel(selectedProvider, meta.providerMeta)}
+                            placeholder="如 DeepSeek / Qwen-VL"
+                            onChange={(event) => {
+                              const value = event.target.value
+                              updateExtended((prev) => ({
+                                ...prev,
+                                providerMeta: {
+                                  ...prev.providerMeta,
+                                  [selectedProvider.id]: {
+                                    ...prev.providerMeta[selectedProvider.id],
+                                    label: value,
+                                  },
+                                },
+                              }))
+                            }}
+                          />
+                        </div>
+
+                        <div className="field">
+                          <label htmlFor="provider-base-url">Base URL</label>
+                          <input
+                            id="provider-base-url"
+                            className="ui-input"
+                            value={selectedProvider.baseUrl}
+                            placeholder="https://api.deepseek.com/v1"
+                            onChange={(event) => patchSelectedProvider({ baseUrl: event.target.value })}
+                          />
+                          {originChangedWarning && (
+                            <div className="alert-banner" role="alert">
+                              <ToolIcon name="alert" />
+                              <span>检测到 Base URL 域名已变更，后端密钥按提供方与域名绑定，保存后需重新输入 API Key。</span>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="slot-grid">
+                          <div className="field">
+                            <label htmlFor="provider-model">文本 Model</label>
+                            <input
+                              id="provider-model"
+                              className="ui-input"
+                              value={selectedProvider.model}
+                              placeholder="deepseek-chat"
+                              onChange={(event) => patchSelectedProvider({ model: event.target.value })}
+                            />
+                          </div>
+
+                          <div className="field">
+                            <label htmlFor="provider-vision-model">视觉 Model（可选）</label>
+                            <input
+                              id="provider-vision-model"
+                              className="ui-input"
+                              value={selectedProvider.visionModel ?? ''}
+                              placeholder="如 qwen-vl-max / glm-4v-flash"
+                              onChange={(event) =>
+                                patchSelectedProvider({ visionModel: event.target.value || null })
+                              }
+                            />
+                          </div>
+                        </div>
+
+                        <div className="field">
+                          <div className="field-label-row">
+                            <label htmlFor="provider-api-key">API Key</label>
+                            <span className={`badge ${selectedHasSecret && !originChangedWarning ? 'ok' : selectedNeedsKey ? 'warn' : 'muted'}`}>
+                              {originChangedWarning
+                                ? '域名已变更 · 需重填密钥'
+                                : selectedHasSecret
+                                  ? '已加密存至系统凭据库'
+                                  : selectedNeedsKey
+                                    ? '未配置'
+                                    : '本地模型可选'}
+                            </span>
+                          </div>
+                          <div className="secret-row">
+                            <input
+                              id="provider-api-key"
+                              className="ui-input"
+                              type={showKeyDraft ? 'text' : 'password'}
+                              autoComplete="new-password"
+                              value={apiKeyDraft}
+                              placeholder={
+                                originChangedWarning
+                                  ? 'Base URL 域名已变更，请输入新域名对应的 API Key'
+                                  : selectedHasSecret
+                                    ? '已安全保存（不明文回显），输入新密钥可覆盖'
+                                    : selectedNeedsKey
+                                      ? '输入 API Key（保存后加密写入系统凭据库）'
+                                      : '本地 Ollama 通常无需填写'
+                              }
+                              onChange={(event) => setApiKeyDraft(event.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="btn"
+                              aria-label={showKeyDraft ? '隐藏输入' : '显示当前输入'}
+                              onClick={() => setShowKeyDraft((value) => !value)}
+                            >
+                              <ToolIcon name={showKeyDraft ? 'eye-off' : 'eye'} />
+                            </button>
+                            {selectedHasSecret && (
+                              <button
+                                type="button"
+                                className="btn danger"
+                                title="从系统凭据库删除已保存的 API Key"
+                                onClick={() => void handleDeleteSecret()}
+                              >
+                                清除密钥
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="field">
+                          <div className="field-label-row">
+                            <label htmlFor="system-prompt">自定义翻译系统 Prompt</label>
+                            <button
+                              type="button"
+                              className="btn ghost"
+                              onClick={() => setConfig((prev) => ({ ...prev, systemPrompt: DEFAULT_SYSTEM_PROMPT }))}
+                            >
+                              填入推荐模板
+                            </button>
+                          </div>
+                          <textarea
+                            id="system-prompt"
+                            className="ui-textarea"
+                            value={config.systemPrompt ?? ''}
+                            placeholder={DEFAULT_SYSTEM_PROMPT}
+                            onChange={(event) =>
+                              setConfig((prev) => ({ ...prev, systemPrompt: event.target.value }))
+                            }
+                          />
+                        </div>
+
+                        <div className="action-row">
+                          <button
+                            type="button"
+                            className="btn primary"
+                            disabled={savingProvider}
+                            onClick={() => void persistConfigAndSecret(true)}
+                          >
+                            <ToolIcon name="save" />
+                            <span>{savingProvider ? '保存中…' : '保存配置'}</span>
+                          </button>
+
+                          {!(activeTranslator.kind === 'llm' && activeTranslator.id === selectedProvider.id) && (
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={savingProvider}
+                              onClick={() =>
+                                void handleSetActiveTranslator({ kind: 'llm', id: selectedProvider.id })
+                              }
+                            >
+                              <ToolIcon name="check" />
+                              <span>设为默认翻译引擎</span>
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={testResult.status === 'testing' || savingProvider}
+                            onClick={() => void handleTestConnection()}
+                          >
+                            <ToolIcon name="sparkles" />
+                            <span>{testResult.status === 'testing' ? '测试连接中…' : '测试连接'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            className="btn danger"
+                            disabled={config.providers.length <= 1}
+                            onClick={() => void handleRemoveProvider()}
+                          >
+                            <ToolIcon name="clear" />
+                            <span>删除</span>
+                          </button>
+
+                          {testResult.status === 'ok' && (
+                            <span className="badge ok">
+                              <ToolIcon name="check" />
+                              <span>连接成功 · {testResult.latencyMs} ms</span>
+                            </span>
+                          )}
+                          {testResult.status === 'error' && (
+                            <span className="badge error" title="请检查 Base URL（远程需 HTTPS）、Model 名称与 API Key">
+                              <ToolIcon name="alert" />
+                              <span>{testResult.message}</span>
+                            </span>
+                          )}
+                        </div>
+                        {testResult.status === 'error' && (
+                          <span className="field-hint">
+                            排查建议：确认 Base URL 可访问（远程服务需 HTTPS）、Model 名称正确，且已填写有效 API Key。
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </section>
+              </>
+            )}
           </div>
         ) : (
           <div className="settings-section">
@@ -912,10 +1469,14 @@ export function SettingsView() {
                   const current =
                     settings.shortcuts.find((item) => item.action === action)?.accelerator ?? defaultAccelerator
                   const recording = recordingAction === action
+                  const conflicted = conflictActions.has(action)
                   return (
-                    <div key={action} className="shortcut-row">
+                    <div key={action} className={`shortcut-row${conflicted ? ' is-conflict' : ''}`}>
                       <div>
-                        <div className="shortcut-name">{label}</div>
+                        <div className="shortcut-name">
+                          <span>{label}</span>
+                          {conflicted && <span className="badge error">冲突</span>}
+                        </div>
                         <span className="field-hint">默认 {defaultAccelerator}</span>
                       </div>
                       <div className="shortcut-controls">
@@ -986,6 +1547,24 @@ export function SettingsView() {
                   onClick={() => void handleAutostartToggle()}
                 >
                   <i />
+                </button>
+              </div>
+
+              <div className="setting-row">
+                <div>
+                  <div className="shortcut-name">首次启动 3 步引导</div>
+                  <span className="field-hint">重新核对全局热键与默认翻译引擎配置</span>
+                </div>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    setOnboardingError(null)
+                    setManualOnboardingOpen(true)
+                  }}
+                >
+                  <ToolIcon name="sparkles" />
+                  <span>打开新手引导</span>
                 </button>
               </div>
 
@@ -1113,18 +1692,33 @@ export function SettingsView() {
             <section className="settings-card glass" aria-label="关于瞬墨">
               <div className="about-meta-row">
                 <div className="about-title">
-                  <span>SnapInk（瞬墨）v0.1.0</span>
+                  <span>SnapInk（瞬墨）v0.2.0</span>
                   <span className="badge accent">MIT 开源许可</span>
                 </div>
-                <span className="field-hint">Tauri 2 · React 19 · 本地离线 PP-OCRv4</span>
+                <span className="field-hint">Tauri 2 · React 19 · 6 大机翻引擎 + 本地离线 PP-OCRv4</span>
               </div>
               <p className="card-desc">
-                开源轻量级桌面效率工具，集成截屏贴图、Epic Pen 实时屏幕批注、离线 OCR 识字与流式 AI 翻译。所有 API Key 仅加密写入系统凭据库，离线 OCR 全程本地推理且空闲自动释放内存。
+                开源轻量级桌面效率工具，集成截屏贴图、Epic Pen 实时屏幕批注、离线 OCR 识字与免 Key 机翻 / 流式大模型翻译。所有 API Key 仅加密写入系统凭据库，离线 OCR 全程本地推理且空闲自动释放内存。
               </p>
             </section>
           </div>
         )}
       </main>
+
+      <OnboardingModal
+        open={onboardingOpen}
+        shortcuts={settings.shortcuts}
+        conflictActions={conflictActions}
+        conflictBanner={shortcutConflict}
+        errorMessage={onboardingError}
+        config={config}
+        meta={meta}
+        secretStatus={secretStatus}
+        selectedTranslator={activeTranslator}
+        onUpdateShortcut={commitShortcut}
+        onSelectTranslator={(translator) => handleSetActiveTranslator(translator, false)}
+        onFinish={handleFinishOnboarding}
+      />
 
       {toast && <div className="toast glass">{toast}</div>}
     </div>

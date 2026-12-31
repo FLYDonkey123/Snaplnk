@@ -23,8 +23,52 @@ fn save(store: &Store, guard: &mut Data, next: Data) -> Reply<()> {
         .map_err(|_| internal("写入配置失败，请检查目录权限和可用空间".into()))
 }
 #[tauri::command]
-pub async fn config_get(store: State<'_, Store>) -> Reply<Models> {
-    Ok(lock(&store)?.config.clone())
+pub async fn config_get(app: AppHandle) -> Reply<Models> {
+    effective_config(&app)
+}
+pub(super) fn effective_config(app: &AppHandle) -> Reply<Models> {
+    let cfg = lock(&app.state::<Store>())?.config.clone();
+    select_active(cfg, |account| {
+        Native(app.clone())
+            .get(account)
+            .map(|v| v.is_some())
+            .map_err(internal)
+    })
+}
+fn select_active(mut cfg: Models, has_key: impl FnOnce(&str) -> Reply<bool>) -> Reply<Models> {
+    use crate::config::{ActiveTranslator, TranslatorKind};
+    let requested = match &cfg.active_translator {
+        Some(a) if a.kind == TranslatorKind::Traditional => return Ok(cfg),
+        Some(a) => Some(&a.id),
+        None => cfg.active_id.as_ref(),
+    };
+    let mut active = None;
+    if let Some(provider) = requested.and_then(|id| cfg.find(id)).map(|m| &m.provider) {
+        let url = endpoint(&provider.base_url).map_err(invalid)?;
+        let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if local || has_key(&credential_name(&provider.id, &url))? {
+            active = Some(ActiveTranslator {
+                kind: TranslatorKind::Llm,
+                id: provider.id.clone(),
+            });
+        }
+    }
+    cfg.active_translator = active
+        .or_else(|| {
+            cfg.engine("bing")
+                .filter(|e| e.enabled)
+                .map(|_| ActiveTranslator::default())
+        })
+        .or_else(|| {
+            cfg.engines
+                .iter()
+                .find(|e| e.enabled && !e.kind.needs_key())
+                .map(|e| ActiveTranslator {
+                    kind: TranslatorKind::Traditional,
+                    id: e.id.clone(),
+                })
+        });
+    Ok(cfg)
 }
 #[tauri::command]
 pub async fn config_save(store: State<'_, Store>, input: serde_json::Value) -> Reply<()> {
@@ -39,6 +83,17 @@ pub async fn config_save(store: State<'_, Store>, input: serde_json::Value) -> R
 fn merge_config(old: &Models, input: serde_json::Value) -> Reply<Models> {
     let mut next: Models =
         serde_json::from_value(input.clone()).map_err(|_| invalid("模型配置格式无效"))?;
+    if input.get("engines").is_none() {
+        next.engines.clone_from(&old.engines);
+    }
+    if input.get("activeTranslator").is_none() {
+        next.active_translator = old.active_translator.clone().filter(|a| match a.kind {
+            crate::config::TranslatorKind::Llm => next.find(&a.id).is_some(),
+            crate::config::TranslatorKind::Traditional => {
+                next.engine(&a.id).is_some_and(|e| e.enabled)
+            }
+        });
+    }
     if input.get("systemPrompt").is_none() {
         next.system_prompt.clone_from(&old.system_prompt);
     }
@@ -56,39 +111,68 @@ fn merge_config(old: &Models, input: serde_json::Value) -> Reply<Models> {
     next.validate().map_err(invalid)?;
     Ok(next)
 }
-fn account(app: &AppHandle, id: &str) -> Reply<String> {
+fn accounts(app: &AppHandle, id: &str) -> Reply<Vec<String>> {
     if !valid_id(id) {
         return Err(invalid("提供方 ID 无效"));
     }
     let store = app.state::<Store>();
     let data = lock(&store)?;
+    if let Some(engine) = id.strip_prefix("translator:") {
+        let cfg = data
+            .config
+            .engine(engine)
+            .ok_or_else(|| invalid("请先保存翻译引擎配置"))?;
+        if !cfg.kind.needs_key() {
+            return Ok(vec![]);
+        }
+        return cfg.accounts().map_err(invalid);
+    }
     let model = data
         .config
         .find(id)
         .ok_or_else(|| invalid("请先保存模型配置"))?;
-    Ok(credential_name(
+    Ok(vec![credential_name(
         id,
         &endpoint(&model.provider.base_url).map_err(invalid)?,
-    ))
+    )])
+}
+pub(super) fn saved_key(app: &AppHandle, names: &[String]) -> Reply<Option<String>> {
+    let native = Native(app.clone());
+    for name in names {
+        if let Some(value) = native.get(name).map_err(internal)? {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
 }
 #[tauri::command]
 pub async fn secret_set(app: AppHandle, input: Secret) -> Reply<()> {
-    let account = account(&app, &input.provider_id)?;
+    let names = accounts(&app, &input.provider_id)?;
     let key = input.api_key.trim();
     if key.is_empty() || key.chars().any(char::is_control) {
         return Err(invalid("密钥为空或格式无效"));
     }
-    Native(app).set(&account, key).map_err(internal)
+    let index = usize::from(names.len() == 2 && key.ends_with(":fx"));
+    let Some(account) = names.get(index) else {
+        return Ok(());
+    };
+    let native = Native(app);
+    native.set(account, key).map_err(internal)?;
+    for old in names.iter().filter(|name| *name != account) {
+        native.delete(old).map_err(internal)?;
+    }
+    Ok(())
 }
 #[tauri::command]
 pub async fn secret_has(app: AppHandle, input: ProviderRef) -> Reply<bool> {
-    let account = account(&app, &input.provider_id)?;
-    Ok(Native(app).get(&account).map_err(internal)?.is_some())
+    Ok(saved_key(&app, &accounts(&app, &input.provider_id)?)?.is_some())
 }
 #[tauri::command]
 pub async fn secret_delete(app: AppHandle, input: ProviderRef) -> Reply<()> {
-    let account = account(&app, &input.provider_id)?;
-    Native(app).delete(&account).map_err(internal)
+    for name in accounts(&app, &input.provider_id)? {
+        Native(app.clone()).delete(&name).map_err(internal)?;
+    }
+    Ok(())
 }
 
 fn enabled(app: &AppHandle) -> Reply<bool> {
@@ -104,9 +188,22 @@ pub async fn settings_get(app: AppHandle, store: State<'_, Store>) -> Reply<Gene
 }
 #[derive(serde::Deserialize)]
 pub struct Update {
-    #[serde(flatten)]
-    prefs: Preferences,
+    language: Option<String>,
+    #[serde(
+        rename = "saveDirectory",
+        default,
+        deserialize_with = "directory_change"
+    )]
+    save_directory: Option<Option<String>>,
+    #[serde(rename = "onboardingCompleted")]
+    onboarding_completed: Option<bool>,
     theme: Option<Theme>,
+}
+// Omission preserves the current directory. Explicit JSON null clears it.
+fn directory_change<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    <Option<String> as serde::Deserialize>::deserialize(d).map(Some)
 }
 fn changed(app: &AppHandle, next: &General) {
     let _ = app.emit("settings:changed", next);
@@ -119,9 +216,16 @@ pub async fn settings_update(
 ) -> Reply<General> {
     let mut data = lock(&store)?;
     let mut next = data.clone();
-    next.settings.settings.language = input.prefs.language;
-    next.settings.settings.save_directory = input.prefs.save_directory;
+    if let Some(language) = input.language {
+        next.settings.settings.language = language;
+    }
+    if let Some(directory) = input.save_directory {
+        next.settings.settings.save_directory = directory;
+    }
     next.settings.settings.autostart = enabled(&app)?;
+    if let Some(done) = input.onboarding_completed {
+        next.settings.settings.onboarding_completed = done;
+    }
     if let Some(theme) = input.theme {
         next.settings.theme = theme;
     }
@@ -432,6 +536,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn onboarding_only_update_preserves_preferences() {
+        let update: Update =
+            serde_json::from_value(serde_json::json!({"onboardingCompleted":true})).unwrap();
+        assert_eq!(update.onboarding_completed, Some(true));
+        assert_eq!(update.save_directory, None);
+        assert_eq!(update.language, None);
+        let old: Update =
+            serde_json::from_value(serde_json::json!({"language":"en","saveDirectory":null}))
+                .unwrap();
+        assert_eq!(old.onboarding_completed, None);
+        assert_eq!(old.save_directory, Some(None));
+    }
+    #[test]
+    fn legacy_active_model_respects_credentials_and_keyless_fallback() {
+        let mut cfg = Models {
+            active_translator: None,
+            ..Models::default()
+        };
+        for (has, expected) in [(true, "deepseek"), (false, "bing")] {
+            let resolved = select_active(cfg.clone(), |_| Ok(has)).ok().unwrap();
+            assert_eq!(resolved.active_translator.unwrap().id, expected);
+        }
+        cfg.engines[0].enabled = false;
+        let resolved = select_active(cfg, |_| Ok(false)).ok().unwrap();
+        assert_eq!(resolved.active_translator.unwrap().id, "google");
+    }
     #[test]
     fn legacy_fields_and_independent_vision_slot() {
         let old = Models {

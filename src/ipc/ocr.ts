@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
+import { getTraditionalPreset, isTraditionalEngineId } from '../engine/configModel'
 import {
   DEFAULT_OCR_MODEL_INFO,
   normalizeModelState,
@@ -263,15 +264,20 @@ export async function recognizeOcr(input: OcrRecognizeInput): Promise<OcrRecogni
 }
 
 export async function translateBlocks(input: BlockTranslationRequest): Promise<BlockTranslationResult[]> {
+  const targetId = input.engineId || input.providerId || ''
   if (!isTauri()) {
-    await new Promise((resolve) => window.setTimeout(resolve, 300))
+    const isTraditional = isTraditionalEngineId(targetId)
+    await new Promise((resolve) => window.setTimeout(resolve, isTraditional ? 120 : 300))
     const dict: Record<string, string> = {
       'SnapInk Desktop Capture & Translation': '瞬墨桌面截屏与翻译',
-      'Instant offline OCR paired with streaming LLM': '极速离线 OCR 与流式大模型协同',
+      'Instant offline OCR paired with streaming LLM': '极速离线 OCR 与双轨翻译协同',
       'Supports in-place overlay and side-by-side comparison.': '支持原图覆写与原文译文双向对照。',
     }
+    const tag = isTraditional
+      ? getTraditionalPreset(targetId)?.shortLabel ?? targetId
+      : input.targetLanguage
     return input.blocks.map((block) => {
-      const translated = dict[block.text] ?? `[${input.targetLanguage}] ${block.text}`
+      const translated = dict[block.text] ?? `[${tag}] ${block.text}`
       return { id: block.id, text: translated, translatedText: translated }
     })
   }
@@ -279,6 +285,7 @@ export async function translateBlocks(input: BlockTranslationRequest): Promise<B
     blocks: input.blocks,
     targetLanguage: input.targetLanguage,
     ...(input.providerId ? { providerId: input.providerId } : {}),
+    ...(input.engineId ? { engineId: input.engineId } : {}),
     ...(input.systemPrompt?.trim() ? { systemPrompt: input.systemPrompt.trim() } : {}),
   }
   return await invoke<BlockTranslationResult[]>('llm_translate_blocks', { input: payload })
