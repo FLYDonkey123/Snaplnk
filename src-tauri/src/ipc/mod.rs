@@ -1,3 +1,4 @@
+pub mod annotation;
 pub mod capture;
 mod images;
 pub mod pins;

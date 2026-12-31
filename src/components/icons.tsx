@@ -28,5 +28,11 @@ export function ToolIcon({ name }: { name: string }) {
   if (name === 'copy') return <Glyph><rect x="5" y="5" width="8" height="8" rx="1" /><path d="M3 11V3.5h7.5" /></Glyph>
   if (name === 'close') return <Glyph><path d="M4 4l8 8M12 4 4 12" /></Glyph>
   if (name === 'through') return <Glyph><path d="M3 8h4" /><path d="M8 5.5 10.5 8 8 10.5" /><path d="M2 2l12 12" /></Glyph>
+  if (name === 'clear') return <Glyph><path d="M3.5 5h9" /><path d="M6 5V3.5h4V5" /><path d="M5 5l.6 8h4.8l.6-8" /><path d="M7 7.5v3.5M9 7.5v3.5" /></Glyph>
+  if (name === 'eye') return <Glyph><path d="M2 8s2.4-4 6-4 6 4 6 4-2.4 4-6 4-6-4-6-4z" /><circle cx="8" cy="8" r="1.8" /></Glyph>
+  if (name === 'eye-off') return <Glyph><path d="M3.2 4.8C2.4 5.8 2 7 2 8s2.4 4 6 4c1.3 0 2.5-.4 3.4-1" /><path d="M6.4 4.2A6.7 6.7 0 0 1 8 4c3.6 0 6 4 6 4a9.2 9.2 0 0 1-1.3 1.7" /><path d="M2.5 2.5l11 11" /></Glyph>
+  if (name === 'board') return <Glyph><rect x="2.2" y="3" width="11.6" height="8.2" rx="1" /><path d="M5.5 13.5 8 11.2l2.5 2.3" /></Glyph>
+  if (name === 'camera') return <Glyph><path d="M2.5 5.5h2.2l1-1.5h4.6l1 1.5h2.2v7.5h-11z" /><circle cx="8" cy="9.2" r="2.2" /></Glyph>
+  if (name === 'cursor') return <Glyph><path d="M4 2.5 12 8.2 8.4 8.8 10.2 13 8.6 13.7 6.8 9.5 4 11.8z" /></Glyph>
   return null
 }

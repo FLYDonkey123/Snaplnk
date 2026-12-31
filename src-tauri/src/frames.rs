@@ -10,6 +10,7 @@ struct Entry {
     meta: Frame,
     bytes: Arc<Vec<u8>>,
     live: bool,
+    ink: bool,
 }
 
 #[derive(Default)]
@@ -22,12 +23,21 @@ impl FrameStore {
         format: FrameFormat,
         bytes: Vec<u8>,
     ) -> Result<Frame, &'static str> {
-        self.put(bounds, format, bytes, false)
+        self.put(bounds, format, bytes, false, false)
+    }
+
+    pub fn ink_png(&self, bounds: Rect, bytes: Vec<u8>) -> Result<Frame, &'static str> {
+        self.put(bounds, FrameFormat::Png, bytes, false, true)
+    }
+    pub fn is_ink(&self, id: &str) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|entries| entries.iter().any(|e| e.meta.frame_id == id && e.ink))
     }
 
     /// A visible pin or current capture must never silently lose its backing frame.
     pub fn live_png(&self, bounds: Rect, bytes: Vec<u8>) -> Result<Frame, &'static str> {
-        self.put(bounds, FrameFormat::Png, bytes, true)
+        self.put(bounds, FrameFormat::Png, bytes, true, false)
     }
 
     pub fn get(&self, id: &str) -> Option<(Frame, Arc<Vec<u8>>)> {
@@ -45,6 +55,7 @@ impl FrameStore {
         format: FrameFormat,
         bytes: Vec<u8>,
         live: bool,
+        ink: bool,
     ) -> Result<Frame, &'static str> {
         if bounds.width == 0 || bounds.height == 0 || bytes.is_empty() || bytes.len() > LIMIT {
             return Err("invalid frame size");
@@ -81,6 +92,7 @@ impl FrameStore {
             meta: meta.clone(),
             bytes: Arc::new(bytes),
             live,
+            ink,
         });
         Ok(meta)
     }
@@ -169,6 +181,17 @@ mod tests {
             assert_eq!(response.headers()["Content-Type"], mime);
             assert_eq!(response.body(), &bytes);
         }
+    }
+    #[test]
+    fn ink_origin_expires_with_frame() {
+        let store = FrameStore::default();
+        let png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let ink = store.ink_png(rect(), png.clone()).unwrap();
+        let pin = store.live_png(rect(), png).unwrap();
+        assert!(store.is_ink(&ink.frame_id));
+        assert!(!store.is_ink(&pin.frame_id));
+        store.remove(&ink.frame_id);
+        assert!(!store.is_ink(&ink.frame_id));
     }
     #[test]
     fn live_frames_require_explicit_release() {

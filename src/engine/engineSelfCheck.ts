@@ -12,6 +12,15 @@ import {
   stepGlyph,
   type Shape,
 } from './annotationEngine'
+import {
+  ANNOTATION_DRAW_TOOLS,
+  applyAnnotationAction,
+  applyAnnotationStatePatch,
+  DEFAULT_ANNOTATION_STATE,
+  handleAnnotationKey,
+  isTargetWindowEvent,
+  type AnnotationAction,
+} from './annotationSession'
 
 function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(message)
@@ -106,4 +115,103 @@ export function runEngineSelfCheck(): void {
   assert(pickedNearestToDeadZone.x === 0 && pickedNearestToDeadZone.height === 1080, 'dead-zone pointer resolves to nearest visible monitor')
   const pickedMonB = pickVisibleRect([monA, monB], { x: 2200, y: 1200 }, desktop)
   assert(pickedMonB.x === 1920 && pickedMonB.height === 1440, 'pointer on secondary taller monitor resolves to monB')
+
+  // Phase 2: Epic Pen screen annotation invariants
+  const boardEngine = new AnnotationEngine()
+  boardEngine.bounds = { x: 0, y: 0, width: 1920, height: 1080 }
+  boardEngine.add(rect(createId(), 20, 20, 120, 80))
+  boardEngine.add({ id: createId(), type: 'ellipse', x: 180, y: 40, w: 90, h: 60, style: { color: '#0078d4', width: 4 } })
+  boardEngine.add({ id: createId(), type: 'line', x1: 10, y1: 10, x2: 200, y2: 120, style: { color: '#107c10', width: 3 } })
+  assert(boardEngine.items.length === 3, 'phase 2 seed strokes')
+
+  // Passthrough mode must ignore Esc and Ctrl+Z completely
+  const passEsc = handleAnnotationKey({ key: 'Escape' }, 'passthrough', boardEngine, false)
+  assert(passEsc.handled === false && boardEngine.items.length === 3, 'passthrough ignores Esc')
+  const passUndo = handleAnnotationKey({ key: 'z', ctrlKey: true }, 'passthrough', boardEngine, false)
+  assert(passUndo.handled === false && boardEngine.items.length === 3, 'passthrough ignores Ctrl+Z')
+
+  // Typing in text input must not trigger Esc clear
+  const typingEsc = handleAnnotationKey({ key: 'Escape' }, 'draw', boardEngine, true)
+  assert(typingEsc.handled === false && boardEngine.items.length === 3, 'typing ignores Esc clear')
+
+  // Draw mode: Esc clears all, Ctrl+Z restores every stroke, Ctrl+Y redoes clear
+  const drawEsc = handleAnnotationKey({ key: 'Escape' }, 'draw', boardEngine, false)
+  assert(drawEsc.handled && drawEsc.kind === 'clear' && drawEsc.changed && boardEngine.items.length === 0, 'draw mode Esc clears all')
+  const drawUndo = handleAnnotationKey({ key: 'z', ctrlKey: true }, 'draw', boardEngine, false)
+  assert(drawUndo.handled && drawUndo.kind === 'undo' && drawUndo.changed && boardEngine.items.length === 3, 'draw mode Ctrl+Z restores all strokes after Esc')
+  const drawRedo = handleAnnotationKey({ key: 'y', ctrlKey: true }, 'draw', boardEngine, false)
+  assert(drawRedo.handled && drawRedo.kind === 'redo' && drawRedo.changed && boardEngine.items.length === 0, 'draw mode Ctrl+Y redoes clear')
+  handleAnnotationKey({ key: 'z', ctrlKey: true }, 'draw', boardEngine, false)
+  assert(boardEngine.items.length === 3, 'restored after redo')
+
+  // Surface cycling (transparent -> whiteboard -> blackboard -> transparent) & ink visibility toggle
+  let session = { ...DEFAULT_ANNOTATION_STATE }
+  session = applyAnnotationAction(session, { type: 'cycleSurface' }, boardEngine).state
+  assert(session.surface === 'whiteboard', 'cycle to whiteboard')
+  session = applyAnnotationAction(session, { type: 'cycleSurface' }, boardEngine).state
+  assert(session.surface === 'blackboard', 'cycle to blackboard')
+  session = applyAnnotationAction(session, { type: 'cycleSurface' }, boardEngine).state
+  assert(session.surface === 'transparent', 'cycle back to transparent')
+
+  session = applyAnnotationAction(session, { type: 'toggleInkHidden' }, boardEngine).state
+  assert(session.inkHidden === true && boardEngine.items.length === 3, 'hide ink keeps strokes intact')
+  session = applyAnnotationAction(session, { type: 'toggleInkHidden' }, boardEngine).state
+  assert(session.inkHidden === false, 'show ink restores visibility')
+
+  // Verify all 8 Phase 2 drawing tools switch cleanly
+  assert(ANNOTATION_DRAW_TOOLS.length === 8, 'all 8 annotation tools registered')
+  for (const item of ANNOTATION_DRAW_TOOLS) {
+    session = applyAnnotationAction(session, { type: 'setTool', tool: item.id }, boardEngine).state
+    assert(session.tool === item.id, `switch tool ${item.id}`)
+  }
+
+  // Verify backend AnnotationState { active, mode, board, visible } patch mapping
+  const syncedBackend = applyAnnotationStatePatch(session, {
+    active: true,
+    mode: 'passthrough',
+    board: 'blackboard',
+    visible: false,
+  })
+  assert(
+    syncedBackend.mode === 'passthrough' && syncedBackend.surface === 'blackboard' && syncedBackend.inkHidden === true,
+    'backend board/visible fields map to surface/inkHidden',
+  )
+
+  // Dual-window single undo: backend emits to both 'annotation' and 'annotation-toolbar',
+  // window-scoped listener on 'annotation' only executes undo once (3 strokes -> 2 strokes).
+  const dualEngine = new AnnotationEngine()
+  dualEngine.bounds = { x: 0, y: 0, width: 1920, height: 1080 }
+  dualEngine.add(rect(createId(), 10, 10, 50, 50))
+  dualEngine.add(rect(createId(), 80, 10, 50, 50))
+  dualEngine.add(rect(createId(), 150, 10, 50, 50))
+  assert(dualEngine.items.length === 3, 'dual-window seed 3 strokes')
+  let dualState = { ...DEFAULT_ANNOTATION_STATE }
+  const emittedTargets: Array<{ target: string; action: AnnotationAction }> = [
+    { target: 'annotation', action: { type: 'undo' } },
+    { target: 'annotation-toolbar', action: { type: 'undo' } },
+  ]
+  for (const delivery of emittedTargets) {
+    if (isTargetWindowEvent(delivery.target, 'annotation')) {
+      dualState = applyAnnotationAction(dualState, delivery.action, dualEngine, { authoritativeState: true }).state
+    }
+  }
+  assert(dualEngine.items.length === 2 && dualState.shapeCount === 2, 'dual-window single undo removes exactly 1 stroke (3 -> 2)')
+
+  // Idempotent state + action under Tauri authoritativeState: no double-flip on cycleSurface / toggleInkHidden
+  let idemState = { ...DEFAULT_ANNOTATION_STATE }
+  idemState = applyAnnotationStatePatch(idemState, { active: true, board: 'whiteboard', visible: true })
+  assert(idemState.surface === 'whiteboard', 'state sets whiteboard')
+  idemState = applyAnnotationAction(idemState, { type: 'cycleSurface' }, dualEngine, { authoritativeState: true }).state
+  assert(idemState.surface === 'whiteboard', 'cycleSurface action after state does not double-flip')
+
+  idemState = applyAnnotationStatePatch(idemState, { active: true, board: 'whiteboard', visible: false })
+  assert(idemState.inkHidden === true, 'state hides ink')
+  idemState = applyAnnotationAction(idemState, { type: 'toggleInkHidden' }, dualEngine, { authoritativeState: true }).state
+  assert(idemState.inkHidden === true, 'relative toggleInkHidden action after state does not double-flip')
+
+  // Explicit absolute surface/hidden values still apply idempotently
+  idemState = applyAnnotationAction(idemState, { type: 'setSurface', surface: 'blackboard' }, dualEngine, { authoritativeState: true }).state
+  assert(idemState.surface === 'blackboard', 'explicit setSurface applies idempotently')
+  idemState = applyAnnotationAction(idemState, { type: 'toggleInkHidden', hidden: false }, dualEngine, { authoritativeState: true }).state
+  assert(idemState.inkHidden === false, 'explicit toggleInkHidden(false) applies idempotently')
 }

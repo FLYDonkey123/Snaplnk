@@ -88,6 +88,21 @@ pub trait WindowDetector {
 }
 
 pub trait OverlayController {
+    fn foreground(&self) -> usize {
+        0
+    }
+    fn ink_mode(
+        &self,
+        _board: &WebviewWindow,
+        _tools: &WebviewWindow,
+        _pass: bool,
+        _previous: usize,
+    ) -> Result<()> {
+        Err("annotation unsupported".into())
+    }
+    fn flush_desktop(&self) -> Result<()> {
+        Ok(())
+    }
     fn place_physical(&self, _w: &WebviewWindow, _bounds: &Rect) -> Result<()> {
         Err("physical window positioning unsupported".into())
     }

@@ -72,12 +72,19 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(frames::FrameStore::default())
         .manage(ipc::capture::Capture::default())
+        .manage(ipc::annotation::Controller::default())
         .manage(ipc::pins::Pins::default())
         .register_uri_scheme_protocol("snapink", |ctx, req| {
             ctx.app_handle().state::<frames::FrameStore>().respond(&req)
         })
         .invoke_handler(tauri::generate_handler![
             ipc::capture_get_monitors,
+            ipc::annotation::annotation_toggle,
+            ipc::annotation::annotation_get_state,
+            ipc::annotation::annotation_set_mode,
+            ipc::annotation::annotation_dispatch_action,
+            ipc::annotation::annotation_resize_toolbar,
+            ipc::annotation::annotation_capture_with_ink,
             ipc::capture::capture_start,
             ipc::capture::capture_detect_windows,
             ipc::capture::capture_save_clipboard,

@@ -1,3 +1,4 @@
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { clampToVisibleRect, pickVisibleRect, type Point } from '../engine/annotationEngine'
 import type { Rect } from '../types/ipc'
@@ -52,12 +53,16 @@ export function FloatingToolbar({
   anchor,
   bounds,
   visibleRects,
+  windowDrag = false,
+  onOrientationChange,
   children,
 }: {
   storageKey: string
   anchor?: ToolbarAnchor | null
   bounds?: ToolbarRect | null
   visibleRects?: readonly ToolbarRect[]
+  windowDrag?: boolean
+  onOrientationChange?: (orientation: ToolbarOrientation) => void
   children: ReactNode
 }) {
   const saved = useRef(readDock(storageKey))
@@ -90,6 +95,12 @@ export function FloatingToolbar({
   }
 
   useLayoutEffect(() => {
+    onOrientationChange?.(orientation)
+    if (windowDrag) {
+      remember({ x: posRef.current.x, y: posRef.current.y, orientation })
+      setReady(true)
+      return
+    }
     const nextBounds = isValidRect(bounds) ? bounds : null
     if (!sameRect(lastBoundsRef.current, nextBounds)) {
       lastBoundsRef.current = nextBounds
@@ -121,7 +132,7 @@ export function FloatingToolbar({
     }
     if (placed.current) remember({ x: clamped.x, y: clamped.y, orientation })
     setReady(true)
-  }, [anchor, bounds, visibleRects, orientation, tick, storageKey])
+  }, [anchor, bounds, visibleRects, orientation, tick, storageKey, windowDrag, onOrientationChange])
 
   useEffect(() => {
     const onResize = () => setTick((value) => value + 1)
@@ -141,8 +152,13 @@ export function FloatingToolbar({
   }
 
   function onHandleDown(event: ReactPointerEvent<HTMLButtonElement>) {
+    if (event.button !== 0) return
     event.preventDefault()
     event.stopPropagation()
+    if (windowDrag) {
+      void getCurrentWindow().startDragging().catch(() => {})
+      return
+    }
     drag.current = { dx: event.clientX - posRef.current.x, dy: event.clientY - posRef.current.y, pointer: event.pointerId }
     event.currentTarget.setPointerCapture(event.pointerId)
   }
@@ -185,15 +201,21 @@ export function FloatingToolbar({
   const renderLimit = visibleRects && visibleRects.length > 0
     ? pickVisibleRect(visibleRects, pos, fallbackLimit)
     : fallbackLimit
-  const limitStyle = orientation === 'horizontal'
-    ? { maxWidth: Math.max(42, renderLimit.width - 16) }
-    : { maxHeight: Math.max(42, renderLimit.height - 16) }
+  const limitStyle = windowDrag
+    ? undefined
+    : orientation === 'horizontal'
+      ? { maxWidth: Math.max(42, renderLimit.width - 16) }
+      : { maxHeight: Math.max(42, renderLimit.height - 16) }
 
   return (
     <div
       ref={rootRef}
-      className={`float-bar glass ${orientation}`}
-      style={{ left: pos.x, top: pos.y, visibility: ready ? 'visible' : 'hidden', ...limitStyle }}
+      className={`float-bar glass ${orientation}${windowDrag ? ' window-docked' : ''}`}
+      style={
+        windowDrag
+          ? { visibility: ready ? 'visible' : 'hidden' }
+          : { left: pos.x, top: pos.y, visibility: ready ? 'visible' : 'hidden', ...limitStyle }
+      }
       data-orientation={orientation}
       onPointerDown={(event) => event.stopPropagation()}
     >

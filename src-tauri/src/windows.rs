@@ -1,5 +1,5 @@
 use crate::ipc::{
-    capture, pins,
+    annotation, capture, pins,
     types::{CaptureMode, CaptureStart},
 };
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
@@ -12,7 +12,7 @@ const POOL: [&str; 5] = [
     "settings",
 ];
 
-fn obtain(app: &AppHandle, label: &str) -> tauri::Result<WebviewWindow> {
+pub(crate) fn obtain(app: &AppHandle, label: &str) -> tauri::Result<WebviewWindow> {
     if let Some(window) = app.get_webview_window(label) {
         return Ok(window);
     }
@@ -20,24 +20,49 @@ fn obtain(app: &AppHandle, label: &str) -> tauri::Result<WebviewWindow> {
         label,
         "capture" | "annotation" | "annotation-toolbar" | "pin"
     );
-    let window = WebviewWindowBuilder::new(
+    let ink = matches!(label, "annotation" | "annotation-toolbar");
+    let builder = WebviewWindowBuilder::new(
         app,
         label,
         WebviewUrl::App(format!("index.html#{label}").into()),
     )
     .visible(false)
-    .decorations(label != "capture")
-    .shadow(label != "capture")
-    .resizable(label != "capture")
+    .decorations(!overlay)
+    .shadow(!overlay)
+    .resizable(!overlay)
+    .focusable(label != "annotation-toolbar")
     .focused(false)
     .title("瞬墨 · SnapInk")
     .inner_size(640., 400.)
     .skip_taskbar(overlay)
-    .always_on_top(overlay)
-    .build()?;
+    .always_on_top(overlay);
+    #[cfg(windows)]
+    let builder = if label == "annotation-toolbar" {
+        builder
+            .transparent(true)
+            .owner(&obtain(app, "annotation")?)?
+    } else {
+        builder.transparent(ink)
+    };
+    let window = builder.build()?;
     let handle = app.clone();
     let id = label.to_owned();
     window.on_window_event(move |event| {
+        if ink
+            && matches!(
+                event,
+                WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
+            )
+        {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+            }
+            let app = handle.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = annotation::stop(&app);
+            });
+            return;
+        }
         if let WindowEvent::CloseRequested { api, .. } = event {
             api.prevent_close();
             if id == "capture" {
@@ -49,13 +74,6 @@ fn obtain(app: &AppHandle, label: &str) -> tauri::Result<WebviewWindow> {
             }
             if let Some(w) = handle.get_webview_window(&id) {
                 let _ = w.hide();
-            }
-            if matches!(id.as_str(), "annotation" | "annotation-toolbar") {
-                for name in ["annotation", "annotation-toolbar"] {
-                    if let Some(w) = handle.get_webview_window(name) {
-                        let _ = w.hide();
-                    }
-                }
             }
         }
     });
@@ -69,11 +87,16 @@ pub fn prewarm(app: &AppHandle) -> tauri::Result<()> {
 }
 
 pub fn dispatch(app: &AppHandle, action: &str) {
-    if matches!(action, "capture" | "pin" | "translate" | "ocr") || action.starts_with("pin-") {
+    if matches!(
+        action,
+        "capture" | "pin" | "translate" | "ocr" | "annotation"
+    ) || action.starts_with("pin-")
+    {
         let app = app.clone();
         let action = action.to_owned();
         tauri::async_runtime::spawn_blocking(move || {
             let result = match action.as_str() {
+                "annotation" => annotation::toggle(&app).map(|_| ()),
                 "pin" => pins::toggle(&app).map(|_| ()),
                 id if id.starts_with("pin-") => pins::recall(&app, &id[4..]),
                 other => {
@@ -110,18 +133,10 @@ fn activate(app: &AppHandle, action: &str) -> tauri::Result<()> {
             return Ok(());
         }
         "input-translate" => "translate",
-        "annotation" | "settings" => action,
+        "settings" => action,
         _ => return Ok(()),
     };
     let window = obtain(app, label)?;
-    if label == "annotation" {
-        let toolbar = obtain(app, "annotation-toolbar")?;
-        if window.is_visible()? {
-            toolbar.hide()?;
-            return window.hide();
-        }
-        toolbar.show()?;
-    }
     window.show()?;
     window.unminimize()?;
     window.set_focus()

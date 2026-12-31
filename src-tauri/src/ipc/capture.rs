@@ -162,10 +162,13 @@ pub async fn capture_save_file(
     png_bytes: Option<Vec<u8>>,
     path: Option<PathBuf>,
 ) -> Reply<String> {
+    let ink = app
+        .state::<FrameStore>()
+        .is_ink(&input.save.selection.frame_id);
     let pixels = selected(
         &app.state::<FrameStore>(),
         input.save.selection,
         input.png_bytes.or(png_bytes),
     )?;
-    persist(&app, pixels, input.save.format, input.path.or(path))
+    persist(&app, pixels, input.save.format, input.path.or(path), ink)
 }

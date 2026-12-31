@@ -129,8 +129,25 @@ pub fn persist(
     pixels: Pixels,
     format: FrameFormat,
     path: Option<PathBuf>,
+    ink: bool,
 ) -> Reply<String> {
     let data = encode(&pixels, &format)?;
+    save_encoded(
+        app,
+        &data,
+        format,
+        path,
+        if ink { "SnapInk_Ink" } else { "SnapInk" },
+    )
+}
+
+pub fn save_encoded(
+    app: &AppHandle,
+    data: &[u8],
+    format: FrameFormat,
+    path: Option<PathBuf>,
+    prefix: &str,
+) -> Reply<String> {
     let ext = if format == FrameFormat::Png {
         "png"
     } else {
@@ -153,7 +170,7 @@ pub fn persist(
         fs::create_dir_all(&folder).map_err(failure)?;
         let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
         folder.join(format!(
-            "SnapInk_{:04}{:02}{:02}_{:02}{:02}{:02}.{ext}",
+            "{prefix}_{:04}{:02}{:02}_{:02}{:02}{:02}.{ext}",
             now.year(),
             now.month() as u8,
             now.day(),
@@ -170,7 +187,7 @@ pub fn persist(
             .open(&candidate)
         {
             Ok(mut file) => {
-                if let Err(e) = file.write_all(&data) {
+                if let Err(e) = file.write_all(data) {
                     drop(file);
                     let _ = fs::remove_file(&candidate);
                     return Err(failure(e));

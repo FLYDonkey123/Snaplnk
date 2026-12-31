@@ -13,6 +13,38 @@ pub struct Native(pub tauri::AppHandle);
 
 #[cfg(test)]
 impl Native {
+    pub(crate) fn verify_annotation_style(
+        &self,
+        board: &WebviewWindow,
+        tools: &WebviewWindow,
+        pass: bool,
+    ) {
+        let canvas = board.hwnd().unwrap().0 as HWND;
+        let bar = tools.hwnd().unwrap().0 as HWND;
+        unsafe {
+            let flags = GetWindowLongW(canvas, GWL_EXSTYLE) as u32;
+            let tool_flags = GetWindowLongW(bar, GWL_EXSTYLE) as u32;
+            let mask = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+            assert_eq!(flags & mask, if pass { mask } else { 0 });
+            assert_eq!(tool_flags & WS_EX_TRANSPARENT, 0);
+            assert_ne!(tool_flags & WS_EX_TOPMOST, 0);
+            assert_eq!(GetWindow(bar, GW_OWNER), canvas);
+            assert!(!focus_candidate(canvas));
+            assert!(!focus_candidate(bar));
+            if pass {
+                assert_ne!(GetForegroundWindow(), canvas);
+                assert_ne!(GetForegroundWindow(), bar);
+            } else {
+                assert_eq!(GetForegroundWindow(), canvas);
+                let mut info = GUITHREADINFO {
+                    cbSize: size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                assert_ne!(GetGUIThreadInfo(0, &mut info), 0);
+                assert!(info.hwndFocus == canvas || IsChild(canvas, info.hwndFocus) != 0);
+            }
+        }
+    }
     pub(crate) fn verify_pin_style(&self, w: &WebviewWindow, through: bool, alpha: u8) {
         let hwnd = w.hwnd().unwrap().0 as HWND;
         let mut actual = 0;
@@ -235,7 +267,7 @@ impl ScreenCapturer for Native {
 fn eligible(visible: bool, minimized: bool, cloaked: u32, pid: u32) -> bool {
     visible && !minimized && cloaked == 0 && pid != 0 && pid != std::process::id()
 }
-unsafe extern "system" fn window_callback(hwnd: HWND, data: LPARAM) -> i32 {
+unsafe fn eligible_window(hwnd: HWND) -> bool {
     let mut pid = 0;
     GetWindowThreadProcessId(hwnd, &mut pid);
     let mut cloaked = 0u32;
@@ -245,12 +277,15 @@ unsafe extern "system" fn window_callback(hwnd: HWND, data: LPARAM) -> i32 {
         (&mut cloaked as *mut u32).cast(),
         size_of::<u32>() as u32,
     );
-    if !eligible(
+    eligible(
         IsWindowVisible(hwnd) != 0,
         IsIconic(hwnd) != 0,
         cloaked,
         pid,
-    ) {
+    )
+}
+unsafe extern "system" fn window_callback(hwnd: HWND, data: LPARAM) -> i32 {
+    if !eligible_window(hwnd) {
         return 1;
     }
     let mut r = RECT::default();
@@ -314,7 +349,135 @@ fn layered(w: &WebviewWindow, through: Option<bool>, alpha: u8) -> Result<()> {
     }
     Ok(())
 }
+fn ink_style(hwnd: HWND, add: u32, remove: u32) -> Result<()> {
+    // Preserve unrelated Tao styles and refresh hit testing without activation.
+    unsafe {
+        SetLastError(0);
+        let old = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        if old == 0 && GetLastError() != 0 {
+            return Err(last_error());
+        }
+        let style = (old as u32 | add) & !remove;
+        SetLastError(0);
+        if SetWindowLongW(hwnd, GWL_EXSTYLE, style as i32) == 0 && GetLastError() != 0 {
+            return Err(last_error());
+        }
+        if SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+        ) == 0
+        {
+            return Err(last_error());
+        }
+    }
+    Ok(())
+}
+unsafe fn focus_candidate(hwnd: HWND) -> bool {
+    !hwnd.is_null()
+        && eligible_window(hwnd)
+        && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE == 0
+        && hwnd != GetShellWindow()
+}
+unsafe extern "system" fn next_application(hwnd: HWND, data: LPARAM) -> i32 {
+    if focus_candidate(hwnd) {
+        // EnumWindows calls us synchronously with a pointer to a local HWND.
+        *(data as *mut HWND) = hwnd;
+        return 0;
+    }
+    1
+}
+
+fn focus_board(board: &WebviewWindow, canvas: HWND) -> Result<()> {
+    if board.is_minimized().map_err(|e| e.to_string())? {
+        board.unminimize().map_err(|e| e.to_string())?;
+    }
+    board.show().map_err(|e| e.to_string())?;
+    // Foreground activation can be denied by Windows. Tao's focus request
+    // is queued on the owning UI thread, so verify it from this worker.
+    if unsafe { SetForegroundWindow(canvas) } == 0 || unsafe { GetForegroundWindow() } != canvas {
+        board.set_focus().map_err(|e| e.to_string())?;
+    }
+    for _ in 0..30 {
+        if unsafe { GetForegroundWindow() } == canvas
+            && board.is_visible().map_err(|e| e.to_string())?
+        {
+            return board.as_ref().set_focus().map_err(|e| e.to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Err("Windows denied keyboard focus to the annotation board".into())
+}
 impl OverlayController for Native {
+    fn foreground(&self) -> usize {
+        unsafe { GetForegroundWindow() as usize }
+    }
+    fn flush_desktop(&self) -> Result<()> {
+        if unsafe { DwmFlush() } < 0 {
+            return Err("desktop composition flush failed".into());
+        }
+        Ok(())
+    }
+    fn ink_mode(
+        &self,
+        board: &WebviewWindow,
+        tools: &WebviewWindow,
+        pass: bool,
+        previous: usize,
+    ) -> Result<()> {
+        let canvas = board.hwnd().map_err(|e| e.to_string())?.0 as HWND;
+        let toolbar = tools.hwnd().map_err(|e| e.to_string())?.0 as HWND;
+        let flags = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+        if pass {
+            ink_style(canvas, flags, 0)?;
+            if unsafe { SetLayeredWindowAttributes(canvas, 0, 255, LWA_ALPHA) } == 0 {
+                return Err(last_error());
+            }
+        } else {
+            // A layered window can pass fully transparent pixels through even in draw mode.
+            ink_style(canvas, 0, flags)?;
+        }
+        ink_style(toolbar, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT)?;
+        unsafe {
+            let owns_focus = || {
+                let foreground = GetForegroundWindow();
+                foreground == canvas || foreground == toolbar
+            };
+            if !pass {
+                focus_board(board, canvas)?;
+            } else if owns_focus() {
+                let target = previous as HWND;
+                // eligible_window excludes every SnapInk HWND by process ID,
+                // including the toolbar and any floating pins.
+                if focus_candidate(target) {
+                    SetForegroundWindow(target);
+                }
+                if owns_focus() {
+                    let mut next: HWND = null_mut();
+                    EnumWindows(Some(next_application), &mut next as *mut HWND as LPARAM);
+                    if focus_candidate(next) {
+                        SetForegroundWindow(next);
+                    }
+                }
+                if owns_focus() {
+                    // No eligible foreground application. Hide both overlays to
+                    // release activation, then restore the pair without activating.
+                    ShowWindow(toolbar, SW_HIDE);
+                    ShowWindow(canvas, SW_HIDE);
+                    ShowWindow(canvas, SW_SHOWNOACTIVATE);
+                    ShowWindow(toolbar, SW_SHOWNOACTIVATE);
+                }
+                if owns_focus() {
+                    return Err("cannot release annotation keyboard focus".into());
+                }
+            }
+        }
+        Ok(())
+    }
     fn place_physical(&self, w: &WebviewWindow, bounds: &Rect) -> Result<()> {
         let _scope = DpiScope::enter()?;
         let hwnd = w.hwnd().map_err(|e| e.to_string())?.0 as HWND;
@@ -432,6 +595,14 @@ impl SecretStore for Native {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn focus_transfer_excludes_minimized_and_snapink_windows() {
+        let own = std::process::id();
+        assert!(!eligible(true, true, 0, own + 1));
+        assert!(!eligible(true, false, 0, own));
+        assert!(!eligible(true, false, 1, own + 1));
+        assert!(eligible(true, false, 0, own + 1));
+    }
     #[test]
     fn filters_hidden_minimized_cloaked_and_own_windows() {
         let other = std::process::id() + 1;

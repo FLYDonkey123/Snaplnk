@@ -109,7 +109,13 @@ html[data-route="capture"] body,
 html[data-route="capture"] #root,
 html[data-route="pin"],
 html[data-route="pin"] body,
-html[data-route="pin"] #root {
+html[data-route="pin"] #root,
+html[data-route="annotation"],
+html[data-route="annotation"] body,
+html[data-route="annotation"] #root,
+html[data-route="annotation-toolbar"],
+html[data-route="annotation-toolbar"] body,
+html[data-route="annotation-toolbar"] #root {
   background: transparent;
   overflow: hidden;
 }

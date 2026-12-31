@@ -1,0 +1,235 @@
+.annotation-root {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  user-select: none;
+  touch-action: none;
+}
+
+.annotation-root.is-passthrough {
+  pointer-events: none;
+}
+
+.annotation-preview-bg {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(circle at 18% 20%, rgba(0, 103, 192, 0.14), transparent 44%),
+    radial-gradient(circle at 82% 78%, rgba(116, 77, 169, 0.14), transparent 46%),
+    var(--app-bg);
+  pointer-events: none;
+}
+
+.annotation-preview-card {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: min(520px, calc(100vw - 64px));
+  padding: 24px 28px;
+  pointer-events: none;
+}
+
+.annotation-preview-card small {
+  color: var(--accent);
+  letter-spacing: 0.08em;
+}
+
+.annotation-preview-card h2 {
+  margin: 8px 0 6px;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.annotation-preview-card p {
+  margin: 0;
+  color: var(--muted);
+}
+
+.annotation-surface {
+  position: absolute;
+  inset: 0;
+  transition: background-color 140ms ease;
+}
+
+.annotation-surface[data-surface="transparent"] {
+  background: transparent;
+}
+
+.annotation-surface[data-surface="whiteboard"] {
+  background: #f7f8fa;
+}
+
+.annotation-surface[data-surface="blackboard"] {
+  background: #1b2421;
+}
+
+.annotation-canvas-wrap {
+  position: absolute;
+  inset: 0;
+  cursor: crosshair;
+  transition: opacity 120ms ease;
+}
+
+.annotation-canvas-wrap.is-hidden {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.annotation-root.is-passthrough .annotation-canvas-wrap {
+  pointer-events: none;
+  cursor: default;
+}
+
+.annotation-mode-badge {
+  position: fixed;
+  left: 50%;
+  top: 14px;
+  transform: translateX(-50%);
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  font-size: 12px;
+  color: var(--fg);
+  pointer-events: none;
+}
+
+.annotation-toolbar-shell {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  background: transparent;
+}
+
+.annotation-toolbar-shell.window-mode {
+  display: block;
+  padding: 0;
+}
+
+.annotation-toolbar-content {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px;
+  width: max-content;
+  height: max-content;
+}
+
+.float-bar.window-docked {
+  position: relative;
+  left: auto !important;
+  top: auto !important;
+}
+
+.float-bar.window-docked.horizontal,
+.float-bar.window-docked.horizontal .float-bar-body {
+  max-width: none;
+  overflow: visible;
+}
+
+.float-bar.window-docked.vertical,
+.float-bar.window-docked.vertical .float-bar-body {
+  max-height: none;
+  overflow: visible;
+}
+
+.mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--stroke-strong);
+  border-radius: var(--radius-sm);
+  background: var(--hover);
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.mode-toggle:hover {
+  background: var(--accent-soft);
+}
+
+.mode-toggle.is-draw {
+  border-color: rgba(16, 124, 16, 0.35);
+  background: rgba(16, 124, 16, 0.14);
+}
+
+.mode-toggle.is-passthrough {
+  border-color: rgba(245, 158, 11, 0.4);
+  background: rgba(245, 158, 11, 0.16);
+}
+
+.float-bar.vertical .mode-toggle {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  gap: 0;
+}
+
+.float-bar.vertical .mode-toggle-label {
+  display: none;
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+
+.status-dot.draw {
+  background: #16a34a;
+  box-shadow: 0 0 0 2px rgba(22, 163, 74, 0.24);
+}
+
+.status-dot.passthrough {
+  background: #f59e0b;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.24);
+}
+
+.toolbar-mode-tip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.toolbar-mode-tip.floating-tip {
+  position: fixed;
+  left: 12px;
+  bottom: 12px;
+  z-index: 25;
+}
+
+.surface-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  border: 1px solid var(--stroke-strong);
+  display: inline-block;
+}
+
+.surface-dot[data-surface="transparent"] {
+  background: linear-gradient(135deg, transparent 45%, var(--muted) 45%, var(--muted) 55%, transparent 55%);
+}
+
+.surface-dot[data-surface="whiteboard"] {
+  background: #f7f8fa;
+}
+
+.surface-dot[data-surface="blackboard"] {
+  background: #1b2421;
+}

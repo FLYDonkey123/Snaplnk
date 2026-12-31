@@ -366,6 +366,7 @@ mod tests {
             capture::close(app, None)?;
             assert!(store.get(&next.frame_id).is_none());
             assert!(!overlay.is_visible().map_err(failure)?);
+            crate::ipc::annotation::exercise(app)?;
             Ok(())
         }
         let app = tauri::Builder::default()
@@ -373,6 +374,7 @@ mod tests {
             .manage(FrameStore::default())
             .manage(Pins::default())
             .manage(capture::Capture::default())
+            .manage(crate::ipc::annotation::Controller::default())
             .setup(|app| {
                 app.manage(Submenu::with_id(app, "pin-history-menu", "History", true)?);
                 crate::windows::prewarm(app.handle())?;
