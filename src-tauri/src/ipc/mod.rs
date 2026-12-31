@@ -1,11 +1,13 @@
 pub mod annotation;
 pub mod capture;
+pub mod config;
 mod images;
 pub mod pins;
+pub mod translate;
 pub mod types;
-use crate::platform::{Native, ScreenCapturer, SecretStore};
+use crate::platform::{Native, ScreenCapturer};
 use tauri::AppHandle;
-use tauri_plugin_autostart::ManagerExt;
+
 use types::*;
 
 fn internal(message: String) -> IpcError {
@@ -18,31 +20,6 @@ fn internal(message: String) -> IpcError {
 #[tauri::command]
 pub fn capture_get_monitors(app: AppHandle) -> Result<Vec<Monitor>, IpcError> {
     Native(app).monitors().map_err(internal)
-}
-
-#[tauri::command]
-pub fn autostart_set(app: AppHandle, input: Switch) -> Result<(), IpcError> {
-    let manager = app.autolaunch();
-    if input.enabled {
-        manager.enable()
-    } else {
-        manager.disable()
-    }
-    .map_err(|e| internal(e.to_string()))
-}
-
-#[tauri::command]
-pub fn secret_set(app: AppHandle, input: Secret) -> Result<(), IpcError> {
-    Native(app)
-        .set(&input.provider_id, &input.api_key)
-        .map_err(internal)
-}
-#[tauri::command]
-pub fn secret_has(app: AppHandle, input: ProviderRef) -> Result<bool, IpcError> {
-    Native(app)
-        .get(&input.provider_id)
-        .map(|v| v.is_some())
-        .map_err(internal)
 }
 
 #[cfg(test)]

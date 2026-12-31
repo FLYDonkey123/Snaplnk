@@ -33,7 +33,16 @@ pub(crate) fn obtain(app: &AppHandle, label: &str) -> tauri::Result<WebviewWindo
     .focusable(label != "annotation-toolbar")
     .focused(false)
     .title("瞬墨 · SnapInk")
-    .inner_size(640., 400.)
+    .inner_size(
+        if label == "settings" { 960. } else { 640. },
+        if label == "settings" {
+            720.
+        } else if label == "translate" {
+            540.
+        } else {
+            400.
+        },
+    )
     .skip_taskbar(overlay)
     .always_on_top(overlay);
     #[cfg(windows)]
@@ -48,6 +57,16 @@ pub(crate) fn obtain(app: &AppHandle, label: &str) -> tauri::Result<WebviewWindo
     let handle = app.clone();
     let id = label.to_owned();
     window.on_window_event(move |event| {
+        if id == "translate"
+            && matches!(
+                event,
+                WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
+            )
+        {
+            if let Some(streams) = handle.try_state::<crate::ipc::translate::Streams>() {
+                streams.cancel(&id, None);
+            }
+        }
         if ink
             && matches!(
                 event,
@@ -139,5 +158,6 @@ fn activate(app: &AppHandle, action: &str) -> tauri::Result<()> {
     let window = obtain(app, label)?;
     window.show()?;
     window.unminimize()?;
-    window.set_focus()
+    window.set_focus()?;
+    window.as_ref().set_focus()
 }

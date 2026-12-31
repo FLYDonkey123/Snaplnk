@@ -3,9 +3,9 @@ pub mod ipc;
 pub mod platform;
 mod windows;
 
-use ipc::types::{Action, Shortcut};
-use tauri::{menu::MenuBuilder, tray::TrayIconBuilder, Emitter, Manager};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+mod config;
+mod llm;
+use tauri::{menu::MenuBuilder, tray::TrayIconBuilder, Manager};
 
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let history = tauri::menu::Submenu::with_id(app, "pin-history-menu", "贴图历史", true)?;
@@ -32,32 +32,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         )
         .on_menu_event(|app, event| windows::dispatch(app, event.id().as_ref()))
         .build(app)?;
+    ipc::config::setup(app.handle())?;
     windows::prewarm(app.handle())?;
-    for (key, label, action) in [
-        ("F1", "capture", Action::Capture),
-        ("F3", "pin", Action::Pin),
-        ("Alt+D", "annotation", Action::Annotation),
-        ("Alt+T", "translate", Action::Translate),
-        ("Alt+O", "ocr", Action::Ocr),
-    ] {
-        let result = app
-            .global_shortcut()
-            .on_shortcut(key, move |app, _, event| {
-                if event.state() == ShortcutState::Pressed {
-                    windows::dispatch(app, label)
-                }
-            });
-        if let Err(err) = result {
-            eprintln!("Shortcut {key} unavailable: {err}");
-            let _ = app.emit(
-                "shortcut:conflict",
-                Shortcut {
-                    action,
-                    accelerator: key.into(),
-                },
-            );
-        }
-    }
     Ok(())
 }
 
@@ -71,6 +47,7 @@ pub fn run() {
         )
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(frames::FrameStore::default())
+        .manage(ipc::translate::Streams::default())
         .manage(ipc::capture::Capture::default())
         .manage(ipc::annotation::Controller::default())
         .manage(ipc::pins::Pins::default())
@@ -95,9 +72,18 @@ pub fn run() {
             ipc::pins::pin_set_click_through,
             ipc::pins::pin_close,
             ipc::pins::pin_toggle_all,
-            ipc::autostart_set,
-            ipc::secret_set,
-            ipc::secret_has
+            ipc::config::autostart_set,
+            ipc::config::config_get,
+            ipc::config::config_save,
+            ipc::config::settings_get,
+            ipc::config::settings_update,
+            ipc::config::shortcut_update,
+            ipc::config::secret_set,
+            ipc::config::secret_has,
+            ipc::config::secret_delete,
+            ipc::translate::llm_test_connection,
+            ipc::translate::llm_translate_stream,
+            ipc::translate::llm_cancel_stream
         ])
         .setup(setup)
         .run(tauri::generate_context!())

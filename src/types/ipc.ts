@@ -4,6 +4,7 @@ export type CaptureMode = "capture" | "translate" | "ocr"
 export type AnnotationMode = "draw" | "passthrough"
 export type Action = "capture" | "pin" | "annotation" | "translate" | "ocr"
 export type ModelState = "missing" | "downloading" | "ready" | "failed"
+export type ThemeMode = "system" | "light" | "dark"
 export type ErrorCode = "invalidInput" | "notFound" | "unsupported" | "conflict" | "unauthorized" | "cancelled" | "internal"
 
 export interface Rect {
@@ -74,16 +75,26 @@ export interface Provider {
   id: string
   baseUrl: string
   model: string
+  visionModel?: string | null
 }
 
 export interface Config {
   providers: Provider[]
   activeId: string | null
   targetLanguage: string
+  visionId?: string | null
+  systemPrompt?: string
 }
 
 export interface ProviderRef {
   providerId: string
+}
+
+export interface ConnectionProbe {
+  providerId: string
+  baseUrl?: string
+  model?: string
+  apiKey?: string
 }
 
 export interface Secret {
@@ -96,6 +107,11 @@ export interface TextTranslation {
   providerId: string
   text: string
   targetLanguage: string
+  systemPrompt?: string
+}
+
+export interface StreamCancel {
+  requestId: string
 }
 
 export interface ImageTranslation {
@@ -133,11 +149,13 @@ export interface Settings {
   shortcuts: Shortcut[]
   language: string
   saveDirectory: string | null
+  theme?: ThemeMode
 }
 
 export interface Preferences {
   language: string
   saveDirectory: string | null
+  theme?: ThemeMode
 }
 
 export interface Switch {
@@ -168,8 +186,10 @@ export interface Commands {
   config_save: { input: Config, result: void }
   secret_set: { input: Secret, result: void }
   secret_has: { input: ProviderRef, result: boolean }
-  llm_test_connection: { input: ProviderRef, result: number }
+  secret_delete: { input: ProviderRef, result: void }
+  llm_test_connection: { input: ConnectionProbe, result: number }
   llm_translate_stream: { input: TextTranslation, result: void }
+  llm_cancel_stream: { input: StreamCancel, result: void }
   ocr_model_status: { input: void, result: OcrStatus }
   ocr_model_download: { input: void, result: void }
   ocr_recognize: { input: Selection, result: TextBlock[] }

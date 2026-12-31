@@ -1,0 +1,281 @@
+use crate::ipc::types::{Action, Provider, Settings, Shortcut};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Model {
+    #[serde(flatten)]
+    pub provider: Provider,
+    #[serde(default)]
+    #[serde(alias = "vlmModel")]
+    pub vision_model: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Models {
+    pub providers: Vec<Model>,
+    pub active_id: Option<String>,
+    pub target_language: String,
+    #[serde(default)]
+    #[serde(alias = "vlmProviderId")]
+    pub vision_id: Option<String>,
+    #[serde(default)]
+    pub system_prompt: String,
+}
+impl Models {
+    pub fn find(&self, id: &str) -> Option<&Model> {
+        self.providers.iter().find(|p| p.provider.id == id)
+    }
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let mut ids = std::collections::HashSet::new();
+        for item in &self.providers {
+            let p = &item.provider;
+            if !valid_id(&p.id) || !ids.insert(&p.id) {
+                return Err("提供方 ID 为空、重复或过长");
+            }
+            endpoint(&p.base_url)?;
+        }
+        if [&self.active_id, &self.vision_id]
+            .into_iter()
+            .flatten()
+            .any(|id| self.find(id).is_none())
+        {
+            return Err("所选提供方不存在");
+        }
+        if self.target_language.trim().is_empty() {
+            return Err("目标语言不能为空");
+        }
+        Ok(())
+    }
+}
+pub fn valid_id(id: &str) -> bool {
+    !id.trim().is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)
+}
+// Never reuse a saved key after an endpoint changes to a different origin.
+pub fn credential_name(id: &str, url: &reqwest::Url) -> String {
+    format!("{}:{}@{}", id.len(), id, url.origin().ascii_serialization())
+}
+pub fn endpoint(url: &str) -> Result<reqwest::Url, &'static str> {
+    let mut u = reqwest::Url::parse(url.trim()).map_err(|_| "服务地址无效")?;
+    if u.host().is_none()
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.query().is_some()
+        || u.fragment().is_some()
+    {
+        return Err("服务地址不能包含凭据、查询参数或片段");
+    }
+    if u.scheme() != "https"
+        && !(u.scheme() == "http"
+            && matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+    {
+        return Err("远程服务必须使用 HTTPS，本机服务可使用 HTTP");
+    }
+    let path = u.path().trim_end_matches('/');
+    if !path.ends_with("/chat/completions") {
+        u.set_path(&format!("{path}/chat/completions"));
+    }
+    Ok(u)
+}
+impl Default for Models {
+    fn default() -> Self {
+        let presets = [
+            (
+                "deepseek",
+                "https://api.deepseek.com/v1",
+                "deepseek-chat",
+                None,
+            ),
+            (
+                "qwen",
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                "qwen-plus",
+                Some("qwen-vl-max"),
+            ),
+            (
+                "glm",
+                "https://open.bigmodel.cn/api/paas/v4",
+                "glm-4-flash",
+                Some("glm-4v-flash"),
+            ),
+            ("kimi", "https://api.moonshot.cn/v1", "moonshot-v1-8k", None),
+            (
+                "ark",
+                "https://ark.cn-beijing.volces.com/api/v3",
+                "doubao-1-5-pro-32k-250115",
+                None,
+            ),
+            (
+                "siliconflow",
+                "https://api.siliconflow.cn/v1",
+                "deepseek-ai/DeepSeek-V3",
+                None,
+            ),
+            ("ollama", "http://127.0.0.1:11434/v1", "qwen2.5", None),
+        ];
+        Self {
+            providers: presets
+                .into_iter()
+                .map(|(id, url, model, vision)| Model {
+                    provider: Provider {
+                        id: id.into(),
+                        base_url: url.into(),
+                        model: model.into(),
+                    },
+                    vision_model: vision.map(String::from),
+                })
+                .collect(),
+            active_id: Some("deepseek".into()),
+            vision_id: Some("qwen".into()),
+            target_language: "zh-CN".into(),
+            system_prompt: String::new(),
+        }
+    }
+}
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct General {
+    #[serde(flatten)]
+    pub settings: Settings,
+    #[serde(default)]
+    pub theme: Theme,
+}
+impl Default for General {
+    fn default() -> Self {
+        let shortcuts = [
+            (Action::Capture, "F1"),
+            (Action::Pin, "F3"),
+            (Action::Annotation, "Alt+D"),
+            (Action::Translate, "Alt+T"),
+            (Action::Ocr, "Alt+O"),
+        ]
+        .into_iter()
+        .map(|(action, key)| Shortcut {
+            action,
+            accelerator: key.into(),
+        })
+        .collect();
+        Self {
+            settings: Settings {
+                autostart: false,
+                shortcuts,
+                language: "zh-CN".into(),
+                save_directory: None,
+            },
+            theme: Theme::System,
+        }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Data {
+    pub config: Models,
+    pub settings: General,
+}
+
+// Only typed, non-secret fields can reach the serializer. Never persist IPC JSON directly.
+pub struct Store {
+    pub data: Mutex<Data>,
+    path: PathBuf,
+}
+impl Store {
+    pub fn open(path: PathBuf) -> Self {
+        let data = read(&path).unwrap_or_else(|_| {
+            eprintln!("SnapInk: 配置不可用，本次使用默认配置");
+            Data::default()
+        });
+        Self {
+            data: Mutex::new(data),
+            path,
+        }
+    }
+    pub fn commit(&self, current: &mut Data, next: Data) -> io::Result<()> {
+        let folder = self.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        fs::create_dir_all(folder)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(folder)?;
+        serde_json::to_writer_pretty(&mut tmp, &next)?;
+        tmp.flush()?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&self.path).map_err(|e| e.error)?;
+        *current = next;
+        Ok(())
+    }
+}
+fn read(path: &Path) -> io::Result<Data> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Data::default()),
+        Err(e) => return Err(e),
+    };
+    let data: Data = serde_json::from_slice(&bytes)?;
+    data.config.validate().map_err(io::Error::other)?;
+    Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn presets_and_urls() {
+        let m = Models::default();
+        assert_eq!(m.providers.len(), 7);
+        m.validate().unwrap();
+        assert_eq!(
+            m.find("qwen").unwrap().vision_model.as_deref(),
+            Some("qwen-vl-max")
+        );
+        assert_eq!(
+            m.find("glm").unwrap().vision_model.as_deref(),
+            Some("glm-4v-flash")
+        );
+        for id in ["deepseek", "kimi", "ark", "siliconflow", "ollama"] {
+            assert!(m.find(id).is_some())
+        }
+        assert!(endpoint("https://host/v1?api_key=unsafe").is_err());
+        assert!(endpoint("https://user:pass@host/v1").is_err());
+        assert!(endpoint("http://host/v1").is_err());
+        assert_ne!(
+            credential_name("same", &endpoint("https://first/v1").unwrap()),
+            credential_name("same", &endpoint("https://second/v1").unwrap())
+        );
+        assert_eq!(
+            endpoint("https://host/v1/").unwrap().as_str(),
+            "https://host/v1/chat/completions"
+        );
+    }
+    #[test]
+    fn atomic_overwrite_and_no_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let store = Store::open(path.clone());
+        let mut guard = store.data.lock().unwrap();
+        store.commit(&mut guard, Data::default()).unwrap();
+        let mut json = serde_json::to_value(&*guard).unwrap();
+        json["config"]["apiKey"] = "sentinel-secret".into();
+        json["config"]["providers"][0]["apiKey"] = "sentinel-secret".into();
+        json["config"]["targetLanguage"] = "en".into();
+        store
+            .commit(&mut guard, serde_json::from_value(json).unwrap())
+            .unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("sentinel-secret") && !raw.contains("apiKey"));
+        assert_eq!(read(&path).unwrap().config.target_language, "en");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}

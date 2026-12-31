@@ -127,6 +127,7 @@ pub trait OverlayController {
 }
 
 pub trait SecretStore {
+    fn delete(&self, id: &str) -> Result<()>;
     fn set(&self, _id: &str, _value: &str) -> Result<()> {
         Err("credential storage unsupported".into())
     }
@@ -135,9 +136,48 @@ pub trait SecretStore {
     }
 }
 
+fn entry(id: &str) -> Result<keyring::Entry> {
+    keyring::Entry::new("app.snapink.desktop", id).map_err(|_| "credential unavailable".into())
+}
+impl SecretStore for Native {
+    fn delete(&self, id: &str) -> Result<()> {
+        match entry(id)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(_) => Err("无法删除系统凭据".into()),
+        }
+    }
+    fn set(&self, id: &str, value: &str) -> Result<()> {
+        entry(id)?
+            .set_password(value)
+            .map_err(|_| "credential write failed".into())
+    }
+    fn get(&self, id: &str) -> Result<Option<String>> {
+        match entry(id)?.get_password() {
+            Ok(value) => Ok(Some(value)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err("credential read failed".into()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires an unlocked system credential vault"]
+    fn temporary_vault_roundtrip() {
+        let id = crate::config::credential_name(
+            &format!("smoke-{}", uuid::Uuid::new_v4()),
+            &crate::config::endpoint("https://example.invalid/v1").unwrap(),
+        );
+        let item = entry(&id).unwrap();
+        assert!(matches!(item.get_password(), Err(keyring::Error::NoEntry)));
+        item.set_password("snapink-test-only").unwrap();
+        let read = item.get_password();
+        item.delete_credential().unwrap();
+        assert!(read.is_ok_and(|s| s == "snapink-test-only"));
+        assert!(matches!(item.get_password(), Err(keyring::Error::NoEntry)));
+    }
     struct Displays;
     impl ScreenCapturer for Displays {
         fn monitors(&self) -> Result<Vec<Monitor>> {

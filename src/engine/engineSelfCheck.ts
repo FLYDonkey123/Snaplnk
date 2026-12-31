@@ -21,6 +21,24 @@ import {
   isTargetWindowEvent,
   type AnnotationAction,
 } from './annotationSession'
+import {
+  createProviderFromPreset,
+  formatKeyToAccelerator,
+  hasEndpointOriginChanged,
+  PROVIDER_PRESETS,
+} from './configModel'
+import {
+  applyStreamChunk,
+  beginStream,
+  cancelStream,
+  extractErrorCode,
+  failStream,
+  HISTORY_LIMIT,
+  pushTranslationHistory,
+  resolveActiveProviderId,
+  swapLanguages,
+  type TranslationHistoryItem,
+} from './translateSession'
 
 function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(message)
@@ -214,4 +232,93 @@ export function runEngineSelfCheck(): void {
   assert(idemState.surface === 'blackboard', 'explicit setSurface applies idempotently')
   idemState = applyAnnotationAction(idemState, { type: 'toggleInkHidden', hidden: false }, dualEngine, { authoritativeState: true }).state
   assert(idemState.inkHidden === false, 'explicit toggleInkHidden(false) applies idempotently')
+
+  // Phase 3: Streaming translation chunk accumulation, stale-chunk drop, cancel, history ring buffer & language swap
+  let stream = beginStream('req-1')
+  stream = applyStreamChunk(stream, { requestId: 'req-1', delta: 'Hello ', done: false, error: null })
+  stream = applyStreamChunk(stream, { requestId: 'req-old', delta: 'STALE', done: false, error: null })
+  assert(stream.output === 'Hello ' && stream.streaming === true, 'ignores mismatched requestId chunk')
+  stream = applyStreamChunk(stream, { requestId: 'req-1', delta: 'World', done: true, error: null })
+  assert(stream.output === 'Hello World' && stream.streaming === false && stream.activeRequestId === null, 'completes stream on done')
+
+  let cancelled = beginStream('req-2')
+  cancelled = applyStreamChunk(cancelled, { requestId: 'req-2', delta: 'Part ', done: false, error: null })
+  cancelled = cancelStream(cancelled)
+  assert(cancelled.streaming === false && cancelled.activeRequestId === null && cancelled.output === 'Part ', 'cancel preserves partial output and clears activeRequestId')
+  cancelled = applyStreamChunk(cancelled, { requestId: 'req-2', delta: 'LATE', done: false, error: null })
+  assert(cancelled.output === 'Part ', 'post-cancel late chunks are discarded')
+
+  let errored = beginStream('req-3')
+  errored = applyStreamChunk(errored, {
+    requestId: 'req-3',
+    delta: '',
+    done: true,
+    error: { code: 'unauthorized', message: 'missing API key' },
+  })
+  assert(errored.streaming === false && errored.errorCode === 'unauthorized' && errored.error === 'missing API key', 'error chunk terminates stream')
+
+  let ring: TranslationHistoryItem[] = []
+  for (let i = 1; i <= HISTORY_LIMIT + 10; i += 1) {
+    ring = pushTranslationHistory(ring, {
+      id: `h-${i}`,
+      sourceLang: 'auto',
+      targetLang: 'zh-CN',
+      sourceText: `src-${i}`,
+      translatedText: `dst-${i}`,
+      providerId: 'deepseek-default',
+      modelLabel: 'deepseek-chat',
+      createdAt: i,
+    })
+  }
+  assert(ring.length === HISTORY_LIMIT, 'history ring buffer caps at 30 entries')
+  assert(ring[0]?.id === `h-${HISTORY_LIMIT + 10}` && ring[ring.length - 1]?.id === 'h-11', 'history keeps newest 30 entries in reverse chronological order')
+
+  const swapAutoZh = swapLanguages('auto', 'zh-CN')
+  assert(swapAutoZh.source === 'zh-CN' && swapAutoZh.target === 'en', 'auto -> zh-CN swaps to zh-CN -> en')
+  const swapAutoJa = swapLanguages('auto', 'ja')
+  assert(swapAutoJa.source === 'ja' && swapAutoJa.target === 'zh-CN', 'auto -> ja swaps to ja -> zh-CN')
+  const swapExplicit = swapLanguages('en', 'ja')
+  assert(swapExplicit.source === 'ja' && swapExplicit.target === 'en', 'explicit language swap exchanges source and target')
+
+  assert(PROVIDER_PRESETS.length === 8, 'all 8 preset providers available')
+  const created = createProviderFromPreset(PROVIDER_PRESETS[0]!, ['deepseek'])
+  assert(created.provider.id === 'deepseek-2', 'preset ID deduplication')
+  assert(formatKeyToAccelerator({ key: 'F1' }) === 'F1', 'function key accelerator')
+  assert(formatKeyToAccelerator({ key: 'd', altKey: true }) === 'Alt+D', 'modifier accelerator')
+  assert(formatKeyToAccelerator({ key: 'a' }) === null, 'plain letter without modifier rejected')
+  assert(
+    hasEndpointOriginChanged('https://api.deepseek.com/v1', 'https://api.deepseek.com/v1/chat/completions') === false,
+    'same origin with path tweak keeps credential binding',
+  )
+  assert(
+    hasEndpointOriginChanged('https://api.deepseek.com/v1', 'https://proxy.example.com/v1') === true,
+    'changed Base URL origin flags re-entry of API key',
+  )
+
+  // Phase 3 blind-review P1 assertions: activeId selection & requestId-guarded failures with preserved ErrorCode
+  const providersList = [{ id: 'deepseek' }, { id: 'qwen' }, { id: 'kimi' }]
+  assert(
+    resolveActiveProviderId(providersList, 'qwen', 'deepseek') === 'qwen',
+    'loaded config.activeId takes precedence over previous default deepseek',
+  )
+  assert(
+    resolveActiveProviderId(providersList, 'missing', 'kimi') === 'kimi',
+    'invalid activeId falls back to valid previousId',
+  )
+  assert(
+    resolveActiveProviderId(providersList, null, 'missing') === 'deepseek',
+    'falls back to first provider when neither activeId nor previousId matches',
+  )
+
+  const rotated = beginStream('req-new')
+  const ignoredOldFail = failStream(rotated, 'req-old', 'old failed', 'internal')
+  assert(
+    ignoredOldFail.activeRequestId === 'req-new' && ignoredOldFail.streaming && ignoredOldFail.error === null,
+    'stale request failure cannot overwrite newly rotated active stream',
+  )
+  const preservedFail = failStream(rotated, 'req-new', 'no key', extractErrorCode({ code: 'unauthorized', message: 'no key' }))
+  assert(
+    preservedFail.errorCode === 'unauthorized' && preservedFail.streaming === false && preservedFail.activeRequestId === null,
+    'active request failure preserves IpcError code',
+  )
 }

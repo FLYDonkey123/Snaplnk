@@ -574,24 +574,6 @@ impl Clipboard for Native {
     }
 }
 
-fn entry(id: &str) -> Result<keyring::Entry> {
-    keyring::Entry::new("app.snapink.desktop", id).map_err(|_| "credential unavailable".into())
-}
-impl SecretStore for Native {
-    fn set(&self, id: &str, value: &str) -> Result<()> {
-        entry(id)?
-            .set_password(value)
-            .map_err(|_| "credential write failed".into())
-    }
-    fn get(&self, id: &str) -> Result<Option<String>> {
-        match entry(id)?.get_password() {
-            Ok(value) => Ok(Some(value)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(_) => Err("credential read failed".into()),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

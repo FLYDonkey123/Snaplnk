@@ -166,7 +166,13 @@ pub fn save_encoded(
         }
         path
     } else {
-        let folder = app.path().picture_dir().map_err(failure)?.join("SnapInk");
+        let configured = app
+            .try_state::<crate::config::Store>()
+            .and_then(|s| s.data.lock().ok()?.settings.settings.save_directory.clone());
+        let folder = match configured.as_deref().map(std::path::Path::new) {
+            Some(path) if path.is_absolute() => path.to_path_buf(),
+            _ => app.path().picture_dir().map_err(failure)?.join("SnapInk"),
+        };
         fs::create_dir_all(&folder).map_err(failure)?;
         let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
         folder.join(format!(

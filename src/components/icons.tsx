@@ -34,5 +34,17 @@ export function ToolIcon({ name }: { name: string }) {
   if (name === 'board') return <Glyph><rect x="2.2" y="3" width="11.6" height="8.2" rx="1" /><path d="M5.5 13.5 8 11.2l2.5 2.3" /></Glyph>
   if (name === 'camera') return <Glyph><path d="M2.5 5.5h2.2l1-1.5h4.6l1 1.5h2.2v7.5h-11z" /><circle cx="8" cy="9.2" r="2.2" /></Glyph>
   if (name === 'cursor') return <Glyph><path d="M4 2.5 12 8.2 8.4 8.8 10.2 13 8.6 13.7 6.8 9.5 4 11.8z" /></Glyph>
+  if (name === 'swap') return <Glyph><path d="M3 5.5h10M10.5 3 13 5.5 10.5 8" /><path d="M13 10.5H3M5.5 8 3 10.5 5.5 13" /></Glyph>
+  if (name === 'history') return <Glyph><path d="M3.2 8a4.8 4.8 0 1 0 1.4-3.4L3 6.2" /><path d="M3 3.2v3h3" /><path d="M8 5.4V8l2 1.2" /></Glyph>
+  if (name === 'plus') return <Glyph><path d="M8 3.2v9.6M3.2 8h9.6" /></Glyph>
+  if (name === 'sparkles') return <Glyph><path d="M8 2.2 9.4 6.6 13.8 8 9.4 9.4 8 13.8 6.6 9.4 2.2 8 6.6 6.6z" /></Glyph>
+  if (name === 'keyboard') return <Glyph><rect x="2" y="4" width="12" height="8" rx="1.2" /><path d="M4.5 6.8h1M7.5 6.8h1M10.5 6.8h1M5 9.5h6" /></Glyph>
+  if (name === 'settings') return <Glyph><circle cx="8" cy="8" r="2.2" /><path d="M8 2.2v1.6M8 12.2v1.6M2.2 8h1.6M12.2 8h1.6M3.9 3.9l1.1 1.1M11 11l1.1 1.1M12.1 3.9 11 5M5 11l-1.1 1.1" /></Glyph>
+  if (name === 'stop') return <Glyph><rect x="4" y="4" width="8" height="8" rx="1.2" fill="currentColor" stroke="none" /></Glyph>
+  if (name === 'check') return <Glyph><path d="M3.2 8.4 6.4 11.6 12.8 4.8" /></Glyph>
+  if (name === 'alert') return <Glyph><circle cx="8" cy="8" r="5.6" /><path d="M8 5v3.4M8 10.8h.01" /></Glyph>
+  if (name === 'sun') return <Glyph><circle cx="8" cy="8" r="2.6" /><path d="M8 2v1.4M8 12.6V14M2 8h1.4M12.6 8H14M3.8 3.8l1 1M11.2 11.2l1 1M12.2 3.8l-1 1M4.8 11.2l-1 1" /></Glyph>
+  if (name === 'moon') return <Glyph><path d="M12.4 9.8A5 5 0 0 1 6.2 3.6a5.4 5.4 0 1 0 6.2 6.2z" /></Glyph>
+  if (name === 'monitor') return <Glyph><rect x="2.2" y="3" width="11.6" height="7.8" rx="1" /><path d="M5.5 13h5M8 10.8V13" /></Glyph>
   return null
 }
