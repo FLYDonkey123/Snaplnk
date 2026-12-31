@@ -5,6 +5,7 @@ mod windows;
 
 mod config;
 mod llm;
+mod ocr;
 use tauri::{menu::MenuBuilder, tray::TrayIconBuilder, Manager};
 
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
@@ -34,6 +35,15 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .build(app)?;
     ipc::config::setup(app.handle())?;
     windows::prewarm(app.handle())?;
+    let models = app.state::<std::sync::Arc<ocr::Models>>();
+    let weak = std::sync::Arc::downgrade(&models);
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            let Some(models) = weak.upgrade() else { break };
+            models.release_idle();
+        }
+    });
     Ok(())
 }
 
@@ -47,6 +57,8 @@ pub fn run() {
         )
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(frames::FrameStore::default())
+        .manage(std::sync::Arc::new(ocr::Models::default()))
+        .manage(ipc::ocr::Current::default())
         .manage(ipc::translate::Streams::default())
         .manage(ipc::capture::Capture::default())
         .manage(ipc::annotation::Controller::default())
@@ -56,6 +68,15 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             ipc::capture_get_monitors,
+            ipc::ocr::ocr_model_status,
+            ipc::ocr::ocr_model_download,
+            ipc::ocr::ocr_model_cancel_download,
+            ipc::ocr::ocr_model_delete,
+            ipc::ocr::ocr_recognize,
+            ipc::ocr::ocr_open_result,
+            ipc::ocr::ocr_get_session,
+            ipc::ocr::vlm_translate_image,
+            ipc::ocr::llm_translate_blocks,
             ipc::annotation::annotation_toggle,
             ipc::annotation::annotation_get_state,
             ipc::annotation::annotation_set_mode,

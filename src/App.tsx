@@ -1,10 +1,11 @@
 import { useEffect, useLayoutEffect, useSyncExternalStore } from 'react'
 import { applyThemeMode, initThemeSync } from './engine/configModel'
-import { getSettings, subscribeSettingsEvents } from './ipc/config'
 import { isTauri } from './ipc/client'
+import { getSettings, subscribeSettingsEvents } from './ipc/config'
 import { AnnotationToolbarView } from './views/AnnotationToolbarView'
 import { AnnotationView } from './views/AnnotationView'
 import { CaptureView } from './views/CaptureView'
+import { OcrView } from './views/OcrView'
 import { PinView } from './views/PinView'
 import { SettingsView } from './views/SettingsView'
 import { TranslateView } from './views/TranslateView'
@@ -36,18 +37,6 @@ function subscribeHash(refresh: () => void) {
 function getRoute(): AppRoute {
   const raw = location.hash.replace(/^#/, '').split('?')[0] ?? ''
   return VALID_ROUTES.has(raw as AppRoute) ? (raw as AppRoute) : 'settings'
-}
-
-function OcrPlaceholderView() {
-  return (
-    <main className="placeholder">
-      <section className="placeholder-card glass">
-        <small>瞬墨 · SnapInk</small>
-        <h1>截屏识字</h1>
-        <p>Phase 4 · 本地离线 OCR 识别与视觉翻译视图开发中</p>
-      </section>
-    </main>
-  )
 }
 
 export function App() {
@@ -83,6 +72,6 @@ export function App() {
   if (route === 'annotation') return <AnnotationView />
   if (route === 'annotation-toolbar') return <AnnotationToolbarView />
   if (route === 'translate') return <TranslateView />
-  if (route === 'settings') return <SettingsView />
-  return <OcrPlaceholderView />
+  if (route === 'ocr') return <OcrView />
+  return <SettingsView />
 }

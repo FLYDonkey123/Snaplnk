@@ -313,3 +313,30 @@ mod tests {
         assert!(status(404).code == ErrorCode::NotFound);
     }
 }
+
+pub fn vision_content(png: &[u8], task: &str) -> Value {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    json!([{"type":"text","text":task},{"type":"image_url","image_url":{"url":format!("data:image/png;base64,{}",STANDARD.encode(png))}}])
+}
+impl Connection {
+    pub async fn complete(&self, system: &str, user: Value) -> Reply<String> {
+        let mut response=self.send(json!({"model":self.model,"stream":false,"messages":[{"role":"system","content":system},{"role":"user","content":user}]}),120).await?;
+        let mut data = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(network)? {
+            if data.len() + chunk.len() > 8 * 1024 * 1024 {
+                return Err(fail("模型响应过大"));
+            }
+            data.extend_from_slice(&chunk);
+        }
+        let value: Value = serde_json::from_slice(&data).map_err(|_| fail("无效的模型响应"))?;
+        if !value["error"].is_null() {
+            return Err(fail("模型调用失败"));
+        }
+        value["choices"][0]["message"]["content"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| fail("模型未返回文本"))
+    }
+}

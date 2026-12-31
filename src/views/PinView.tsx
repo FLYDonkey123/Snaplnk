@@ -4,7 +4,8 @@ import { ToolIcon } from '../components/icons'
 import { clamp } from '../engine/annotationEngine'
 import { frameUrl } from '../frame'
 import { call, errorText, isTauri } from '../ipc/client'
-import { loadPinImage, PIN_CHANNEL, PIN_LAST_KEY, pngBlob } from '../pins/store'
+import { openOcrResult } from '../ipc/ocr'
+import { loadPinImage, PIN_CHANNEL, PIN_LAST_KEY, pngBlob, savePinImage } from '../pins/store'
 
 interface PinParams {
   pinId: string | null
@@ -382,6 +383,48 @@ export function PinView() {
     notify(next ? '浏览器预览：已模拟开启鼠标穿透' : '浏览器预览：已关闭鼠标穿透')
   }
 
+  async function openPinInOcr(initialTab: 'ocr' | 'translate') {
+    setMenu(null)
+    const { frameId } = paramsRef.current
+    const { width, height } = sizeRef.current
+    if (isTauri() && frameId && width > 0 && height > 0) {
+      try {
+        await openOcrResult({
+          frameId,
+          width,
+          height,
+          initialTab,
+          source: 'pin',
+        })
+      } catch (err) {
+        notify(errorText(err))
+      }
+      return
+    }
+    const blob = blobRef.current
+    if (blob) {
+      const previewId = frameId ?? `pin-ocr-${Date.now().toString(36)}`
+      const bytes = new Uint8Array(await blob.arrayBuffer())
+      await savePinImage({
+        pinId: previewId,
+        png: bytes,
+        frameId: previewId,
+        region: { x: 0, y: 0, width: width || 420, height: height || 260 },
+        width: width || 420,
+        height: height || 260,
+      })
+      await openOcrResult({
+        frameId: previewId,
+        width: width || 420,
+        height: height || 260,
+        initialTab,
+        source: 'pin',
+      })
+      return
+    }
+    notify('当前没有可识别的贴图内容')
+  }
+
   async function closePin() {
     setMenu(null)
     const { pinId } = paramsRef.current
@@ -518,7 +561,7 @@ export function PinView() {
             className="icon-btn"
             aria-label="识字"
             title="识字"
-            onClick={() => notify('识字将在后续版本接入')}
+            onClick={() => void openPinInOcr('ocr')}
           >
             <ToolIcon name="ocr" />
           </button>
@@ -527,7 +570,7 @@ export function PinView() {
             className="icon-btn"
             aria-label="翻译"
             title="翻译"
-            onClick={() => notify('翻译将在后续版本接入')}
+            onClick={() => void openPinInOcr('translate')}
           >
             <ToolIcon name="translate" />
           </button>
@@ -552,8 +595,8 @@ export function PinView() {
             {clickThrough ? '关闭鼠标穿透' : '开启鼠标穿透'}
           </button>
           <span className="pin-menu-sep" />
-          <button type="button" role="menuitem" onClick={() => { setMenu(null); notify('识字将在后续版本接入') }}>识字 (OCR)</button>
-          <button type="button" role="menuitem" onClick={() => { setMenu(null); notify('翻译将在后续版本接入') }}>图像翻译</button>
+          <button type="button" role="menuitem" onClick={() => void openPinInOcr('ocr')}>识字 (OCR)</button>
+          <button type="button" role="menuitem" onClick={() => void openPinInOcr('translate')}>图像翻译</button>
           <button type="button" role="menuitem" onClick={() => { setMenu(null); resetZoom() }}>重置缩放 (100%)</button>
           <span className="pin-menu-sep" />
           <button type="button" role="menuitem" className="danger" onClick={() => void closePin()}>关闭贴图</button>

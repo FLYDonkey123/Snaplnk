@@ -46,5 +46,9 @@ export function ToolIcon({ name }: { name: string }) {
   if (name === 'sun') return <Glyph><circle cx="8" cy="8" r="2.6" /><path d="M8 2v1.4M8 12.6V14M2 8h1.4M12.6 8H14M3.8 3.8l1 1M11.2 11.2l1 1M12.2 3.8l-1 1M4.8 11.2l-1 1" /></Glyph>
   if (name === 'moon') return <Glyph><path d="M12.4 9.8A5 5 0 0 1 6.2 3.6a5.4 5.4 0 1 0 6.2 6.2z" /></Glyph>
   if (name === 'monitor') return <Glyph><rect x="2.2" y="3" width="11.6" height="7.8" rx="1" /><path d="M5.5 13h5M8 10.8V13" /></Glyph>
+  if (name === 'download') return <Glyph><path d="M8 2.5v7.8M5 7.5 8 10.5l3-3" /><path d="M3 12.8h10" /></Glyph>
+  if (name === 'refresh') return <Glyph><path d="M13 8a5 5 0 1 1-1.3-3.4" /><path d="M13 2.8v2.6h-2.6" /></Glyph>
+  if (name === 'layers') return <Glyph><polygon points="8,2.5 13.5,5.5 8,8.5 2.5,5.5" /><path d="M2.5 8.5 8 11.5l5.5-3" /><path d="M2.5 11 8 14l5.5-3" /></Glyph>
+  if (name === 'columns') return <Glyph><rect x="2.2" y="3" width="11.6" height="10" rx="1" /><path d="M8 3v10" /></Glyph>
   return null
 }

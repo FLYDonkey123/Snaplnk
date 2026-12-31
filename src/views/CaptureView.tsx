@@ -16,6 +16,7 @@ import {
 } from '../engine/annotationEngine'
 import { frameUrl, readRgba } from '../frame'
 import { call, errorText, isTauri, onEvent, type CaptureReadyPayload, type ClientEvents, type DisplayMonitor } from '../ipc/client'
+import { openOcrResult } from '../ipc/ocr'
 import { pngBlob, savePinImage } from '../pins/store'
 import type { CaptureMode, Frame, Rect, Target } from '../types/ipc'
 
@@ -224,6 +225,8 @@ export function CaptureView() {
   const copyRef = useRef<() => Promise<void>>(async () => {})
   const saveRef = useRef<() => Promise<void>>(async () => {})
   const closeRef = useRef<() => Promise<void>>(async () => {})
+  const ocrRef = useRef<(initialTab: 'ocr' | 'translate', explicitRegion?: Rect) => Promise<void>>(async () => {})
+  const captureModeRef = useRef<CaptureMode>('capture')
   const busy = useRef(false)
   const [frame, setFrame] = useState<Frame | null>(null)
   const [monitors, setMonitors] = useState<DisplayMonitor[]>([])
@@ -300,7 +303,9 @@ export function CaptureView() {
       clearStage('正在载入画面', false)
       pendingFrameIdRef.current = next.frameId
       if (next.monitors) setMonitors(next.monitors)
-      setCaptureMode(next.mode ?? 'capture')
+      const mode = next.mode ?? 'capture'
+      captureModeRef.current = mode
+      setCaptureMode(mode)
 
       const view = baseRef.current
       if (!view) return
@@ -437,11 +442,19 @@ export function CaptureView() {
       const drawn = rubberRef.current
       rubberRef.current = null
       setRubber(null)
+      let committed: Rect | null = null
       if (!session.moved) {
-        if (session.hover && session.hover.width > 1 && session.hover.height > 1) commitSelection(session.hover, true)
-        return
+        if (session.hover && session.hover.width > 1 && session.hover.height > 1) {
+          commitSelection(session.hover, true)
+          committed = session.hover
+        }
+      } else if (drawn && drawn.width >= 2 && drawn.height >= 2) {
+        commitSelection(drawn, true)
+        committed = drawn
       }
-      if (drawn && drawn.width >= 2 && drawn.height >= 2) commitSelection(drawn, true)
+      if (committed && (captureModeRef.current === 'translate' || captureModeRef.current === 'ocr')) {
+        void ocrRef.current(captureModeRef.current, committed)
+      }
     }
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
@@ -647,9 +660,81 @@ export function CaptureView() {
     })
   }
 
+  async function openSelectionInOcr(initialTab: 'ocr' | 'translate', explicitRegion?: Rect) {
+    const current = frameRef.current
+    const regionRaw = explicitRegion ?? selectionRef.current
+    if (!current || !regionRaw || busy.current) return
+    const region = ipcRegion(regionRaw, current)
+    const previewMode = !isTauri() || current.frameId === 'preview'
+    const view = baseRef.current
+    busy.current = true
+    try {
+      const originX = current.bounds.x + region.x
+      const originY = current.bounds.y + region.y
+      const pngBytes =
+        (previewMode || engine.items.length > 0) && view
+          ? await exportCompositedPng(view, region, engine.items)
+          : null
+      if (previewMode) {
+        const previewFrameId = `ocr-${Date.now().toString(36)}`
+        if (pngBytes) {
+          await savePinImage({
+            pinId: previewFrameId,
+            png: pngBytes,
+            frameId: previewFrameId,
+            region,
+            width: region.width,
+            height: region.height,
+          })
+        }
+        await openOcrResult({
+          frameId: previewFrameId,
+          rect: region,
+          x: originX,
+          y: originY,
+          width: region.width,
+          height: region.height,
+          initialTab,
+          source: 'capture',
+        })
+        return
+      }
+      await openOcrResult(
+        pngBytes
+          ? {
+              frameId: current.frameId,
+              pngBytes: Array.from(pngBytes),
+              x: originX,
+              y: originY,
+              width: region.width,
+              height: region.height,
+              initialTab,
+              source: 'capture',
+            }
+          : {
+              frameId: current.frameId,
+              rect: region,
+              x: originX,
+              y: originY,
+              width: region.width,
+              height: region.height,
+              initialTab,
+              source: 'capture',
+            },
+      )
+      clearStage(null)
+      await call('capture_close', { frameId: current.frameId })
+    } catch (error) {
+      notify(errorText(error))
+    } finally {
+      busy.current = false
+    }
+  }
+
   copyRef.current = copySelection
   saveRef.current = saveSelection
   closeRef.current = closeCapture
+  ocrRef.current = openSelectionInOcr
 
   const shown = rubber ?? (selection ? null : hover) ?? selection
   const client = shown ? clientBox(shown) : null
@@ -800,8 +885,8 @@ export function CaptureView() {
             <ToolIcon name="redo" />
           </button>
           <span className="bar-sep" />
-          <button type="button" className="icon-btn" aria-label="识字" title="识字" onClick={() => notify('识字将在后续版本接入')}><ToolIcon name="ocr" /></button>
-          <button type="button" className="icon-btn" aria-label="翻译" title="翻译" onClick={() => notify('翻译将在后续版本接入')}><ToolIcon name="translate" /></button>
+          <button type="button" className="icon-btn" aria-label="识字" title="识字" onClick={() => void openSelectionInOcr('ocr')}><ToolIcon name="ocr" /></button>
+          <button type="button" className="icon-btn" aria-label="翻译" title="翻译" onClick={() => void openSelectionInOcr('translate')}><ToolIcon name="translate" /></button>
           <button type="button" className="icon-btn" aria-label="贴图" title="贴图" onClick={() => void pinSelection()}><ToolIcon name="pin" /></button>
           <button type="button" className="icon-btn" aria-label="保存" title="保存" onClick={() => void saveSelection()}><ToolIcon name="save" /></button>
           <button type="button" className="icon-btn" aria-label="复制" title="复制" onClick={() => void copySelection()}><ToolIcon name="copy" /></button>

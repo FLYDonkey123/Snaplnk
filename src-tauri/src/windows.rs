@@ -4,7 +4,8 @@ use crate::ipc::{
 };
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
-const POOL: [&str; 5] = [
+const POOL: [&str; 6] = [
+    "ocr",
     "capture",
     "annotation",
     "annotation-toolbar",
@@ -34,8 +35,12 @@ pub(crate) fn obtain(app: &AppHandle, label: &str) -> tauri::Result<WebviewWindo
     .focused(false)
     .title("瞬墨 · SnapInk")
     .inner_size(
-        if label == "settings" { 960. } else { 640. },
-        if label == "settings" {
+        if matches!(label, "settings" | "ocr") {
+            960.
+        } else {
+            640.
+        },
+        if matches!(label, "settings" | "ocr") {
             720.
         } else if label == "translate" {
             540.
@@ -57,6 +62,14 @@ pub(crate) fn obtain(app: &AppHandle, label: &str) -> tauri::Result<WebviewWindo
     let handle = app.clone();
     let id = label.to_owned();
     window.on_window_event(move |event| {
+        if id == "ocr"
+            && matches!(
+                event,
+                WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
+            )
+        {
+            crate::ipc::ocr::release(&handle)
+        }
         if id == "translate"
             && matches!(
                 event,

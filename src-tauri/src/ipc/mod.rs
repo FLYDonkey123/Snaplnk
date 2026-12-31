@@ -2,6 +2,7 @@ pub mod annotation;
 pub mod capture;
 pub mod config;
 mod images;
+pub mod ocr;
 pub mod pins;
 pub mod translate;
 pub mod types;

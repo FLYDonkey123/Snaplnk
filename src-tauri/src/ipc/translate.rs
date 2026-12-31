@@ -234,3 +234,43 @@ mod tests {
         assert!(jobs.0.lock().unwrap().is_empty());
     }
 }
+
+pub(super) fn selected_connection(
+    app: &AppHandle,
+    id: Option<String>,
+    vision: bool,
+) -> Reply<(Connection, String)> {
+    let config = lock(&app.state::<Store>())?.config.clone();
+    let provider_id = id
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            if vision {
+                config.vision_id.clone()
+            } else {
+                None
+            }
+        })
+        .or(config.active_id.clone())
+        .ok_or_else(|| invalid("请先选择模型"))?;
+    let provider = config
+        .find(&provider_id)
+        .ok_or_else(|| invalid("模型提供方不存在"))?;
+    let model = if vision {
+        provider
+            .vision_model
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    }
+    .unwrap_or_else(|| provider.provider.model.clone());
+    resolve(
+        app,
+        Probe {
+            provider_id,
+            base_url: Some(provider.provider.base_url.clone()),
+            model: Some(model),
+            api_key: None,
+        },
+    )
+}

@@ -25,6 +25,13 @@ import {
 } from '../engine/configModel'
 import { TARGET_LANGUAGES, normalizeTargetLanguage } from '../engine/translateSession'
 import {
+  applyOcrDownloadProgress,
+  DEFAULT_OCR_MODEL_INFO,
+  formatBytes,
+  isModelMissing,
+  type OcrModelInfo,
+} from '../engine/ocrSession'
+import {
   deleteSecret,
   getConfig,
   getSettings,
@@ -37,6 +44,13 @@ import {
   updateSettings,
   updateShortcut,
 } from '../ipc/config'
+import {
+  cancelOcrModelDownload,
+  deleteOcrModel,
+  getOcrModelStatus,
+  startOcrModelDownload,
+  subscribeOcrDownloadProgress,
+} from '../ipc/ocr'
 import { errorText, isTauri } from '../ipc/client'
 import type { Action } from '../types/ipc'
 
@@ -64,6 +78,8 @@ export function SettingsView() {
   const [recordingAction, setRecordingAction] = useState<Action | null>(null)
   const [shortcutConflict, setShortcutConflict] = useState<string | null>(null)
   const [saveDirDraft, setSaveDirDraft] = useState('')
+  const [ocrModel, setOcrModel] = useState<OcrModelInfo>(DEFAULT_OCR_MODEL_INFO)
+  const [ocrBusy, setOcrBusy] = useState(false)
   const [toast, setToast] = useState<string | null>(null)
   const toastTimerRef = useRef<number | null>(null)
 
@@ -135,6 +151,13 @@ export function SettingsView() {
       } catch (error) {
         if (alive) notify(`读取通用设置失败：${errorText(error)}`)
       }
+
+      try {
+        const modelStatus = await getOcrModelStatus()
+        if (alive) setOcrModel(modelStatus)
+      } catch {
+        // Keep default status
+      }
     })()
 
     const unsubscribe = subscribeSettingsEvents({
@@ -154,9 +177,25 @@ export function SettingsView() {
       },
     })
 
+    const unsubscribeOcr = subscribeOcrDownloadProgress((update) => {
+      if (!alive) return
+      setOcrModel((prev) => {
+        const next = applyOcrDownloadProgress(prev, update)
+        if (next.state === 'ready' && prev.state !== 'ready') {
+          void getOcrModelStatus()
+            .then((fresh) => {
+              if (alive) setOcrModel(fresh)
+            })
+            .catch(() => {})
+        }
+        return next
+      })
+    })
+
     return () => {
       alive = false
       unsubscribe()
+      unsubscribeOcr()
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current)
     }
   }, [])
@@ -428,6 +467,43 @@ export function SettingsView() {
       notify('通用偏好已保存')
     } catch (error) {
       notify(errorText(error))
+    }
+  }
+
+  async function handleStartOcrDownload() {
+    setOcrBusy(true)
+    setOcrModel((prev) => ({ ...prev, state: 'downloading', progress: 0, error: null }))
+    try {
+      await startOcrModelDownload()
+    } catch (error) {
+      setOcrModel((prev) => ({ ...prev, state: 'failed', error: errorText(error) }))
+      notify(errorText(error))
+    } finally {
+      setOcrBusy(false)
+    }
+  }
+
+  async function handleCancelOcrDownload() {
+    try {
+      await cancelOcrModelDownload()
+      const fresh = await getOcrModelStatus().catch(() => DEFAULT_OCR_MODEL_INFO)
+      setOcrModel(fresh)
+      notify('已取消离线 OCR 模型下载')
+    } catch (error) {
+      notify(errorText(error))
+    }
+  }
+
+  async function handleDeleteOcrModel() {
+    setOcrBusy(true)
+    try {
+      await deleteOcrModel()
+      setOcrModel({ ...DEFAULT_OCR_MODEL_INFO })
+      notify('已删除本地离线 OCR 模型并释放空间')
+    } catch (error) {
+      notify(errorText(error))
+    } finally {
+      setOcrBusy(false)
     }
   }
 
@@ -914,18 +990,104 @@ export function SettingsView() {
             <section className="settings-card glass">
               <div className="card-title-row">
                 <h3 className="card-title">离线 OCR 模型</h3>
-                <span className="badge accent">Phase 4 接入一键下载与管理</span>
+                <span
+                  className={`badge ${
+                    ocrModel.state === 'ready'
+                      ? 'ok'
+                      : ocrModel.state === 'downloading'
+                        ? 'accent'
+                        : ocrModel.state === 'failed'
+                          ? 'error'
+                          : 'warn'
+                  }`}
+                >
+                  {ocrModel.state === 'ready'
+                    ? '已下载 · 本地就绪'
+                    : ocrModel.state === 'downloading'
+                      ? `下载中 ${Math.round(ocrModel.progress * 100)}%`
+                      : ocrModel.state === 'failed'
+                        ? '下载失败'
+                        : '未下载'}
+                </span>
               </div>
-              <div className="ocr-placeholder-box">
-                <div>
-                  <div className="shortcut-name">本地离线 OCR 引擎 · 即将上线</div>
-                  <p className="card-desc">
-                    Phase 4 将接入本地离线文字识别模型的一键下载、进度展示与磁盘管理，识别过程完全离线不上传云端。
-                  </p>
+
+              <p className="card-desc">
+                完全离线运行的本地文字识别引擎，支持中英日韩多语种识别。空闲自动释放内存：识别完成并在空闲超时后自动卸载推理权重，不常驻占用系统内存。
+              </p>
+
+              {ocrModel.state === 'downloading' && (
+                <>
+                  <div className="progress-track">
+                    <div
+                      className="progress-fill"
+                      style={{ width: `${Math.round(ocrModel.progress * 100)}%` }}
+                    />
+                  </div>
+                  <div className="ocr-progress-meta">
+                    <span>正在下载模型文件… {Math.round(ocrModel.progress * 100)}%</span>
+                    <span>
+                      {ocrModel.downloadedBytes
+                        ? `${formatBytes(ocrModel.downloadedBytes)} / ${formatBytes(ocrModel.totalBytes)}`
+                        : ''}
+                    </span>
+                  </div>
+                </>
+              )}
+
+              {ocrModel.state === 'ready' && (
+                <div className="slot-grid">
+                  <div className="field">
+                    <label>模型版本与文件</label>
+                    <span className="field-hint">
+                      {ocrModel.version || 'PP-OCRv4'}
+                      {ocrModel.files && ocrModel.files.length > 0 ? ` (${ocrModel.files.join(' · ')})` : ''}
+                    </span>
+                  </div>
+                  <div className="field">
+                    <label>本地模型路径</label>
+                    <span className="field-hint">{ocrModel.modelDir || ocrModel.dir || '应用数据目录 / models / ocr'}</span>
+                  </div>
+                  <div className="field">
+                    <label>磁盘占用</label>
+                    <span className="field-hint">{formatBytes(ocrModel.sizeBytes ?? ocrModel.totalBytes)}</span>
+                  </div>
                 </div>
-                <button type="button" className="btn" disabled>
-                  Phase 4 开放
-                </button>
+              )}
+
+              {ocrModel.state === 'failed' && ocrModel.error && (
+                <div className="alert-banner" role="alert">
+                  <ToolIcon name="alert" />
+                  <span>{ocrModel.error}</span>
+                </div>
+              )}
+
+              <div className="action-row">
+                {ocrModel.state === 'downloading' ? (
+                  <button type="button" className="btn danger" onClick={() => void handleCancelOcrDownload()}>
+                    <ToolIcon name="stop" />
+                    <span>取消下载</span>
+                  </button>
+                ) : ocrModel.state === 'ready' ? (
+                  <button
+                    type="button"
+                    className="btn danger"
+                    disabled={ocrBusy}
+                    onClick={() => void handleDeleteOcrModel()}
+                  >
+                    <ToolIcon name="clear" />
+                    <span>删除本地模型释放空间</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn primary"
+                    disabled={ocrBusy}
+                    onClick={() => void handleStartOcrDownload()}
+                  >
+                    <ToolIcon name="download" />
+                    <span>{isModelMissing(ocrModel.state) ? '一键下载离线 OCR 模型' : '重新下载模型'}</span>
+                  </button>
+                )}
               </div>
             </section>
           </div>

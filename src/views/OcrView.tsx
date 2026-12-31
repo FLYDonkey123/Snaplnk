@@ -1,0 +1,1204 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { ToolIcon } from '../components/icons'
+import { createId } from '../engine/annotationEngine'
+import { DEFAULT_CONFIG, type AppConfig } from '../engine/configModel'
+import {
+  applyOcrDownloadProgress,
+  computeOverlayFontSize,
+  DEFAULT_OCR_MODEL_INFO,
+  exportOverlayPng,
+  formatBytes,
+  hasRenderableOverlayBoxes,
+  isModelMissing,
+  isModelNotDownloadedError,
+  mergeBlockLines,
+  sampleBlockColors,
+  type OcrEngineTrack,
+  type OcrModelInfo,
+  type OcrSessionPayload,
+  type OcrTab,
+  type OcrTextBlock,
+  type TranslateViewMode,
+} from '../engine/ocrSession'
+import {
+  applyStreamChunk,
+  beginStream,
+  cancelStream,
+  createInitialStreamState,
+  extractErrorCode,
+  failStream,
+  normalizeTargetLanguage,
+  TARGET_LANGUAGES,
+  type StreamState,
+  type TargetLanguageCode,
+} from '../engine/translateSession'
+import { frameUrl } from '../frame'
+import { call, errorText, isTauri } from '../ipc/client'
+import { getConfig } from '../ipc/config'
+import {
+  cancelOcrModelDownload,
+  getOcrModelStatus,
+  getOcrSession,
+  readPreviewOcrSession,
+  recognizeOcr,
+  startOcrModelDownload,
+  subscribeOcrDownloadProgress,
+  subscribeOcrSession,
+  translateBlocks,
+  translateImageWithVlm,
+} from '../ipc/ocr'
+import { cancelTranslateStream, subscribeTranslationChunks } from '../ipc/translate'
+import { loadPinImage, pngBlob } from '../pins/store'
+
+function parseInitialSessionFromUrl(): OcrSessionPayload | null {
+  const hashQuery = location.hash.split('?')[1] ?? ''
+  const searchParams = new URLSearchParams(location.search)
+  const hashParams = new URLSearchParams(hashQuery)
+  const get = (key: string) => searchParams.get(key) ?? hashParams.get(key)
+  const frameId = get('frameId')
+  if (!frameId) return null
+  const rawTab = get('tab') ?? get('initialTab')
+  const rawX = get('x')
+  const rawY = get('y')
+  const x = rawX !== null ? Number(rawX) : Number.NaN
+  const y = rawY !== null ? Number(rawY) : Number.NaN
+  const width = Number(get('width') ?? get('w'))
+  const height = Number(get('height') ?? get('h'))
+  return {
+    frameId,
+    ...(Number.isFinite(x) ? { x: Math.round(x) } : {}),
+    ...(Number.isFinite(y) ? { y: Math.round(y) } : {}),
+    width: Number.isFinite(width) && width > 0 ? Math.round(width) : 0,
+    height: Number.isFinite(height) && height > 0 ? Math.round(height) : 0,
+    initialTab: rawTab === 'ocr' ? 'ocr' : 'translate',
+    source: 'manual',
+  }
+}
+
+async function makeDemoOcrImage(): Promise<{ blob: Blob; canvas: HTMLCanvasElement; width: number; height: number }> {
+  const width = 560
+  const height = 220
+  const canvas = document.createElement('canvas')
+  canvas.width = width
+  canvas.height = height
+  const ctx = canvas.getContext('2d')
+  if (!ctx) throw new Error('无法创建 OCR 预览图')
+  const grad = ctx.createLinearGradient(0, 0, width, height)
+  grad.addColorStop(0, '#e8f3ff')
+  grad.addColorStop(1, '#f4f0ff')
+  ctx.fillStyle = grad
+  ctx.fillRect(0, 0, width, height)
+  ctx.fillStyle = '#1a1a1a'
+  ctx.font = '600 20px "Segoe UI Variable", "Segoe UI", sans-serif'
+  ctx.fillText('SnapInk Desktop Capture & Translation', 42, 62)
+  ctx.font = '400 16px "Segoe UI Variable", "Segoe UI", sans-serif'
+  ctx.fillText('Instant offline OCR paired with streaming LLM', 42, 114)
+  ctx.fillText('Supports in-place overlay and side-by-side comparison.', 42, 152)
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
+  if (!blob) throw new Error('预览 PNG 创建失败')
+  return { blob, canvas, width, height }
+}
+
+function downloadPng(bytes: Uint8Array, filename: string): void {
+  const url = URL.createObjectURL(pngBlob(bytes))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+function isValidRectObj(value: unknown): value is { x: number; y: number; width: number; height: number } {
+  if (!value || typeof value !== 'object') return false
+  const rect = value as Record<string, unknown>
+  return (
+    typeof rect.width === 'number' &&
+    typeof rect.height === 'number' &&
+    rect.width > 0 &&
+    rect.height > 0 &&
+    typeof (rect.x ?? 0) === 'number' &&
+    typeof (rect.y ?? 0) === 'number'
+  )
+}
+
+function parseVlmStructuredBlocks(raw: unknown, imgWidth: number, imgHeight: number): OcrTextBlock[] | null {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === 'object' && 'blocks' in raw && Array.isArray((raw as { blocks: unknown }).blocks)
+      ? (raw as { blocks: unknown[] }).blocks
+      : null
+  if (!list || list.length === 0) return null
+  const out: OcrTextBlock[] = []
+  list.forEach((entry, idx) => {
+    if (!entry || typeof entry !== 'object') return
+    const item = entry as Record<string, unknown>
+    const explicitBox = isValidRectObj(item.box) ? item.box : null
+    const fallbackBounds = isValidRectObj(item.bounds) ? item.bounds : null
+    const chosen = explicitBox ?? fallbackBounds
+    if (!chosen) return
+    const coversWholeImage =
+      list.length === 1 &&
+      imgWidth > 0 &&
+      imgHeight > 0 &&
+      Number(chosen.x ?? 0) <= 1 &&
+      Number(chosen.y ?? 0) <= 1 &&
+      chosen.width >= imgWidth - 1 &&
+      chosen.height >= imgHeight - 1
+    out.push({
+      id: typeof item.id === 'string' && item.id ? item.id : `vlm-${idx + 1}`,
+      text: typeof item.text === 'string' ? item.text : '',
+      translatedText:
+        typeof item.translatedText === 'string'
+          ? item.translatedText
+          : typeof item.translation === 'string'
+            ? item.translation
+            : '',
+      bounds: {
+        x: Number(chosen.x ?? 0),
+        y: Number(chosen.y ?? 0),
+        width: chosen.width,
+        height: chosen.height,
+      },
+      hasBox: Boolean(explicitBox) && !coversWholeImage,
+      confidence: typeof item.confidence === 'number' ? item.confidence : 0.95,
+      bgColor: typeof item.bgColor === 'string' ? item.bgColor : '#ffffff',
+      fgColor: typeof item.fgColor === 'string' ? item.fgColor : '#1a1a1a',
+    })
+  })
+  return out.length > 0 ? out : null
+}
+
+export function OcrView() {
+  const [config, setConfig] = useState<AppConfig>(() => structuredClone(DEFAULT_CONFIG))
+  const [configReady, setConfigReady] = useState(false)
+  const [session, setSession] = useState<OcrSessionPayload | null>(() => parseInitialSessionFromUrl())
+  const [tab, setTab] = useState<OcrTab>(() => parseInitialSessionFromUrl()?.initialTab ?? 'translate')
+  const [viewMode, setViewMode] = useState<TranslateViewMode>('overlay')
+  const [engineTrack, setEngineTrack] = useState<OcrEngineTrack>('ocr_llm')
+  const [targetLang, setTargetLang] = useState<TargetLanguageCode>('zh-CN')
+  const [smartMerge, setSmartMerge] = useState(true)
+
+  const [imageUrl, setImageUrl] = useState<string | null>(null)
+  const [imageSize, setImageSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 })
+  const [displaySize, setDisplaySize] = useState<{ width: number; height: number }>({ width: 0, height: 0 })
+  const [modelInfo, setModelInfo] = useState<OcrModelInfo>(DEFAULT_OCR_MODEL_INFO)
+  const [blocks, setBlocks] = useState<OcrTextBlock[]>([])
+  const [ocrEditableText, setOcrEditableText] = useState('')
+  const [vlmStream, setVlmStream] = useState<StreamState>(createInitialStreamState)
+
+  const [loading, setLoading] = useState(false)
+  const [lastRunMeta, setLastRunMeta] = useState<{ engine: string; elapsedMs: number } | null>(null)
+  const [errorMessage, setErrorMessage] = useState<string | null>(null)
+  const [modelMissingError, setModelMissingError] = useState(false)
+  const [activeBlockId, setActiveBlockId] = useState<string | null>(null)
+  const [hoverTip, setHoverTip] = useState<{ text: string; x: number; y: number } | null>(null)
+  const [busyAction, setBusyAction] = useState(false)
+  const [toast, setToast] = useState<string | null>(null)
+
+  const baseCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const canvasFrameIdRef = useRef<string | null>(null)
+  const activeFrameIdRef = useRef<string | null>(parseInitialSessionFromUrl()?.frameId ?? null)
+  const imgRef = useRef<HTMLImageElement | null>(null)
+  const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map())
+  const runSeqRef = useRef(0)
+  const sessionPushedRef = useRef(false)
+  const vlmStreamRef = useRef(vlmStream)
+  vlmStreamRef.current = vlmStream
+  const toastTimerRef = useRef<number | null>(null)
+  const autoRunAfterDownloadRef = useRef(false)
+
+  function notify(message: string) {
+    setToast(message)
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current)
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast((current) => (current === message ? null : current))
+      toastTimerRef.current = null
+    }, 2400)
+  }
+
+  useEffect(() => {
+    let alive = true
+    void Promise.allSettled([
+      getConfig().then((loaded) => {
+        if (!alive) return
+        setConfig(loaded)
+        setTargetLang(normalizeTargetLanguage(loaded.targetLanguage))
+      }),
+      getOcrModelStatus().then((info) => {
+        if (alive) setModelInfo(info)
+      }),
+    ]).finally(() => {
+      if (alive) setConfigReady(true)
+    })
+
+    const applyIncomingSession = (incoming: OcrSessionPayload) => {
+      runSeqRef.current += 1
+      if (vlmStreamRef.current.activeRequestId) {
+        const oldId = vlmStreamRef.current.activeRequestId
+        const cancelled = cancelStream(vlmStreamRef.current)
+        vlmStreamRef.current = cancelled
+        setVlmStream(cancelled)
+        void cancelTranslateStream(oldId)
+      }
+      baseCanvasRef.current = null
+      canvasFrameIdRef.current = null
+      activeFrameIdRef.current = incoming.frameId
+      setImageUrl(null)
+      setImageSize({ width: 0, height: 0 })
+      setDisplaySize({ width: 0, height: 0 })
+      setSession(incoming)
+      setTab(incoming.initialTab ?? 'translate')
+      setBlocks([])
+      setOcrEditableText('')
+      setLastRunMeta(null)
+      setErrorMessage(null)
+      setModelMissingError(false)
+      setActiveBlockId(null)
+      setHoverTip(null)
+      setLoading(false)
+    }
+
+    const offSession = subscribeOcrSession((incoming) => {
+      if (!alive) return
+      sessionPushedRef.current = true
+      applyIncomingSession(incoming)
+    })
+
+    // Pull active session once right after subscribing to prevent missing the first ocr:session push on window cold start
+    if (isTauri()) {
+      void getOcrSession().then((pulled) => {
+        if (!alive || !pulled || sessionPushedRef.current) return
+        applyIncomingSession(pulled)
+      })
+    }
+
+    const offProgress = subscribeOcrDownloadProgress((update) => {
+      if (!alive) return
+      setModelInfo((prev) => {
+        const next = applyOcrDownloadProgress(prev, update)
+        if (next.state === 'ready' && prev.state !== 'ready') {
+          setModelMissingError(false)
+          if (autoRunAfterDownloadRef.current) {
+            autoRunAfterDownloadRef.current = false
+            void getOcrModelStatus()
+              .then((fresh) => {
+                if (alive) setModelInfo(fresh)
+              })
+              .catch(() => {})
+          }
+        }
+        return next
+      })
+    })
+
+    const offChunks = subscribeTranslationChunks((chunk) => {
+      if (!alive) return
+      const next = applyStreamChunk(vlmStreamRef.current, chunk)
+      if (next === vlmStreamRef.current) return
+      vlmStreamRef.current = next
+      setVlmStream(next)
+      if (chunk.done) setLoading(false)
+    })
+
+    if (!isTauri() && !parseInitialSessionFromUrl()) {
+      const cached = readPreviewOcrSession()
+      if (cached) {
+        applyIncomingSession(cached)
+      } else {
+        applyIncomingSession({
+          frameId: 'demo-ocr',
+          width: 560,
+          height: 220,
+          initialTab: 'translate',
+          source: 'manual',
+        })
+      }
+    }
+
+    return () => {
+      alive = false
+      offSession()
+      offProgress()
+      offChunks()
+      if (vlmStreamRef.current.activeRequestId) {
+        void cancelTranslateStream(vlmStreamRef.current.activeRequestId)
+      }
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current)
+    }
+  }, [])
+
+  // Load session frame image into untainted canvas for color sampling & overlay PNG export
+  useEffect(() => {
+    if (!session) return
+    let alive = true
+    let ownedUrl: string | null = null
+
+    async function loadFrame() {
+      const current = session!
+      activeFrameIdRef.current = current.frameId
+      baseCanvasRef.current = null
+      canvasFrameIdRef.current = null
+      setImageUrl(null)
+      setImageSize({ width: 0, height: 0 })
+      setDisplaySize({ width: 0, height: 0 })
+      setErrorMessage(null)
+      try {
+        let blob: Blob | null = null
+        if (isTauri() && current.frameId && current.frameId !== 'demo-ocr') {
+          const url = frameUrl({
+            frameId: current.frameId,
+            bounds: { x: 0, y: 0, width: Math.max(1, current.width), height: Math.max(1, current.height) },
+            format: 'png',
+          })
+          const response = await fetch(url)
+          if (!response.ok) throw new Error(`截屏帧不可用 (${response.status})`)
+          blob = await response.blob()
+        } else {
+          const pinCached = current.frameId ? await loadPinImage(current.frameId).catch(() => null) : null
+          if (pinCached) {
+            blob = pngBlob(pinCached.png)
+          } else {
+            const demo = await makeDemoOcrImage()
+            blob = demo.blob
+          }
+        }
+        if (!alive || !blob || activeFrameIdRef.current !== current.frameId) return
+        ownedUrl = URL.createObjectURL(blob)
+        const img = new Image()
+        img.src = ownedUrl
+        await img.decode()
+        if (!alive || activeFrameIdRef.current !== current.frameId) return
+
+        const w = img.naturalWidth || current.width || 1
+        const h = img.naturalHeight || current.height || 1
+        const canvas = document.createElement('canvas')
+        canvas.width = w
+        canvas.height = h
+        canvas.getContext('2d', { willReadFrequently: true })?.drawImage(img, 0, 0, w, h)
+        baseCanvasRef.current = canvas
+        canvasFrameIdRef.current = current.frameId
+        setImageSize({ width: w, height: h })
+        setImageUrl(ownedUrl)
+      } catch (error) {
+        if (!alive) return
+        baseCanvasRef.current = null
+        canvasFrameIdRef.current = null
+        setImageUrl(null)
+        setImageSize({ width: 0, height: 0 })
+        setErrorMessage(errorText(error))
+      }
+    }
+
+    void loadFrame()
+    return () => {
+      alive = false
+      if (ownedUrl) URL.revokeObjectURL(ownedUrl)
+    }
+  }, [session?.frameId, session?.sessionId])
+
+  useEffect(() => {
+    const img = imgRef.current
+    if (!img || typeof ResizeObserver === 'undefined') return
+    const syncSize = () => {
+      setDisplaySize({ width: img.clientWidth, height: img.clientHeight })
+    }
+    syncSize()
+    const observer = new ResizeObserver(syncSize)
+    observer.observe(img)
+    return () => observer.disconnect()
+  }, [imageUrl, viewMode, tab])
+
+  useEffect(() => {
+    setOcrEditableText(mergeBlockLines(blocks, smartMerge))
+  }, [blocks, smartMerge])
+
+  const textProviderId = useMemo(
+    () => config.activeId ?? config.providers[0]?.id ?? '',
+    [config],
+  )
+  const vlmProviderId = useMemo(
+    () => config.visionId ?? config.activeId ?? config.providers[0]?.id ?? '',
+    [config],
+  )
+
+  async function executePipeline(override?: {
+    tab?: OcrTab
+    track?: OcrEngineTrack
+    lang?: TargetLanguageCode
+  }) {
+    const currentSession = session
+    if (!currentSession || imageSize.width <= 0 || imageSize.height <= 0) return
+
+    const runTab = override?.tab ?? tab
+    const runTrack = override?.track ?? engineTrack
+    const runLang = override?.lang ?? targetLang
+    const seq = ++runSeqRef.current
+
+    if (vlmStreamRef.current.activeRequestId) {
+      const oldId = vlmStreamRef.current.activeRequestId
+      const cancelled = cancelStream(vlmStreamRef.current)
+      vlmStreamRef.current = cancelled
+      setVlmStream(cancelled)
+      void cancelTranslateStream(oldId)
+    }
+
+    setLoading(true)
+    setErrorMessage(null)
+    setModelMissingError(false)
+
+    const rect = { x: 0, y: 0, width: imageSize.width, height: imageSize.height }
+
+    try {
+      if (runTab === 'translate' && runTrack === 'vlm') {
+        if (!vlmProviderId) {
+          throw { code: 'notFound', message: '尚未配置视觉大模型 (VLM)，请先在设置中心配置模型与 API Key' }
+        }
+        const requestId = createId()
+        const started = beginStream(requestId)
+        vlmStreamRef.current = started
+        setVlmStream(started)
+        setBlocks([])
+
+        const response = await translateImageWithVlm({
+          frameId: currentSession.frameId,
+          rect,
+          mode: runTab,
+          providerId: vlmProviderId,
+          targetLanguage: runLang,
+          systemPrompt: config.systemPrompt,
+        })
+        if (seq !== runSeqRef.current) return
+        setLastRunMeta({ engine: response.engine || 'vlm', elapsedMs: response.elapsedMs })
+        const structured = parseVlmStructuredBlocks(response, imageSize.width, imageSize.height)
+        if (structured) {
+          const sampled = structured.map((block) => {
+            const colors =
+              block.hasBox === false
+                ? { bgColor: block.bgColor, fgColor: block.fgColor }
+                : block.bgColor && block.fgColor && block.bgColor !== '#ffffff'
+                  ? { bgColor: block.bgColor, fgColor: block.fgColor }
+                  : baseCanvasRef.current
+                    ? sampleBlockColors(baseCanvasRef.current, block.bounds)
+                    : { bgColor: block.bgColor, fgColor: block.fgColor }
+            return { ...block, bgColor: colors.bgColor, fgColor: colors.fgColor }
+          })
+          setBlocks(sampled)
+          if (!hasRenderableOverlayBoxes(sampled, imageSize.width, imageSize.height)) {
+            setViewMode('split')
+            notify('当前视觉模型未返回文字坐标，已自动切换为「原文·译文对比」视图')
+          }
+          const doneState = cancelStream(vlmStreamRef.current)
+          vlmStreamRef.current = doneState
+          setVlmStream(doneState)
+          setLoading(false)
+        } else if (response.translatedFullText || response.fullText) {
+          const finalText = response.translatedFullText || response.fullText
+          const finished: StreamState = {
+            activeRequestId: null,
+            streaming: false,
+            output: finalText,
+            error: null,
+            errorCode: null,
+          }
+          vlmStreamRef.current = finished
+          setVlmStream(finished)
+          setViewMode('split')
+          notify('当前视觉模型未返回文字坐标，已自动切换为「原文·译文对比」视图')
+          setLoading(false)
+        }
+        return
+      }
+
+      // Offline OCR path (used for both 'ocr' tab and 'ocr_llm' translate track)
+      let ocrResult: Awaited<ReturnType<typeof recognizeOcr>>
+      try {
+        ocrResult = await recognizeOcr({ frameId: currentSession.frameId, rect })
+      } catch (error) {
+        if (seq !== runSeqRef.current) return
+        if (isModelNotDownloadedError(error)) {
+          setModelMissingError(true)
+          setModelInfo((prev) => ({ ...prev, state: 'not_downloaded' }))
+          setLoading(false)
+          return
+        }
+        throw error
+      }
+      if (seq !== runSeqRef.current) return
+      setLastRunMeta({ engine: ocrResult.engine || 'offline_onnx', elapsedMs: ocrResult.elapsedMs })
+
+      const enriched: OcrTextBlock[] = ocrResult.blocks.map((raw, idx) => {
+        const box = raw.box ?? raw.bounds
+        const colors =
+          raw.bgColor && raw.fgColor
+            ? { bgColor: raw.bgColor, fgColor: raw.fgColor }
+            : baseCanvasRef.current
+              ? sampleBlockColors(baseCanvasRef.current, box)
+              : { bgColor: '#ffffff', fgColor: '#1a1a1a' }
+        return {
+          id: raw.id || `ocr-${idx + 1}`,
+          text: raw.text,
+          translatedText: raw.translatedText ?? '',
+          bounds: box,
+          confidence: raw.confidence,
+          bgColor: colors.bgColor,
+          fgColor: colors.fgColor,
+        }
+      })
+      setBlocks(enriched)
+
+      if (runTab === 'ocr' || enriched.length === 0) {
+        setLoading(false)
+        return
+      }
+
+      if (!textProviderId) {
+        throw { code: 'notFound', message: '尚未配置文本翻译模型，请前往设置中心配置模型与 API Key' }
+      }
+
+      const translated = await translateBlocks({
+        providerId: textProviderId,
+        blocks: enriched.map((b) => ({ id: b.id, text: b.text })),
+        targetLanguage: runLang,
+        systemPrompt: config.systemPrompt,
+      })
+      if (seq !== runSeqRef.current) return
+
+      const byId = new Map(translated.map((item) => [item.id, item.translatedText ?? item.text]))
+      setBlocks((prev) =>
+        prev.map((block, idx) => ({
+          ...block,
+          translatedText:
+            byId.get(block.id) ??
+            translated[idx]?.translatedText ??
+            translated[idx]?.text ??
+            block.translatedText,
+        })),
+      )
+      setLoading(false)
+    } catch (error) {
+      if (seq !== runSeqRef.current) return
+      if (vlmStreamRef.current.activeRequestId) {
+        const failed = failStream(
+          vlmStreamRef.current,
+          vlmStreamRef.current.activeRequestId,
+          errorText(error),
+          extractErrorCode(error),
+        )
+        vlmStreamRef.current = failed
+        setVlmStream(failed)
+      }
+      setErrorMessage(errorText(error))
+      setLoading(false)
+    }
+  }
+
+  // Trigger pipeline only after config_get is ready and the current frame canvas has decoded
+  useEffect(() => {
+    if (!configReady || !imageUrl || imageSize.width <= 0 || imageSize.height <= 0) return
+    if (!session || canvasFrameIdRef.current !== session.frameId) return
+    void executePipeline()
+  }, [configReady, imageUrl, imageSize.width, imageSize.height, session?.frameId, modelInfo.state === 'ready'])
+
+  async function handleDownloadModel() {
+    autoRunAfterDownloadRef.current = true
+    setModelInfo((prev) => ({ ...prev, state: 'downloading', progress: 0, error: null }))
+    try {
+      await startOcrModelDownload()
+    } catch (error) {
+      autoRunAfterDownloadRef.current = false
+      setModelInfo((prev) => ({ ...prev, state: 'failed', error: errorText(error) }))
+      notify(errorText(error))
+    }
+  }
+
+  async function handleCancelDownload() {
+    autoRunAfterDownloadRef.current = false
+    try {
+      await cancelOcrModelDownload()
+      setModelInfo((prev) => ({ ...prev, state: 'missing', progress: 0, error: null }))
+      notify('已取消下载')
+    } catch (error) {
+      notify(errorText(error))
+    }
+  }
+
+  function handleSwitchToVlm() {
+    setEngineTrack('vlm')
+    setTab('translate')
+    setModelMissingError(false)
+    void executePipeline({ tab: 'translate', track: 'vlm' })
+  }
+
+  function handleTabChange(nextTab: OcrTab) {
+    setTab(nextTab)
+    if (nextTab === 'translate' && blocks.length > 0 && blocks.every((b) => !b.translatedText)) {
+      void executePipeline({ tab: 'translate' })
+    } else if (nextTab === 'ocr' && blocks.length === 0) {
+      void executePipeline({ tab: 'ocr' })
+    }
+  }
+
+  function handleTrackChange(nextTrack: OcrEngineTrack) {
+    setEngineTrack(nextTrack)
+    setModelMissingError(false)
+    void executePipeline({ track: nextTrack })
+  }
+
+  function handleTargetLangChange(nextLang: TargetLanguageCode) {
+    setTargetLang(nextLang)
+    if (tab === 'translate') {
+      void executePipeline({ lang: nextLang })
+    }
+  }
+
+  function selectBlock(id: string | null, scrollCard = false) {
+    setActiveBlockId(id)
+    if (scrollCard && id) {
+      cardRefs.current.get(id)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+    }
+  }
+
+  async function handleCopyAll() {
+    const text =
+      tab === 'ocr'
+        ? ocrEditableText
+        : blocks.some((b) => b.translatedText.trim())
+          ? mergeBlockLines(
+              blocks.map((b) => ({ text: b.translatedText, bounds: b.bounds })),
+              smartMerge,
+            )
+          : vlmStream.output
+    if (!text.trim()) {
+      notify('当前没有可复制的内容')
+      return
+    }
+    try {
+      await navigator.clipboard.writeText(text)
+      notify(tab === 'ocr' ? '已复制识别文字' : '已复制全部译文')
+    } catch {
+      notify('复制失败')
+    }
+  }
+
+  async function handlePinOverlay() {
+    if (!session || !baseCanvasRef.current || busyAction) return
+    const targetFrameId = session.frameId
+    if (canvasFrameIdRef.current !== targetFrameId || imageSize.width <= 0 || imageSize.height <= 0) {
+      notify('画面正在更新，请稍后再试')
+      return
+    }
+    setBusyAction(true)
+    try {
+      const png = await exportOverlayPng(baseCanvasRef.current, imageSize.width, imageSize.height, blocks)
+      if (activeFrameIdRef.current !== targetFrameId) return
+      if (!isTauri() || targetFrameId === 'demo-ocr') {
+        notify('浏览器预览：已生成原图覆写 PNG（桌面端将钉在屏幕上）')
+        return
+      }
+      await call('pin_create', {
+        frameId: targetFrameId,
+        region: { x: 0, y: 0, width: imageSize.width, height: imageSize.height },
+        pngBytes: Array.from(png),
+        ...(typeof session.x === 'number' && typeof session.y === 'number'
+          ? { x: session.x, y: session.y }
+          : {}),
+      })
+      notify('已将翻译覆写图钉在屏幕上')
+    } catch (error) {
+      notify(errorText(error))
+    } finally {
+      setBusyAction(false)
+    }
+  }
+
+  async function handleSaveOverlay() {
+    if (!session || !baseCanvasRef.current || busyAction) return
+    const targetFrameId = session.frameId
+    if (canvasFrameIdRef.current !== targetFrameId || imageSize.width <= 0 || imageSize.height <= 0) {
+      notify('画面正在更新，请稍后再试')
+      return
+    }
+    setBusyAction(true)
+    try {
+      const png = await exportOverlayPng(baseCanvasRef.current, imageSize.width, imageSize.height, blocks)
+      if (activeFrameIdRef.current !== targetFrameId) return
+      if (!isTauri() || targetFrameId === 'demo-ocr') {
+        downloadPng(png, 'SnapInk_Translated.png')
+        notify('浏览器预览：已下载合成图片')
+        return
+      }
+      const savedPath = await call('capture_save_file', {
+        selection: {
+          frameId: targetFrameId,
+          region: { x: 0, y: 0, width: imageSize.width, height: imageSize.height },
+        },
+        format: 'png',
+        pngBytes: Array.from(png),
+      })
+      notify(`已保存 ${savedPath}`)
+    } catch (error) {
+      notify(errorText(error))
+    } finally {
+      setBusyAction(false)
+    }
+  }
+
+  const showModelGuide =
+    (tab === 'ocr' || engineTrack === 'ocr_llm') &&
+    (modelMissingError || isModelMissing(modelInfo.state) || modelInfo.state === 'downloading')
+
+  const scaleX = imageSize.width > 0 && displaySize.width > 0 ? displaySize.width / imageSize.width : 1
+  const scaleY = imageSize.height > 0 && displaySize.height > 0 ? displaySize.height / imageSize.height : 1
+
+  const renderImageStage = (mode: 'overlay' | 'boxes') => (
+    <section className="ocr-stage-pane glass">
+      <div className="ocr-stage-scroll">
+        {imageUrl ? (
+          <div className="ocr-image-frame">
+            <img
+              ref={imgRef}
+              src={imageUrl}
+              alt="截屏画面"
+              draggable={false}
+              onLoad={(event) => {
+                const img = event.currentTarget
+                setDisplaySize({ width: img.clientWidth, height: img.clientHeight })
+              }}
+            />
+            {imageSize.width > 0 && imageSize.height > 0 && (
+              <div className="ocr-box-layer">
+                {blocks.map((block) => {
+                  const left = `${(block.bounds.x / imageSize.width) * 100}%`
+                  const top = `${(block.bounds.y / imageSize.height) * 100}%`
+                  const width = `${(block.bounds.width / imageSize.width) * 100}%`
+                  const height = `${(block.bounds.height / imageSize.height) * 100}%`
+                  const isActive = activeBlockId === block.id
+
+                  if (block.hasBox === false) return null
+                  if (mode === 'overlay' && block.translatedText.trim()) {
+                    const boxW = block.bounds.width * scaleX
+                    const boxH = block.bounds.height * scaleY
+                    const layout = computeOverlayFontSize(block.translatedText, boxW, boxH)
+                    return (
+                      <div
+                        key={block.id}
+                        className={`ocr-overlay-box${isActive ? ' is-active' : ''}`}
+                        style={{
+                          left,
+                          top,
+                          width,
+                          height,
+                          background: block.bgColor,
+                          color: block.fgColor,
+                          fontSize: `${layout.fontSize}px`,
+                          lineHeight: `${layout.lineHeight}px`,
+                        }}
+                        onMouseEnter={(event) => {
+                          setActiveBlockId(block.id)
+                          setHoverTip({ text: block.text, x: event.clientX + 14, y: event.clientY + 14 })
+                        }}
+                        onMouseMove={(event) => {
+                          setHoverTip({ text: block.text, x: event.clientX + 14, y: event.clientY + 14 })
+                        }}
+                        onMouseLeave={() => {
+                          setActiveBlockId(null)
+                          setHoverTip(null)
+                        }}
+                        onClick={() => void navigator.clipboard.writeText(block.translatedText).then(() => notify('已复制该段译文')).catch(() => {})}
+                      >
+                        {layout.lines.map((line, i) => (
+                          <span key={i}>{line}</span>
+                        ))}
+                      </div>
+                    )
+                  }
+
+                  return (
+                    <div
+                      key={block.id}
+                      className={`ocr-detect-box${isActive ? ' is-active' : ''}`}
+                      style={{ left, top, width, height }}
+                      title={block.text}
+                      onMouseEnter={() => selectBlock(block.id, false)}
+                      onMouseLeave={() => setActiveBlockId(null)}
+                      onClick={() => selectBlock(block.id, true)}
+                    />
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="translate-placeholder">正在载入截屏图像…</div>
+        )}
+      </div>
+    </section>
+  )
+
+  return (
+    <div className="ocr-root">
+      <header className="ocr-topbar glass">
+        <div className="ocr-bar-group">
+          <div className="segmented" role="tablist" aria-label="功能模式">
+            <button
+              type="button"
+              role="tab"
+              aria-pressed={tab === 'translate'}
+              onClick={() => handleTabChange('translate')}
+            >
+              <ToolIcon name="translate" />
+              <span>截屏翻译</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-pressed={tab === 'ocr'}
+              onClick={() => handleTabChange('ocr')}
+            >
+              <ToolIcon name="ocr" />
+              <span>截屏识字</span>
+            </button>
+          </div>
+
+          {tab === 'translate' && (
+            <>
+              <div className="segmented" role="group" aria-label="翻译视图切换">
+                <button
+                  type="button"
+                  aria-pressed={viewMode === 'overlay'}
+                  onClick={() => setViewMode('overlay')}
+                >
+                  <ToolIcon name="layers" />
+                  <span>原图覆写</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={viewMode === 'split'}
+                  onClick={() => setViewMode('split')}
+                >
+                  <ToolIcon name="columns" />
+                  <span>原文·译文对比</span>
+                </button>
+              </div>
+
+              <div className="segmented" role="group" aria-label="翻译引擎双轨">
+                <button
+                  type="button"
+                  aria-pressed={engineTrack === 'ocr_llm'}
+                  onClick={() => handleTrackChange('ocr_llm')}
+                >
+                  <span>离线 OCR + LLM</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={engineTrack === 'vlm'}
+                  onClick={() => handleTrackChange('vlm')}
+                >
+                  <span>视觉模型 VLM</span>
+                </button>
+              </div>
+
+              <select
+                className="lang-select"
+                aria-label="目标语种"
+                value={targetLang}
+                onChange={(event) => handleTargetLangChange(event.target.value as TargetLanguageCode)}
+              >
+                {TARGET_LANGUAGES.map((lang) => (
+                  <option key={lang.code} value={lang.code}>{lang.label}</option>
+                ))}
+              </select>
+            </>
+          )}
+        </div>
+
+        <div className="ocr-bar-group">
+          {lastRunMeta && (
+            <span className="badge muted">
+              {lastRunMeta.engine === 'vlm' ? 'VLM' : 'PP-OCRv4'} · {lastRunMeta.elapsedMs} ms
+            </span>
+          )}
+          <button
+            type="button"
+            className="btn"
+            disabled={loading}
+            onClick={() => void executePipeline()}
+          >
+            <ToolIcon name="refresh" />
+            <span>{loading ? '处理中…' : '重新执行'}</span>
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={busyAction || !imageUrl}
+            onClick={() => void handlePinOverlay()}
+          >
+            <ToolIcon name="pin" />
+            <span>贴图</span>
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => void handleCopyAll()}
+          >
+            <ToolIcon name="copy" />
+            <span>复制全部</span>
+          </button>
+          <button
+            type="button"
+            className="btn primary"
+            disabled={busyAction || !imageUrl}
+            onClick={() => void handleSaveOverlay()}
+          >
+            <ToolIcon name="save" />
+            <span>保存图片</span>
+          </button>
+        </div>
+      </header>
+
+      <main className="ocr-main">
+        {errorMessage && (
+          <div className="alert-banner" role="alert">
+            <ToolIcon name="alert" />
+            <span>{errorMessage}</span>
+          </div>
+        )}
+
+        {showModelGuide ? (
+          <div className="ocr-split">
+            {renderImageStage('boxes')}
+            <section className="ocr-panel glass">
+              <div className="ocr-guide-card">
+                <span className="badge accent">离线 OCR 引擎按需下载</span>
+                <h3>本地离线 OCR 模型尚未下载</h3>
+                <p>
+                  首次使用离线识字或「离线 OCR + LLM」双轨翻译前，需下载约 15–20 MB 的本地模型权重。识别完全离线运行，且空闲后自动释放内存。
+                </p>
+
+                {modelInfo.state === 'downloading' ? (
+                  <>
+                    <div className="progress-track">
+                      <div
+                        className="progress-fill"
+                        style={{ width: `${Math.round(modelInfo.progress * 100)}%` }}
+                      />
+                    </div>
+                    <div className="ocr-progress-meta">
+                      <span>正在下载离线 OCR 模型… {Math.round(modelInfo.progress * 100)}%</span>
+                      <span>
+                        {modelInfo.downloadedBytes
+                          ? `${formatBytes(modelInfo.downloadedBytes)} / ${formatBytes(modelInfo.totalBytes)}`
+                          : ''}
+                      </span>
+                    </div>
+                    <div className="action-row">
+                      <button type="button" className="btn danger" onClick={() => void handleCancelDownload()}>
+                        <ToolIcon name="stop" />
+                        <span>取消下载</span>
+                      </button>
+                      <button type="button" className="btn" onClick={handleSwitchToVlm}>
+                        <ToolIcon name="sparkles" />
+                        <span>立即改用视觉大模型 (VLM)</span>
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <div className="action-row">
+                    <button type="button" className="btn primary" onClick={() => void handleDownloadModel()}>
+                      <ToolIcon name="download" />
+                      <span>一键下载离线 OCR 模型</span>
+                    </button>
+                    <button type="button" className="btn" onClick={handleSwitchToVlm}>
+                      <ToolIcon name="sparkles" />
+                      <span>立即改用视觉大模型 (VLM)</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </section>
+          </div>
+        ) : tab === 'translate' && viewMode === 'overlay' ? (
+          engineTrack === 'vlm' && blocks.length === 0 && (vlmStream.streaming || vlmStream.output || vlmStream.error) ? (
+            <div className="ocr-split">
+              {renderImageStage('boxes')}
+              <section className="ocr-panel glass">
+                <div className="ocr-panel-head">
+                  <div className="ocr-panel-title">
+                    <ToolIcon name="sparkles" />
+                    <span>视觉大模型 (VLM) 实时翻译</span>
+                  </div>
+                </div>
+                <div className="translate-output-scroll">
+                  {vlmStream.error ? (
+                    <div className="alert-banner">{vlmStream.error}</div>
+                  ) : (
+                    <>
+                      {vlmStream.output || '正在解析图像并生成译文…'}
+                      {vlmStream.streaming && <span className="stream-caret" aria-hidden="true" />}
+                    </>
+                  )}
+                </div>
+              </section>
+            </div>
+          ) : (
+            renderImageStage('overlay')
+          )
+        ) : tab === 'translate' ? (
+          <div className="ocr-split">
+            {renderImageStage('boxes')}
+            <section className="ocr-panel glass">
+              <div className="ocr-panel-head">
+                <div className="ocr-panel-title">
+                  <span>原文 · 译文对照 ({blocks.length})</span>
+                </div>
+                <label className="ocr-merge-toggle">
+                  <input
+                    type="checkbox"
+                    checked={smartMerge}
+                    onChange={(event) => setSmartMerge(event.target.checked)}
+                  />
+                  <span>智能合并换行</span>
+                </label>
+              </div>
+
+              {blocks.length === 0 && (vlmStream.output || vlmStream.streaming) ? (
+                <div className="translate-output-scroll">
+                  {vlmStream.output}
+                  {vlmStream.streaming && <span className="stream-caret" aria-hidden="true" />}
+                </div>
+              ) : (
+                <div className="ocr-cards">
+                  {blocks.length === 0 ? (
+                    <div className="history-empty">{loading ? '正在识别并翻译…' : '未检测到文字块'}</div>
+                  ) : (
+                    blocks.map((block, index) => (
+                      <div
+                        key={block.id}
+                        ref={(el) => {
+                          if (el) cardRefs.current.set(block.id, el)
+                          else cardRefs.current.delete(block.id)
+                        }}
+                        className={`ocr-pair-card${activeBlockId === block.id ? ' is-active' : ''}`}
+                        onMouseEnter={() => setActiveBlockId(block.id)}
+                        onMouseLeave={() => setActiveBlockId(null)}
+                      >
+                        <div className="ocr-pair-meta">
+                          <span>#{index + 1} · 置信度 {Math.round(block.confidence * 100)}%</span>
+                          <button
+                            type="button"
+                            className="btn ghost"
+                            onClick={() =>
+                              void navigator.clipboard
+                                .writeText(block.translatedText || block.text)
+                                .then(() => notify('已复制该段'))
+                                .catch(() => {})
+                            }
+                          >
+                            复制
+                          </button>
+                        </div>
+                        <div className="ocr-pair-source">{block.text}</div>
+                        <textarea
+                          className="ocr-pair-edit"
+                          value={block.translatedText}
+                          placeholder={loading ? '翻译中…' : '译文可在此直接编辑'}
+                          onChange={(event) => {
+                            const val = event.target.value
+                            setBlocks((prev) =>
+                              prev.map((item) =>
+                                item.id === block.id ? { ...item, translatedText: val } : item,
+                              ),
+                            )
+                          }}
+                        />
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+            </section>
+          </div>
+        ) : (
+          <div className="ocr-split">
+            {renderImageStage('boxes')}
+            <section className="ocr-panel glass">
+              <div className="ocr-panel-head">
+                <div className="ocr-panel-title">
+                  <span>截屏识字结果 ({blocks.length} 块)</span>
+                </div>
+                <div className="ocr-bar-group">
+                  <label className="ocr-merge-toggle">
+                    <input
+                      type="checkbox"
+                      checked={smartMerge}
+                      onChange={(event) => setSmartMerge(event.target.checked)}
+                    />
+                    <span>智能合并换行</span>
+                  </label>
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() => {
+                      setTab('translate')
+                      void executePipeline({ tab: 'translate' })
+                    }}
+                  >
+                    <ToolIcon name="translate" />
+                    <span>转去翻译</span>
+                  </button>
+                </div>
+              </div>
+
+              <textarea
+                className="ocr-full-editor"
+                value={ocrEditableText}
+                placeholder={loading ? '正在离线识别文字…' : '识别结果将在此呈现，可直接编辑复制'}
+                onChange={(event) => setOcrEditableText(event.target.value)}
+              />
+
+              {blocks.length > 0 && (
+                <div className="ocr-block-chips">
+                  {blocks.map((block, index) => (
+                    <button
+                      key={block.id}
+                      type="button"
+                      className={`ocr-block-chip${activeBlockId === block.id ? ' is-active' : ''}`}
+                      onMouseEnter={() => setActiveBlockId(block.id)}
+                      onMouseLeave={() => setActiveBlockId(null)}
+                      onClick={() =>
+                        void navigator.clipboard
+                          .writeText(block.text)
+                          .then(() => notify(`已复制第 ${index + 1} 块`))
+                          .catch(() => {})
+                      }
+                    >
+                      <span className="ocr-block-chip-text">
+                        #{index + 1} {block.text}
+                      </span>
+                      <span className="field-hint">{Math.round(block.confidence * 100)}%</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+      </main>
+
+      {hoverTip && (
+        <div
+          className="overlay-source-tip glass"
+          style={{
+            left: Math.min(hoverTip.x, Math.max(8, window.innerWidth - 356)),
+            top: Math.min(hoverTip.y, Math.max(8, window.innerHeight - 96)),
+          }}
+        >
+          <small>原文对照（点击块复制译文）</small>
+          <div>{hoverTip.text}</div>
+        </div>
+      )}
+
+      {toast && <div className="toast glass">{toast}</div>}
+    </div>
+  )
+}

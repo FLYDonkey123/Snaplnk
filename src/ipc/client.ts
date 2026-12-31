@@ -22,6 +22,8 @@ export interface CaptureReadyPayload extends Frame {
 
 export interface SelectedInput extends Selection {
   pngBytes?: number[]
+  x?: number
+  y?: number
 }
 
 export interface SaveFileInput extends SaveFile {

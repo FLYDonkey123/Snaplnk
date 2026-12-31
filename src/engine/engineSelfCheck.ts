@@ -39,6 +39,16 @@ import {
   swapLanguages,
   type TranslationHistoryItem,
 } from './translateSession'
+import {
+  applyOcrDownloadProgress,
+  computeOverlayFontSize,
+  DEFAULT_OCR_MODEL_INFO,
+  findBlockAtPoint,
+  hasRenderableOverlayBoxes,
+  isModelNotDownloadedError,
+  mergeBlockLines,
+  normalizeModelState,
+} from './ocrSession'
 
 function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(message)
@@ -320,5 +330,82 @@ export function runEngineSelfCheck(): void {
   assert(
     preservedFail.errorCode === 'unauthorized' && preservedFail.streaming === false && preservedFail.activeRequestId === null,
     'active request failure preserves IpcError code',
+  )
+
+  // Phase 4: Smart line merge, adaptive overlay font sizing, bidirectional block hit-test & OCR download progress machine
+  const cjkBlocks = [
+    { id: 'c1', text: '瞬墨支持离线文字', bounds: { x: 20, y: 10, width: 200, height: 24 } },
+    { id: 'c2', text: '识别与原图覆写。', bounds: { x: 20, y: 38, width: 200, height: 24 } },
+    { id: 'c3', text: '第二段独立展示', bounds: { x: 20, y: 90, width: 200, height: 24 } },
+  ]
+  assert(
+    mergeBlockLines(cjkBlocks, true) === '瞬墨支持离线文字识别与原图覆写。\n第二段独立展示',
+    'smart merge joins CJK wrapped lines and preserves paragraph breaks',
+  )
+  assert(
+    mergeBlockLines(cjkBlocks, false).split('\n').length === 3,
+    'raw merge keeps every line separated',
+  )
+  const latinBlocks = [
+    { id: 'e1', text: 'Cross-plat-', bounds: { x: 10, y: 10, width: 140, height: 20 } },
+    { id: 'e2', text: 'form desktop', bounds: { x: 10, y: 34, width: 140, height: 20 } },
+    { id: 'e3', text: 'utility.', bounds: { x: 10, y: 58, width: 140, height: 20 } },
+  ]
+  assert(
+    mergeBlockLines(latinBlocks, true) === 'Cross-platform desktop utility.',
+    'smart merge de-hyphenates and spaces Latin lines',
+  )
+
+  const fittedOverlay = computeOverlayFontSize('瞬墨支持原图覆写与自适应字号排版展示', 160, 48)
+  assert(
+    fittedOverlay.fontSize >= 10 && fittedOverlay.fontSize <= 48 && fittedOverlay.lines.length >= 1,
+    'adaptive overlay font size stays bounded',
+  )
+  assert(
+    fittedOverlay.lines.length * fittedOverlay.lineHeight <= 52,
+    'adaptive overlay lines fit inside bounding box height',
+  )
+
+  assert(findBlockAtPoint(cjkBlocks, 50, 20) === 'c1', 'hit test resolves first block')
+  assert(findBlockAtPoint(cjkBlocks, 50, 100) === 'c3', 'hit test resolves third block')
+  assert(findBlockAtPoint(cjkBlocks, 400, 400) === null, 'hit test returns null outside boxes')
+
+  let dl = applyOcrDownloadProgress(DEFAULT_OCR_MODEL_INFO, {
+    progress: 45,
+    version: 'PP-OCRv4',
+    dir: 'C:/models/ocr',
+    modelDir: 'C:/models/ocr',
+    files: ['det.onnx', 'rec.onnx', 'dict.txt'],
+    downloadedBytes: 900,
+    totalBytes: 2000,
+  })
+  assert(
+    dl.state === 'downloading' && Math.abs(dl.progress - 0.45) < 1e-6 && dl.version === 'PP-OCRv4' && dl.files?.length === 3,
+    'download progress normalizes 0..100 to 0..1 and preserves backend metadata',
+  )
+  dl = applyOcrDownloadProgress(dl, { progress: 1 })
+  assert(dl.state === 'ready' && dl.progress === 1, 'download reaching 1 transitions to ready')
+  const dlFail = applyOcrDownloadProgress(dl, { progress: 0.5, error: 'network reset' })
+  assert(dlFail.state === 'failed' && dlFail.error === 'network reset', 'download error transitions to failed')
+  assert(isModelNotDownloadedError({ code: 'notFound', message: 'MODEL_NOT_DOWNLOADED' }), 'detects MODEL_NOT_DOWNLOADED')
+  assert(isModelNotDownloadedError('not_downloaded'), 'detects not_downloaded')
+
+  // Phase 4 blind-review P1 assertions: backend 'error' state normalization & VLM coordinate-less fallback guard
+  assert(normalizeModelState('error') === 'failed', 'normalizes backend error state to failed')
+  assert(normalizeModelState('failed') === 'failed', 'preserves failed state')
+  const backendErr = applyOcrDownloadProgress(DEFAULT_OCR_MODEL_INFO, { state: 'error', progress: 0, error: 'checksum mismatch' })
+  assert(backendErr.state === 'failed' && backendErr.error === 'checksum mismatch', 'backend error progress normalizes to failed')
+
+  assert(
+    hasRenderableOverlayBoxes([{ bounds: { x: 0, y: 0, width: 800, height: 600 }, hasBox: false }], 800, 600) === false,
+    'coordinate-less VLM block does not trigger full-image overlay paint',
+  )
+  assert(
+    hasRenderableOverlayBoxes([{ bounds: { x: 0, y: 0, width: 800, height: 600 }, hasBox: true }], 800, 600) === false,
+    'single full-image synthetic block is rejected from overlay paint',
+  )
+  assert(
+    hasRenderableOverlayBoxes([{ bounds: { x: 20, y: 30, width: 200, height: 36 }, hasBox: true }], 800, 600) === true,
+    'valid localized block renders in overlay mode',
   )
 }

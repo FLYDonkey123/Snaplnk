@@ -3,7 +3,7 @@ export type FrameFormat = "rgba" | "png" | "bmp"
 export type CaptureMode = "capture" | "translate" | "ocr"
 export type AnnotationMode = "draw" | "passthrough"
 export type Action = "capture" | "pin" | "annotation" | "translate" | "ocr"
-export type ModelState = "missing" | "downloading" | "ready" | "failed"
+export type ModelState = "missing" | "not_downloaded" | "downloading" | "ready" | "failed" | "error"
 export type ThemeMode = "system" | "light" | "dark"
 export type ErrorCode = "invalidInput" | "notFound" | "unsupported" | "conflict" | "unauthorized" | "cancelled" | "internal"
 
@@ -131,12 +131,88 @@ export interface StreamChunk {
 export interface OcrStatus {
   state: ModelState
   progress: number
+  version?: string
+  dir?: string
+  modelDir?: string
+  files?: string[]
+  downloadedBytes?: number
+  totalBytes?: number
+  error?: string | null
 }
 
 export interface TextBlock {
+  id?: string
   text: string
+  translatedText?: string
+  box?: Rect
   bounds: Rect
   confidence: number
+  bgColor?: string
+  fgColor?: string
+}
+
+export interface OcrRecognizeInput {
+  frameId?: string
+  pngBytes?: number[]
+  rect?: Rect
+  region?: Rect
+}
+
+export interface OcrRecognizeResult {
+  blocks: TextBlock[]
+  fullText: string
+  translatedFullText?: string
+  engine: "offline_onnx" | "vlm" | string
+  elapsedMs: number
+}
+
+export interface VlmImageRequest {
+  frameId?: string
+  pngBytes?: number[]
+  rect?: Rect
+  selection?: Selection
+  mode?: "ocr" | "translate"
+  targetLanguage: string
+  providerId?: string | null
+  systemPrompt?: string
+}
+
+export interface BlockTranslationRequest {
+  blocks: Array<{ id: string; text: string }>
+  targetLanguage: string
+  providerId?: string | null
+  systemPrompt?: string
+}
+
+export interface BlockTranslationResult {
+  id: string
+  text: string
+  translatedText?: string
+}
+
+export interface OcrOpenResultInput {
+  frameId?: string
+  pngBytes?: number[]
+  rect?: Rect
+  region?: Rect
+  x?: number
+  y?: number
+  width?: number
+  height?: number
+  initialTab: "translate" | "ocr"
+  source?: "capture" | "pin" | "manual"
+}
+
+export interface OcrSession {
+  sessionId?: string
+  frameId: string
+  x?: number
+  y?: number
+  width: number
+  height: number
+  initialTab: "translate" | "ocr"
+  source?: "capture" | "pin" | "manual" | string
+  region?: Rect | null
 }
 
 export interface Shortcut {
@@ -192,8 +268,13 @@ export interface Commands {
   llm_cancel_stream: { input: StreamCancel, result: void }
   ocr_model_status: { input: void, result: OcrStatus }
   ocr_model_download: { input: void, result: void }
-  ocr_recognize: { input: Selection, result: TextBlock[] }
-  vlm_translate_image: { input: ImageTranslation, result: void }
+  ocr_model_cancel_download: { input: void, result: void }
+  ocr_model_delete: { input: void, result: void }
+  ocr_recognize: { input: OcrRecognizeInput, result: OcrRecognizeResult | TextBlock[] }
+  llm_translate_blocks: { input: BlockTranslationRequest, result: BlockTranslationResult[] }
+  vlm_translate_image: { input: VlmImageRequest, result: OcrRecognizeResult }
+  ocr_open_result: { input: OcrOpenResultInput, result: void }
+  ocr_get_session: { input: void, result: OcrSession | null }
   settings_get: { input: void, result: Settings }
   settings_update: { input: Preferences, result: Settings }
   shortcut_update: { input: Shortcut, result: void }
@@ -208,6 +289,8 @@ export interface Events {
   "annotation:mode": ModeChange
   "translation:chunk": StreamChunk
   "ocr:status": OcrStatus
+  "ocr:session": OcrSession
+  "ocr:download-progress": OcrStatus
   "settings:changed": Settings
   "shortcut:conflict": Shortcut
 }
