@@ -1,0 +1,17 @@
+{
+  "identifier": "desktop",
+  "description": "Local SnapInk webviews",
+  "windows": [
+    "capture",
+    "pin",
+    "annotation",
+    "annotation-toolbar",
+    "translate",
+    "ocr",
+    "settings"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}
