@@ -50,6 +50,7 @@ const TOOLS: { id: AnnotationTool; label: string; keyHint?: string }[] = [
   { id: 'spotlight', label: '聚光灯' },
   { id: 'step', label: '序号' },
   { id: 'eraser', label: '橡皮擦' },
+  { id: 'laser', label: '激光笔' },
 ]
 
 const COLORS = ['#e81123', '#ff8c00', '#fce100', '#107c10', '#00b7c3', '#0078d4', '#744da9', '#1b1b1b', '#ffffff']
@@ -277,6 +278,7 @@ export function CaptureView() {
   const sampleRef = useRef<LoupeSample | null>(null)
   const notifyRef = useRef<(message: string) => void>(() => {})
   const copyRef = useRef<() => Promise<void>>(async () => {})
+  const pinRef = useRef<() => Promise<void>>(async () => {})
   const saveRef = useRef<() => Promise<void>>(async () => {})
   const closeRef = useRef<() => Promise<void>>(async () => {})
   const ocrRef = useRef<(initialTab: 'ocr' | 'translate', explicitRegion?: Rect) => Promise<void>>(async () => {})
@@ -553,6 +555,9 @@ export function CaptureView() {
 
     async function boot() {
       if (!isTauri()) {
+        // Let StrictMode dispose its trial effect before issuing the preview ticket.
+        await Promise.resolve()
+        if (!alive) return
         const preview = makePreview()
         if (!alive) return
         await paintSource(preview.canvas, preview.frame)
@@ -834,7 +839,7 @@ export function CaptureView() {
         return
       }
       // Isolate all capture hotkeys (Enter/C/1-9/Delete/Ctrl+C/Ctrl+S) while HistoryDrawer is open
-      if (typing || historyOpenRef.current) return
+      if (typing || (document.activeElement instanceof HTMLElement && document.activeElement.isContentEditable) || historyOpenRef.current) return
       const meta = event.ctrlKey || event.metaKey
 
       // Delete selected vector shape
@@ -879,6 +884,14 @@ export function CaptureView() {
       }
       if (!meta) return
       const key = event.key.toLowerCase()
+      const region = selectionRef.current
+      if (key === 't' && event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey &&
+          !event.isComposing && region && region.width > 0 && region.height > 0 && !capture.drag &&
+          !scrollStateRef.current && scrollOpRef.current === 'idle' && !capture.committing) {
+        event.preventDefault()
+        if (!event.repeat) void pinRef.current()
+        return
+      }
       if (key === 'z' && !event.shiftKey) {
         event.preventDefault()
         engine.undo()
@@ -1454,6 +1467,7 @@ export function CaptureView() {
   }
 
   copyRef.current = copySelection
+  pinRef.current = pinSelection
   saveRef.current = saveSelection
   closeRef.current = closeCapture
   ocrRef.current = openSelectionInOcr
@@ -1739,108 +1753,112 @@ export function CaptureView() {
       )}
 
       {selection && !rubber && !scrollState && (
-        <FloatingToolbar storageKey="capture" anchor={anchor} bounds={activeMonitorRect} visibleRects={visibleMonitorRects}>
-          {TOOLS.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              className="icon-btn"
-              aria-label={item.label}
-              title={item.keyHint ? `${item.label} (${item.keyHint})` : item.label}
-              aria-pressed={tool === item.id}
-              onClick={() => handleToolPick(item.id)}
-            >
-              <ToolIcon name={item.id} />
-            </button>
-          ))}
-          <span className="bar-sep" />
-          <div className="swatches">
-            {COLORS.map((swatch) => (
+        <FloatingToolbar storageKey="capture" reserveDrawer={historyOpen} anchor={anchor} bounds={activeMonitorRect} visibleRects={visibleMonitorRects}>
+          <div className="toolbar-group">
+            {TOOLS.map((item) => (
               <button
-                key={swatch}
+                key={item.id}
                 type="button"
-                className="swatch"
-                style={{ background: swatch }}
-                aria-label={swatch}
-                aria-pressed={color.toLowerCase() === swatch.toLowerCase()}
-                onClick={() => handleColorPick(swatch)}
-              />
-            ))}
-            <input
-              className="color-input"
-              type="color"
-              value={color}
-              aria-label="色盘"
-              onChange={(event) => handleColorPick(event.target.value)}
-            />
-          </div>
-          <div className="widths" title="滚轮可微调线宽">
-            {WIDTHS.map((width) => (
-              <button
-                key={width}
-                type="button"
-                className="width-btn"
-                aria-label={`线宽 ${width}`}
-                aria-pressed={strokeWidth === width}
-                onClick={() => handleWidthPick(width)}
+                className="icon-btn"
+                aria-label={item.label}
+                title={item.keyHint ? `${item.label} (${item.keyHint})` : item.label}
+                aria-pressed={tool === item.id}
+                onClick={() => handleToolPick(item.id)}
               >
-                <i style={{ width, height: width }} />
+                <ToolIcon name={item.id} />
               </button>
             ))}
-            <span className="width-readout">{strokeWidth}</span>
           </div>
-          <span className="bar-sep" />
-          <button type="button" className="icon-btn" aria-label="撤销" title="撤销 (Ctrl+Z)" disabled={!engine.canUndo()} onClick={() => engine.undo()}>
-            <ToolIcon name="undo" />
-          </button>
-          <button type="button" className="icon-btn" aria-label="重做" title="重做 (Ctrl+Y)" disabled={!engine.canRedo()} onClick={() => engine.redo()}>
-            <ToolIcon name="redo" />
-          </button>
-          <span className="bar-sep" />
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label="美化导出"
-            title={beautify.enabled ? '关闭圆角阴影美化导出' : '开启汇报级美化导出（圆角+阴影+底衬）'}
-            aria-pressed={beautify.enabled}
-            onClick={() => {
-              setBeautify((prev) => {
-                const next = !prev.enabled
-                notify(next ? '已开启美化导出 · 圆角 + 柔和阴影' : '已关闭美化导出')
-                return { ...prev, enabled: next }
-              })
-            }}
-          >
-            <ToolIcon name="beautify" />
-          </button>
-          {stageMode === 'desktop' && (
+          <div className="toolbar-group">
+            <span className="bar-sep" />
+            <div className="swatches">
+              {COLORS.map((swatch) => (
+                <button
+                  key={swatch}
+                  type="button"
+                  className="swatch"
+                  style={{ background: swatch }}
+                  aria-label={swatch}
+                  aria-pressed={color.toLowerCase() === swatch.toLowerCase()}
+                  onClick={() => handleColorPick(swatch)}
+                />
+              ))}
+              <input
+                className="color-input"
+                type="color"
+                value={color}
+                aria-label="色盘"
+                onChange={(event) => handleColorPick(event.target.value)}
+              />
+            </div>
+            <div className="widths" title="滚轮可微调线宽">
+              {WIDTHS.map((width) => (
+                <button
+                  key={width}
+                  type="button"
+                  className="width-btn"
+                  aria-label={`线宽 ${width}`}
+                  aria-pressed={strokeWidth === width}
+                  onClick={() => handleWidthPick(width)}
+                >
+                  <i style={{ width, height: width }} />
+                </button>
+              ))}
+              <span className="width-readout">{strokeWidth}</span>
+            </div>
+            <span className="bar-sep" />
+            <button type="button" className="icon-btn" aria-label="撤销" title="撤销 (Ctrl+Z)" disabled={!engine.canUndo()} onClick={() => engine.undo()}>
+              <ToolIcon name="undo" />
+            </button>
+            <button type="button" className="icon-btn" aria-label="重做" title="重做 (Ctrl+Y)" disabled={!engine.canRedo()} onClick={() => engine.redo()}>
+              <ToolIcon name="redo" />
+            </button>
+            <span className="bar-sep" />
             <button
               type="button"
               className="icon-btn"
-              aria-label="滚动长截屏"
-              title="滚动长截屏"
-              onClick={() => void beginScrollCapture()}
+              aria-label="美化导出"
+              title={beautify.enabled ? '关闭圆角阴影美化导出' : '开启汇报级美化导出（圆角+阴影+底衬）'}
+              aria-pressed={beautify.enabled}
+              onClick={() => {
+                setBeautify((prev) => {
+                  const next = !prev.enabled
+                  notify(next ? '已开启美化导出 · 圆角 + 柔和阴影' : '已关闭美化导出')
+                  return { ...prev, enabled: next }
+                })
+              }}
             >
-              <ToolIcon name="scroll" />
+              <ToolIcon name="beautify" />
             </button>
-          )}
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label="历史记录"
-            title="截图历史"
-            aria-pressed={historyOpen}
-            onClick={() => historyOpenRef.current ? dismissHistory() : setHistoryOpen(true)}
-          >
-            <ToolIcon name="history" />
-          </button>
-          <span className="bar-sep" />
-          <button type="button" className="icon-btn" aria-label="识字" title="识字" onClick={() => void openSelectionInOcr('ocr')}><ToolIcon name="ocr" /></button>
-          <button type="button" className="icon-btn" aria-label="翻译" title="翻译" onClick={() => void openSelectionInOcr('translate')}><ToolIcon name="translate" /></button>
-          <button type="button" className="icon-btn" aria-label="贴图" title="贴图" onClick={() => void pinSelection()}><ToolIcon name="pin" /></button>
-          <button type="button" className="icon-btn" aria-label="保存" title="保存 (Ctrl+S)" onClick={() => void saveSelection()}><ToolIcon name="save" /></button>
-          <button type="button" className="icon-btn" aria-label="复制" title="复制 (Enter / Ctrl+C)" onClick={() => void copySelection()}><ToolIcon name="copy" /></button>
-          <button type="button" className="icon-btn" aria-label="取消" title="取消 (Esc)" onClick={() => void closeCapture()}><ToolIcon name="close" /></button>
+            {stageMode === 'desktop' && (
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="滚动长截屏"
+                title="滚动长截屏"
+                onClick={() => void beginScrollCapture()}
+              >
+                <ToolIcon name="scroll" />
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="历史记录"
+              title="截图历史"
+              aria-pressed={historyOpen}
+              onClick={() => historyOpenRef.current ? dismissHistory() : setHistoryOpen(true)}
+            >
+              <ToolIcon name="history" />
+            </button>
+            <span className="bar-sep" />
+            <button type="button" className="icon-btn" aria-label="识字" title="识字" onClick={() => void openSelectionInOcr('ocr')}><ToolIcon name="ocr" /></button>
+            <button type="button" className="icon-btn" aria-label="翻译" title="翻译" onClick={() => void openSelectionInOcr('translate')}><ToolIcon name="translate" /></button>
+            <button type="button" className="icon-btn pin-btn" aria-label="贴图" title="贴图置顶 (Ctrl+T)" onClick={() => void pinSelection()}><ToolIcon name="pin" />贴图</button>
+            <button type="button" className="icon-btn" aria-label="保存" title="保存 (Ctrl+S)" onClick={() => void saveSelection()}><ToolIcon name="save" /></button>
+            <button type="button" className="icon-btn" aria-label="复制" title="复制 (Enter / Ctrl+C)" onClick={() => void copySelection()}><ToolIcon name="copy" /></button>
+            <button type="button" className="icon-btn" aria-label="取消" title="取消 (Esc)" onClick={() => void closeCapture()}><ToolIcon name="close" /></button>
+          </div>
         </FloatingToolbar>
       )}
 

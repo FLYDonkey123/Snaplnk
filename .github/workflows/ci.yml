@@ -21,6 +21,8 @@ jobs:
       - name: Check app, lockfile versions and Windows notices
         run: cargo metadata --locked --manifest-path src-tauri/Cargo.toml --format-version 1 --filter-platform x86_64-pc-windows-msvc | node scripts/check-release.mjs
       - run: node --experimental-strip-types --test tests/capture-session.test.mjs
+      - run: node tests/toolbar-laser.mjs
+      - run: node tests/release.mjs
       - run: npx tsc --noEmit
       - run: npm run build
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check

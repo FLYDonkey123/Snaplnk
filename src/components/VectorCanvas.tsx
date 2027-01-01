@@ -45,6 +45,7 @@ export function VectorCanvas({
   base,
   selectedId,
   onSelectShape,
+  laserEnabled = true,
 }: {
   engine: AnnotationEngine
   tool: AnnotationTool
@@ -53,6 +54,7 @@ export function VectorCanvas({
   region: Rect
   base: CanvasImageSource | null
   selectedId?: string | null
+  laserEnabled?: boolean
   onSelectShape?: (shape: Shape | null) => void
 }) {
   const revision = useSyncExternalStore(engine.subscribe, engine.getRevision, engine.getRevision)
@@ -210,6 +212,64 @@ export function VectorCanvas({
     }
   }, [revision, activeSelectedId, engine, selectShape])
 
+  // Keep focus independent of the blob lifetime. A color change cannot
+  // resume a suspended cursor, even if the PNG callback runs after blur.
+  const [pointerActive, setPointerActive] = useState(() => !document.hidden && document.hasFocus())
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current
+    const suspend = () => setPointerActive(false)
+    const resume = () => setPointerActive(!document.hidden)
+    const visibility = () => {
+      if (document.hidden) suspend()
+      else if (document.hasFocus()) resume()
+    }
+    window.addEventListener('blur', suspend)
+    window.addEventListener('focus', resume)
+    canvas?.addEventListener('pointerenter', resume)
+    document.addEventListener('visibilitychange', visibility)
+    return () => {
+      window.removeEventListener('blur', suspend)
+      window.removeEventListener('focus', resume)
+      canvas?.removeEventListener('pointerenter', resume)
+      document.removeEventListener('visibilitychange', visibility)
+    }
+  }, [])
+
+  // Use the native pointer so hovering needs no paint loop and leaving the
+  // canvas removes the dot automatically. Blob images work under our CSP.
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas || tool !== 'laser' || !laserEnabled || !pointerActive) return
+    const dot = document.createElement('canvas')
+    dot.width = dot.height = 32
+    const ctx = dot.getContext('2d')!
+    ctx.fillStyle = ctx.shadowColor = color
+    ctx.shadowBlur = 8
+    ctx.beginPath()
+    ctx.arc(16, 16, 5, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.fill()
+    ctx.shadowBlur = 0
+    ctx.fillStyle = 'white'
+    ctx.beginPath()
+    ctx.arc(16, 16, 1.4, 0, Math.PI * 2)
+    ctx.fill()
+
+    let disposed = false
+    let url = ''
+    dot.toBlob((blob) => {
+      if (!blob || disposed) return
+      url = URL.createObjectURL(blob)
+      canvas.style.cursor = `url("${url}") 16 16, default`
+    })
+    return () => {
+      disposed = true
+      canvas.style.removeProperty('cursor')
+      if (url) URL.revokeObjectURL(url)
+      resetLaserState()
+    }
+  }, [tool, laserEnabled, pointerActive, color, resetLaserState])
+
   // Clear stale hover cursor or active laser state when switching tools
   useEffect(() => {
     if (tool !== 'select') {
@@ -332,10 +392,7 @@ export function VectorCanvas({
     const onKeyUp = (event: KeyboardEvent) => {
       if (event.key === 'Shift') updateShift(false)
     }
-    const onBlur = () => {
-      updateShift(false)
-      resetLaserState()
-    }
+    const onBlur = () => updateShift(false)
     window.addEventListener('keydown', onKeyDown)
     window.addEventListener('keyup', onKeyUp)
     window.addEventListener('blur', onBlur)
@@ -439,11 +496,11 @@ export function VectorCanvas({
     }
 
     if (tool === 'laser') {
+      if (!laserEnabled) return
       laserPointerDown.current = true
-      const strokeId = laserManager.current!.startStroke(point, color, strokeWidth, performance.now())
+      const strokeId = laserManager.current!.startStroke(point, color, strokeWidth, event.timeStamp)
       activeLaserStrokeId.current = strokeId
       event.currentTarget.setPointerCapture(event.pointerId)
-      paintCanvas()
       ensureLaserLoop()
       return
     }
@@ -521,17 +578,21 @@ export function VectorCanvas({
 
     if (tool === 'laser') {
       if (laserPointerDown.current && event.currentTarget.hasPointerCapture(event.pointerId)) {
-        const res = laserManager.current!.continueStroke(
-          activeLaserStrokeId.current,
-          point,
-          color,
-          strokeWidth,
-          performance.now(),
-        )
-        activeLaserStrokeId.current = res.strokeId
-        if (res.changed) {
-          paintCanvas()
-          ensureLaserLoop()
+        if (point.x < region.x || point.y < region.y ||
+            point.x >= region.x + region.width || point.y >= region.y + region.height) {
+          event.currentTarget.releasePointerCapture(event.pointerId)
+          laserPointerDown.current = false
+          activeLaserStrokeId.current = null
+          return
+        }
+        const samples = event.nativeEvent.getCoalescedEvents?.()
+        for (const sample of samples?.length ? samples : [event.nativeEvent]) {
+          const result = laserManager.current!.continueStroke(
+            activeLaserStrokeId.current, toFrame(sample.clientX, sample.clientY),
+            color, strokeWidth, sample.timeStamp,
+          )
+          activeLaserStrokeId.current = result.strokeId
+          if (result.changed) ensureLaserLoop()
         }
       }
       return
@@ -558,6 +619,9 @@ export function VectorCanvas({
 
     // Always clear laser pointer hold state even if tool was switched mid-drag
     if (laserPointerDown.current || activeLaserStrokeId.current !== null) {
+      if (event.type === 'pointerup' && activeLaserStrokeId.current) {
+        laserManager.current?.appendPoint(activeLaserStrokeId.current, toFrame(event.clientX, event.clientY), event.timeStamp)
+      }
       laserPointerDown.current = false
       activeLaserStrokeId.current = null
       if (laserManager.current?.hasActive()) ensureLaserLoop()

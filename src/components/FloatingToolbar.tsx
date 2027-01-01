@@ -54,6 +54,7 @@ export function FloatingToolbar({
   bounds,
   visibleRects,
   windowDrag = false,
+  reserveDrawer = false,
   onOrientationChange,
   children,
 }: {
@@ -62,6 +63,7 @@ export function FloatingToolbar({
   bounds?: ToolbarRect | null
   visibleRects?: readonly ToolbarRect[]
   windowDrag?: boolean
+  reserveDrawer?: boolean
   onOrientationChange?: (orientation: ToolbarOrientation) => void
   children: ReactNode
 }) {
@@ -96,11 +98,6 @@ export function FloatingToolbar({
 
   useLayoutEffect(() => {
     onOrientationChange?.(orientation)
-    if (windowDrag) {
-      remember({ x: posRef.current.x, y: posRef.current.y, orientation })
-      setReady(true)
-      return
-    }
     const nextBounds = isValidRect(bounds) ? bounds : null
     if (!sameRect(lastBoundsRef.current, nextBounds)) {
       lastBoundsRef.current = nextBounds
@@ -109,9 +106,37 @@ export function FloatingToolbar({
 
     const el = rootRef.current
     if (!el) return
+    const limit = { ...resolveLimit() }
+    if (reserveDrawer) {
+      // Leave the drawer header and close button accessible even on narrow screens.
+      const room = window.innerWidth - 360 - limit.x
+      if (room >= 420) limit.width = Math.min(limit.width, room)
+      else {
+        limit.y += 76
+        limit.height = Math.max(1, limit.height - 76)
+      }
+    }
+    // A standalone WebView is already sized to the previous layout.
+    const availableWidth = Math.max(1, (windowDrag ? screen.availWidth : limit.width) - 16)
+    const availableHeight = Math.max(1, (windowDrag ? screen.availHeight : limit.height) - 16)
+    const body = el.querySelector<HTMLElement>('.float-bar-body')!
+    body.style.zoom = '1'
+    el.classList.remove('split')
+    const vertical = orientation === 'vertical'
+    const length = vertical ? el.offsetHeight : el.offsetWidth
+    el.classList.toggle('split', length > Math.min(800, vertical ? availableHeight : availableWidth))
+    const chromeWidth = el.offsetWidth - body.offsetWidth
+    const chromeHeight = el.offsetHeight - body.offsetHeight
+    body.style.zoom = String(Math.max(0.01, Math.min(1,
+      (availableWidth - chromeWidth) / body.offsetWidth,
+      (availableHeight - chromeHeight) / body.offsetHeight)))
+    if (windowDrag) {
+      remember({ x: posRef.current.x, y: posRef.current.y, orientation })
+      setReady(true)
+      return
+    }
     const width = el.offsetWidth
     const height = el.offsetHeight
-    const limit = resolveLimit()
     const maxY = Math.max(limit.y, limit.y + limit.height - height)
     let x = posRef.current.x
     let y = posRef.current.y
@@ -132,19 +157,31 @@ export function FloatingToolbar({
     }
     if (placed.current) remember({ x: clamped.x, y: clamped.y, orientation })
     setReady(true)
-  }, [anchor, bounds, visibleRects, orientation, tick, storageKey, windowDrag, onOrientationChange])
+  }, [anchor, bounds, visibleRects, orientation, tick, storageKey, windowDrag, reserveDrawer, children, onOrientationChange])
 
   useEffect(() => {
     const onResize = () => setTick((value) => value + 1)
+    let area = [screen.availWidth, screen.availHeight, window.devicePixelRatio].join('/')
+    const moved = windowDrag ? getCurrentWindow().onMoved(() => {
+      const next = [screen.availWidth, screen.availHeight, window.devicePixelRatio].join('/')
+      if (area !== next) {
+        area = next
+        onResize()
+      }
+    }) : null
     window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
-  }, [])
+    return () => {
+      window.removeEventListener('resize', onResize)
+      void moved?.then(unlisten => unlisten())
+    }
+  }, [windowDrag])
 
   function moveTo(x: number, y: number, pointer: Point) {
     const el = rootRef.current
     const width = el?.offsetWidth ?? 0
     const height = el?.offsetHeight ?? 0
     const limit = resolveLimit(pointer)
+    if (!sameRect(dragLimitRef.current, limit)) setTick((value) => value + 1)
     dragLimitRef.current = limit
     const next = clampToVisibleRect(x, y, width, height, limit)
     posRef.current = next
@@ -197,16 +234,6 @@ export function FloatingToolbar({
     setTick((value) => value + 1)
   }
 
-  const fallbackLimit = isValidRect(bounds) ? bounds : viewportRect()
-  const renderLimit = visibleRects && visibleRects.length > 0
-    ? pickVisibleRect(visibleRects, pos, fallbackLimit)
-    : fallbackLimit
-  const limitStyle = windowDrag
-    ? undefined
-    : orientation === 'horizontal'
-      ? { maxWidth: Math.max(42, renderLimit.width - 16) }
-      : { maxHeight: Math.max(42, renderLimit.height - 16) }
-
   return (
     <div
       ref={rootRef}
@@ -214,7 +241,7 @@ export function FloatingToolbar({
       style={
         windowDrag
           ? { visibility: ready ? 'visible' : 'hidden' }
-          : { left: pos.x, top: pos.y, visibility: ready ? 'visible' : 'hidden', ...limitStyle }
+          : { left: pos.x, top: pos.y, visibility: ready ? 'visible' : 'hidden' }
       }
       data-orientation={orientation}
       onPointerDown={(event) => event.stopPropagation()}

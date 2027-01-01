@@ -1180,7 +1180,7 @@ function checkUpdateAndFeedback(): void {
     assert(rejected, 'm4 invalid mirror cannot be saved')
   }
 
-  const currentVersion = '0.2.0'
+  const currentVersion = '0.3.0'
   const { requestId: checkId } = createCheckInput(mirrorUrl)
   const checking = updateReducer({ status: 'idle' }, { type: 'check', requestId: checkId })
   assert(checking.status === 'checking' && updateReducer(checking, { type: 'install', requestId: checkId }) === checking,
@@ -1199,11 +1199,11 @@ function checkUpdateAndFeedback(): void {
   )
   const available = updateReducer(checking, {
     ...checked,
-    result: { status: 'available', currentVersion, latestVersion: 'v0.2.1', notes: '修复问题\n支持新语言' },
+    result: { status: 'available', currentVersion, latestVersion: 'v0.3.1', notes: '修复问题\n支持新语言' },
   })
   if (available.status !== 'available') throw new Error('m4 release available')
   assert(
-    available.version === 'v0.2.1' && available.notes.includes('\n') &&
+    available.version === 'v0.3.1' && available.notes.includes('\n') &&
       available.mirrorUrl === mirrorUrl && updateReducer(available, { type: 'reset' }).status === 'idle',
     'm4 available update retains release notes and the checked mirror until edited',
   )
@@ -1273,13 +1273,13 @@ function checkUpdateAndFeedback(): void {
   )
   const newCheck = updateReducer(changed, retry)
   const newer = updateReducer(newCheck, {
-    ...checked, requestId: retry.requestId, result: { status: 'available', currentVersion, latestVersion: '0.3.0' },
+    ...checked, requestId: retry.requestId, result: { status: 'available', currentVersion, latestVersion: '0.4.0' },
   })
   assert(
-    input.expectedVersion === 'v0.2.1' && input.mirrorUrl === mirrorUrl &&
+    input.expectedVersion === 'v0.3.1' && input.mirrorUrl === mirrorUrl &&
       changed.status === 'error' && changed.message.includes('重新检查') && changed.message.includes('确认') &&
       updateReducer(changed, { type: 'install', requestId: nextInstall.requestId }) === changed &&
-      newer.status === 'available' && createInstallInput(newer).expectedVersion === '0.3.0',
+      newer.status === 'available' && createInstallInput(newer).expectedVersion === '0.4.0',
     'm4 version drift requires rechecking and explicit confirmation of the new version',
   )
 
@@ -1386,12 +1386,12 @@ function checkUpdateAndFeedback(): void {
   const report: Diagnostics & { apiKey: string; clipboard: string } = {
     appVersion: currentVersion, os: 'windows', arch: 'x86_64', activeTranslator: 'bing', ocrProfile: 'mobile',
     monitors: [{ width: 1920, height: 1080, scaleFactor: 1.25 }],
-    markdown: '### SnapInk 0.2.0\n- Display: 1920 × 1080 @ 125%\n',
+    markdown: '### SnapInk 0.3.0\n- Display: 1920 × 1080 @ 125%\n',
     apiKey: 'sentinel-key', clipboard: 'sentinel-text',
   }
   const preview = diagnosticMarkdown(report)
   assert(
-    SNAPINK_NAME === 'SnapInk（瞬墨）v0.2.0' && preview === report.markdown.trim() && !preview.includes('sentinel') &&
+    SNAPINK_NAME === 'SnapInk（瞬墨）v0.3.0' && preview === report.markdown.trim() && !preview.includes('sentinel') &&
       diagnosticMarkdown({ ...report, markdown: ' ' }) === '',
     'm4 diagnostic preview and copy use only redacted Markdown, never raw metadata or personal content',
   )

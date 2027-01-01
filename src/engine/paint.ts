@@ -327,6 +327,91 @@ export function drawSelectionOverlay(
   ctx.restore()
 }
 
+// Keep the scratch storage only as long as the stroke lives.
+const laserBuffers = new WeakMap<LaserStroke, {
+  texture: OffscreenCanvas
+  image: ImageData
+  distance: Float32Array
+}>()
+
+// A single linear gradient cannot follow bends or loops. Rasterize sample
+// times into a small texture around the curve, then stroke the entire path
+// twice with the same paint. No per-segment caps or overlapping strokes.
+function laserPaint(ctx: CanvasRenderingContext2D, stroke: LaserStroke, now: number, lifetime: number) {
+  const pts = stroke.points
+  const alpha = (time: number) => Math.max(0, Math.min(1, 1 - (now - time) / lifetime)) ** 2
+  const first = pts[0]!
+  const last = pts[pts.length - 1]!
+  if (last.time === first.time) return { style: stroke.color, opacity: alpha(last.time) }
+
+  const radius = Math.max(3, stroke.width * 1.1) + 4
+  let left = first.x, top = first.y, right = left, bottom = top
+  for (const p of pts) {
+    left = Math.min(left, p.x)
+    top = Math.min(top, p.y)
+    right = Math.max(right, p.x)
+    bottom = Math.max(bottom, p.y)
+  }
+  left -= radius
+  top -= radius
+  const scale = Math.max(2, (right + radius - left) / 1024, (bottom + radius - top) / 1024)
+  const w = Math.ceil((right + radius - left) / scale)
+  const h = Math.ceil((bottom + radius - top) / scale)
+  let buffer = laserBuffers.get(stroke)
+  if (!buffer || buffer.texture.width < w || buffer.texture.height < h) {
+    const width = Math.ceil(w / 64) * 64, height = Math.ceil(h / 64) * 64
+    buffer = {
+      texture: new OffscreenCanvas(width, height),
+      image: new ImageData(width, height),
+      distance: new Float32Array(width * height),
+    }
+    laserBuffers.set(stroke, buffer)
+  }
+  const { texture, image, distance } = buffer
+  const brush = texture.getContext('2d')!
+  distance.fill(Infinity)
+  image.data.fill(0)
+  let from = first
+  function line(to: typeof first) {
+    const dx = to.x - from.x, dy = to.y - from.y
+    const length = dx * dx + dy * dy
+    const x0 = Math.max(0, Math.floor((Math.min(from.x, to.x) - radius - left) / scale))
+    const x1 = Math.min(w, Math.ceil((Math.max(from.x, to.x) + radius - left) / scale))
+    const y0 = Math.max(0, Math.floor((Math.min(from.y, to.y) - radius - top) / scale))
+    const y1 = Math.min(h, Math.ceil((Math.max(from.y, to.y) + radius - top) / scale))
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) {
+        const u = left + (x + 0.5) * scale - from.x
+        const v = top + (y + 0.5) * scale - from.y
+        const t = length ? Math.max(0, Math.min(1, (u * dx + v * dy) / length)) : 1
+        const d = (u - t * dx) ** 2 + (v - t * dy) ** 2
+        const index = y * image.width + x
+        if (d > distance[index]!) continue
+        distance[index] = d
+        image.data[index * 4 + 3] = Math.round(255 * alpha(from.time + t * (to.time - from.time)))
+      }
+    }
+    from = to
+  }
+  for (let i = 1; i < pts.length - 1; i++) {
+    const a = from, b = pts[i]!, c = pts[i + 1]!
+    const count = Math.max(1, Math.ceil(Math.sqrt(Math.hypot(a.x - 1.5 * b.x + c.x / 2, a.y - 1.5 * b.y + c.y / 2))))
+    for (let j = 1; j <= count; j++) {
+      const t = j / count, u = 1 - t
+      const blend = (x: number, y: number, z: number) => u * u * x + 2 * u * t * y + t * t * (y + z) / 2
+      line({ x: blend(a.x, b.x, c.x), y: blend(a.y, b.y, c.y), time: blend(a.time, b.time, c.time) })
+    }
+  }
+  line(last)
+  brush.putImageData(image, 0, 0, 0, 0, w, h)
+  brush.globalCompositeOperation = 'source-in'
+  brush.fillStyle = stroke.color
+  brush.fillRect(0, 0, w, h)
+  const pattern = ctx.createPattern(texture, 'no-repeat')!
+  pattern.setTransform(new DOMMatrix([scale, 0, 0, scale, left, top]))
+  return { style: pattern, opacity: 1 }
+}
+
 export function drawLaserTrails(
   ctx: CanvasRenderingContext2D,
   strokes: readonly LaserStroke[],
@@ -338,76 +423,33 @@ export function drawLaserTrails(
     const pts = stroke.points
     if (pts.length === 0) continue
 
+    const tip = pts[pts.length - 1]!
+    const remaining = Math.min(1, 1 - (now - tip.time) / lifetimeMs)
+    if (remaining <= 0) continue
+    const { style, opacity } = laserPaint(ctx, stroke, now, lifetimeMs)
+    const start = pts[0]!
     ctx.save()
     ctx.lineCap = 'round'
     ctx.lineJoin = 'round'
-
-    if (pts.length === 1) {
-      const p = pts[0]!
-      const linear = Math.max(0, Math.min(1, 1 - (now - p.time) / lifetimeMs))
-      const alpha = linear * linear
-      if (alpha > 0.01) {
-        ctx.globalAlpha = alpha * 0.5
-        ctx.shadowColor = stroke.color
-        ctx.shadowBlur = 16
-        ctx.fillStyle = stroke.color
-        ctx.beginPath()
-        ctx.arc(p.x, p.y, Math.max(4, stroke.width * 1.4), 0, Math.PI * 2)
-        ctx.fill()
-
-        ctx.globalAlpha = alpha * 0.95
-        ctx.fillStyle = '#ffffff'
-        ctx.beginPath()
-        ctx.arc(p.x, p.y, Math.max(2, stroke.width * 0.6), 0, Math.PI * 2)
-        ctx.fill()
-      }
-      ctx.restore()
-      continue
+    ctx.beginPath()
+    ctx.moveTo(start.x, start.y)
+    for (let i = 1; i < pts.length - 1; i++) {
+      const p = pts[i]!
+      const next = pts[i + 1]!
+      ctx.quadraticCurveTo(p.x, p.y, (p.x + next.x) / 2, (p.y + next.y) / 2)
     }
-
-    for (let i = 1; i < pts.length; i += 1) {
-      const prev = pts[i - 1]!
-      const curr = pts[i]!
-      const age = now - curr.time
-      const linear = Math.max(0, Math.min(1, 1 - age / lifetimeMs))
-      const alpha = linear * linear
-      if (alpha <= 0.01) continue
-
-      // Outer glowing aura
-      ctx.globalAlpha = alpha * 0.45
-      ctx.strokeStyle = stroke.color
-      ctx.shadowColor = stroke.color
-      ctx.shadowBlur = 14
-      ctx.lineWidth = Math.max(6, stroke.width * 2.2) * (0.45 + 0.55 * linear)
-      ctx.beginPath()
-      ctx.moveTo(prev.x, prev.y)
-      ctx.lineTo(curr.x, curr.y)
-      ctx.stroke()
-
-      // Inner bright core
-      ctx.globalAlpha = alpha * 0.92
-      ctx.strokeStyle = '#ffffff'
-      ctx.shadowColor = stroke.color
-      ctx.shadowBlur = 6
-      ctx.lineWidth = Math.max(2, stroke.width * 0.72) * (0.4 + 0.6 * linear)
-      ctx.beginPath()
-      ctx.moveTo(prev.x, prev.y)
-      ctx.lineTo(curr.x, curr.y)
-      ctx.stroke()
-    }
-
-    // Glowing tip dot on newest point
-    const tip = pts[pts.length - 1]!
-    const tipLinear = Math.max(0, Math.min(1, 1 - (now - tip.time) / lifetimeMs))
-    if (tipLinear > 0.15) {
-      ctx.globalAlpha = tipLinear * 0.95
-      ctx.shadowColor = stroke.color
-      ctx.shadowBlur = 18
-      ctx.fillStyle = '#ffffff'
-      ctx.beginPath()
-      ctx.arc(tip.x, tip.y, Math.max(3, stroke.width * 0.85), 0, Math.PI * 2)
-      ctx.fill()
-    }
+    // Chromium may discard a perfectly zero-length segment.
+    ctx.lineTo(tip.x + (pts.length === 1 ? 0.01 : 0), tip.y)
+    ctx.strokeStyle = style
+    ctx.shadowColor = stroke.color
+    ctx.shadowBlur = 14
+    ctx.globalAlpha = opacity * 0.42
+    ctx.lineWidth = Math.max(6, stroke.width * 2.2)
+    ctx.stroke()
+    ctx.shadowBlur = 0
+    ctx.globalAlpha = opacity * 0.98
+    ctx.lineWidth = Math.max(3, stroke.width)
+    ctx.stroke()
     ctx.restore()
   }
 }

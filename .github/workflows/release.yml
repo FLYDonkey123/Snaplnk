@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: snapink-release-${{ github.ref }}
@@ -60,19 +61,96 @@ jobs:
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
       - run: cargo test --manifest-path src-tauri/Cargo.toml --locked
 
-      # Optional Windows Authenticode signing. Configure bundle.windows.signCommand
-      # above to invoke a SignPath or Azure Trusted Signing wrapper with %1 as
-      # the file path. Sign the executable and NSIS installer BEFORE Tauri writes
-      # the updater signature. Never change the installer after generating .sig.
-      - name: Build NSIS and sign its versioned updater artifact
+      - name: Select Windows signing mode
+        id: signing
+        shell: pwsh
+        env:
+          HAS_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+          ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          PROJECT: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+        run: |
+          if ($env:HAS_TOKEN -eq 'true') {
+            if (!$env:ORG -or !$env:PROJECT -or !$env:POLICY) { throw 'Incomplete SignPath configuration' }
+            'enabled=true' >> $env:GITHUB_OUTPUT
+            $config = Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json
+            $config.bundle.createUpdaterArtifacts = $false
+            $config | ConvertTo-Json -Depth 32 | Set-Content src-tauri/tauri.conf.json -Encoding utf8NoBOM
+          }
+      - name: Build NSIS with built-in updater signing
+        if: steps.signing.outputs.enabled != 'true'
         uses: tauri-apps/tauri-action@v1
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           args: --bundles nsis -- --locked
-          # Keep assets local until all checks, including the size gate, pass.
           uploadUpdaterJson: false
+      - name: Prepare NSIS application for Authenticode
+        if: steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          npx tauri build --bundles nsis -- --locked
+          if ($LASTEXITCODE) { throw 'Tauri build failed' }
+          . ./scripts/windows-pe.ps1
+          [IO.File]::WriteAllBytes("$PWD/snapink.exe", (Get-SnapInkBundleBytes "$PWD/src-tauri/target/release/snapink.exe"))
+      - uses: actions/upload-artifact@v4
+        id: upload-app
+        if: steps.signing.outputs.enabled == 'true'
+        with:
+          name: unsigned-app
+          path: snapink.exe
+          if-no-files-found: error
+          retention-days: 1
+      - uses: signpath/github-action-submit-signing-request@v3
+        if: steps.signing.outputs.enabled == 'true'
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload-app.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-app
+      - name: Verify signed application and rebuild NSIS
+        if: steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          . ./scripts/windows-pe.ps1
+          Test-SnapInkApplication "$PWD/signed-app/snapink.exe" "$PWD/src-tauri/target/release/snapink.exe" -RequireSigned
+          ./scripts/repack-windows.ps1 "$PWD/signed-app/snapink.exe" "$PWD/repacked"
+      - uses: actions/upload-artifact@v4
+        id: upload-installer
+        if: steps.signing.outputs.enabled == 'true'
+        with:
+          name: unsigned-installer
+          path: repacked/*.exe
+          if-no-files-found: error
+          retention-days: 1
+      - uses: signpath/github-action-submit-signing-request@v3
+        if: steps.signing.outputs.enabled == 'true'
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-installer
+      - name: Verify Authenticode and bind updater signature to final installer
+        if: steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          . ./scripts/windows-pe.ps1
+          $name = "SnapInk_$($env:VERSION)_x64-setup.exe"
+          $path = "$PWD/src-tauri/target/release/bundle/nsis/$name"
+          Copy-Item -LiteralPath "signed-installer/$name" -Destination $path -Force
+          [void](Get-SnapInkPeInfo $path -RequireSigned)
+          npx tauri signer sign --app-version $env:VERSION $path
+          if ($LASTEXITCODE) { throw 'Updater signing failed' }
       - name: Prepare WebView2 for runtime checks on the disposable runner
         shell: pwsh
         run: |
@@ -95,7 +173,8 @@ jobs:
           # Run the extracted binaries without giving them the release token.
           $sevenZip = (Get-Command 7z.exe -CommandType Application -ErrorAction Stop).Source
           Write-Host "7-Zip $((Get-Item -LiteralPath $sevenZip).VersionInfo.ProductVersion)"
-          ./scripts/package-windows.ps1 -SevenZip $sevenZip -ExpectedRepository $env:GITHUB_REPOSITORY
+          $signed = '${{ steps.signing.outputs.enabled }}' -eq 'true'
+          ./scripts/package-windows.ps1 -RequireSigned:$signed -SevenZip $sevenZip -ExpectedRepository $env:GITHUB_REPOSITORY
       - name: Prepare release notes and latest.json
         shell: pwsh
         env:
@@ -112,6 +191,7 @@ jobs:
           # Empty first-release notes must still produce a notes file and a JSON string.
           $notes = ($notes -join [Environment]::NewLine).Trim()
           if (!$notes) { $notes = "SnapInk $env:GITHUB_REF_NAME" }
+          $notes += "`n`n[Code signing policy](https://github.com/$env:GITHUB_REPOSITORY/blob/$env:GITHUB_REF_NAME/SECURITY.md)"
           Set-Content -LiteralPath "$release/notes.md" -Value $notes -Encoding utf8NoBOM
           $manifest = @{
             version = $env:VERSION

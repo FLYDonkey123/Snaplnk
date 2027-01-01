@@ -109,7 +109,7 @@
 }
 
 .vector-stage[data-tool="laser"] {
-  cursor: crosshair;
+  cursor: default;
 }
 
 .vector-canvas { display: block; }
@@ -555,3 +555,15 @@
   background: var(--danger-bg);
   color: var(--danger);
 }
+
+.float-bar:has(.pin-btn) { z-index: 45; }
+.icon-btn.pin-btn {
+  display: flex;
+  justify-content: center;
+  gap: 3px;
+  width: 58px;
+  font-size: 12px;
+  white-space: nowrap;
+  color: var(--accent);
+}
+.vertical .pin-btn { flex-direction: column; width: 28px; height: 40px; gap: 0; }

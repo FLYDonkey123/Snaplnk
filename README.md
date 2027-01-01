@@ -1,14 +1,19 @@
 # SnapInk（瞬墨）
 
-Windows x64 上的托盘截屏、批注和翻译工具。**v0.2.0** 首次运行显示三步引导，之后从托盘或快捷键进入各项功能。
+Windows x64 上的托盘截屏、批注和翻译工具。**v0.3.0** 首次运行显示三步引导，之后从托盘或快捷键进入各项功能。
 
-从可信发布方的 GitHub Releases 选择 `SnapInk_0.2.0_x64-setup.exe` 按当前用户安装，或**完整解压** `SnapInk_0.2.0_x64-portable.zip` 后运行 `snapink.exe`。请保留同目录下的 `onnxruntime.dll` 和许可文件。便携版免安装，仍会使用系统应用数据目录和凭据管理器。要保持免安装方式，请下载新版 ZIP 替换程序，内置更新会启动 NSIS 安装器。
+从可信发布方的 GitHub Releases 选择 `SnapInk_0.3.0_x64-setup.exe` 按当前用户安装，或**完整解压** `SnapInk_0.3.0_x64-portable.zip` 后运行 `snapink.exe`。请保留同目录下的 `onnxruntime.dll` 和许可文件。便携版免安装，仍会使用系统应用数据目录和凭据管理器。要保持免安装方式，请下载新版 ZIP 替换程序，内置更新会启动 NSIS 安装器。
 
 ## 系统要求与启动检查
 
 - 支持 Windows 10 22H2（19045）或 Windows 11 的 x64 环境。界面需要 [Microsoft Edge WebView2 Evergreen](https://developer.microsoft.com/microsoft-edge/webview2/)，缺失时请安装 Evergreen x64 再启动。
 - 本地 OCR 使用 [微软 ONNX Runtime 1.24.2 CPU 版](https://github.com/microsoft/onnxruntime/releases/tag/v1.24.2)，无需 DirectML。若出现加载失败，请从微软[下载并安装或修复 Visual C++ v14 x64](https://aka.ms/vc14/vc_redist.x64.exe)，参见[官方运行库说明](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170)。程序包不捆绑 VC++、DirectML 或 WebView2 运行库。请勿从第三方 DLL 站点补文件。
 - NSIS 安装完成后和两种版本的主程序启动前都会检查环境。仅 OCR 组件不可用时，截图等功能仍可使用。可在程序目录的 PowerShell 执行 `(Start-Process .\snapink.exe -ArgumentList '--check-runtime' -Wait -PassThru).ExitCode` 静默检查。返回 `0` 表示通过，`10` 表示缺少 WebView2，`11` 表示 OCR 组件缺失或摘要不匹配，需完整解压或重装，`12` 表示组件无法加载，需检查系统与微软运行库。
+
+## v0.3.0 新功能
+
+- 截图选区按 Ctrl+T 贴图置顶。工具栏可按屏幕空间排列为两行或两列。
+- 激光笔显示当前颜色的光点，按住拖动画出渐隐的同色轨迹。
 
 ## v0.2.0 新功能
 
@@ -100,12 +105,30 @@ npx tauri build --bundles nsis --config src-tauri/tauri.unsigned.conf.json -- --
 | Secret | `TAURI_SIGNING_PRIVATE_KEY` | `snapink.key` 的完整文本 |
 | Secret | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 生成密钥时设置的密码 |
 
-3. 使 `package.json`、`package-lock.json` 的顶层与 `packages[""]`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 与 Cargo.lock 根包版本一致。CI 和发布流程均执行 `scripts/check-release.mjs` 核对版本和随包许可。确认仓库已启用 Issues，默认分支包含 [.github/ISSUE_TEMPLATE](.github/ISSUE_TEMPLATE) 的两份表单。提交并推送代码，再推送匹配标签，如 `git tag v0.2.0` 和 `git push origin v0.2.0`。仓库须允许 Actions 写入 Releases。
-4. [release.yml](.github/workflows/release.yml) 在 Windows x64 上检查版本、Rust 许可、TypeScript、前端构建、Rust 格式与测试。随后 [tauri-action](https://github.com/tauri-apps/tauri-action) 构建 NSIS，Tauri CLI 为安装包签名。流水线限制安装包不超过 10 MiB，生成 ZIP 与 `latest.json`，用所配公钥验证安装包和签名中的版本，再将安装包、`.sig`、便携 ZIP、清单一并发布。预发布标签不会替换稳定版更新源。
+3. 使 `package.json`、`package-lock.json` 的顶层与 `packages[""]`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 与 Cargo.lock 根包版本一致。CI 和发布流程均执行 `scripts/check-release.mjs` 核对版本和随包许可。确认仓库已启用 Issues，默认分支包含 [.github/ISSUE_TEMPLATE](.github/ISSUE_TEMPLATE) 的两份表单。提交并推送代码，再推送匹配标签，如 `git tag v0.3.0` 和 `git push origin v0.3.0`。仓库须允许 Actions 写入 Releases。
+4. [release.yml](.github/workflows/release.yml) 在 Windows x64 上检查版本、Rust 许可、TypeScript、前端构建、Rust 格式与测试。随后 Tauri CLI 构建 NSIS，Tauri CLI 为安装包签名。流水线限制安装包不超过 10 MiB，生成 ZIP 与 `latest.json`，用所配公钥验证安装包和签名中的版本，再将安装包、`.sig`、便携 ZIP、清单一并发布。预发布标签不会替换稳定版更新源。
 
 Actions 自动注入当前 `github.repository`，不会加载本地无签名发行配置。本地可信构建可在编译前设置 `$env:SNAPINK_GITHUB_REPO = 'owner/repo'`，或在 [tauri.conf.json](src-tauri/tauri.conf.json) 指定完整的 GitHub Releases 更新清单端点。`plugins.updater.pubkey` 默认为空，构建变量 `SNAPINK_UPDATER_PUBKEY` 可覆写该槽位。仓库与公钥均在编译时确定，启动时的环境变量不能改写。`requireSignedVersion` 要求签名绑定发布版本。
 
-本地签名构建时，将公钥填入配置槽位或通过 `--config` 合并配置，设置上表中的签名环境变量，再运行 `npx tauri build --bundles nsis`。OTA 签名用于客户端校验更新，Windows Authenticode 代码签名需另配。工作流已标出 SignPath 或 Azure Trusted Signing 接入位置，须在生成 `.sig` 前完成 Windows 签名。
+本地签名构建时，将公钥填入配置槽位或通过 `--config` 合并配置，设置上表中的签名环境变量，再运行 `npx tauri build --bundles nsis`。OTA 签名用于客户端校验更新，Windows Authenticode 代码签名需另配。签名顺序与审核要求见下文。
+
+## Windows 代码签名政策（Code signing policy）
+
+对经批准并启用该计划的版本，代码签名由 [SignPath.io](https://signpath.io/) 免费提供，证书由 [SignPath Foundation](https://signpath.org/) 颁发。Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). 仓库支持该流程不代表已获批准。请在 Windows 文件属性的“数字签名”中核验每个版本。
+
+[FLYDonkey123](https://github.com/FLYDonkey123) 作为仓库维护者承担以下三项职责。团队成员须为代码仓库和 SignPath 启用多因素认证。
+
+- **免审提交者（Authors）** 有权直接修改仓库源码，无需额外代码审查。此权限不免除签名审批。
+- **审核者（Reviewers）** 在合并前逐项审查其他贡献者的更改，包括依赖与构建工作流。
+- **签名审批者（Approvers）** 对每次签名请求人工核对版本标签、源码、构建来源及测试结果，决定批准或拒绝。GitHub Actions 只负责提交请求。
+
+SnapInk 本身零遥测，不收集使用统计或自动上传诊断。截图历史和离线 OCR 推理均在本机处理。以下网络功能由用户选择，另有默认开启、可关闭的启动更新检查。
+
+- 在线翻译会把选定文本或识别结果发送给所选的 Bing、Google、腾讯 TMT、百度、有道或 DeepL。自定义语言模型接收提示词与文本，自定义视觉大模型还会收到所选图片。请求可能包含所配置的认证信息。
+- 下载离线 OCR 模型时从 ModelScope 获取模型、从 jsDelivr 获取字典，也可使用自定义镜像。这些下载不发送待识别图片。
+- GitHub Releases 提供更新清单和安装包，也可使用用户指定的下载镜像。打开 GitHub Issues 反馈时，请先核对预填内容和可选诊断信息。外部服务可获得 IP 地址和请求信息，具体处理方式见[隐私说明](SECURITY.md#隐私)。
+
+在 SignPath 关联 GitHub 仓库和受信构建，配置 ZIP 根下单个 PE 的签名规则，匹配 `snapink.exe` 或 `SnapInk_*_x64-setup.exe`。强制校验产品名称 SnapInk 和同次发布的产品版本，仅允许签署本项目生成的程序。设置 Actions Secret `SIGNPATH_API_TOKEN` 和 Variables `SIGNPATH_ORGANIZATION_ID`、`SIGNPATH_PROJECT_SLUG`、`SIGNPATH_SIGNING_POLICY_SLUG`。两次请求分别签署主程序和重新封装的安装器。未设令牌时仅生成 OTA 签名，已启用时任何签名失败都会阻止发布。
 
 ## 架构与移植
 

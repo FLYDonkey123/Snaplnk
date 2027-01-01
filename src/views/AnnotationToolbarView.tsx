@@ -240,7 +240,7 @@ export function AnnotationToolbarView() {
       onContextMenu={(event) => event.preventDefault()}
     >
       {standalone ? (
-        <div ref={contentRef} className="annotation-toolbar-content">
+        <div ref={contentRef} className="annotation-toolbar-content" style={{ maxWidth: screen.availWidth }}>
           {toolbarBody}
         </div>
       ) : (

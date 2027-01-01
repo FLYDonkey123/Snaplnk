@@ -9,38 +9,22 @@
   touch-action: none;
 }
 
-.float-bar.horizontal {
-  flex-direction: row;
-  max-width: calc(100vw - 16px);
+.float-bar, .float-bar-body, .toolbar-group {
+  width: max-content;
+  height: max-content;
+  flex: none;
 }
 
-.float-bar.vertical {
-  flex-direction: column;
-  width: 42px;
-  max-height: calc(100vh - 16px);
-  padding: 4px 0;
-}
-
-.float-bar-body {
+.float-bar-body, .toolbar-group {
   display: flex;
   align-items: center;
   gap: 2px;
-  min-width: 0;
 }
 
-.float-bar.horizontal .float-bar-body {
-  flex-direction: row;
-  max-width: calc(100vw - 88px);
-  overflow: auto;
-}
-
-.float-bar.vertical .float-bar-body {
-  flex-direction: column;
-  max-height: calc(100vh - 88px);
-  overflow: auto;
-}
-
-.float-bar-body::-webkit-scrollbar { width: 0; height: 0; }
+.float-bar.vertical, .vertical .float-bar-body, .vertical .toolbar-group,
+.horizontal.split .float-bar-body { flex-direction: column; }
+.vertical.split .float-bar-body { flex-direction: row; }
+.split .toolbar-group > .bar-sep:first-child { display: none; }
 
 .drag-handle,
 .orient-btn,

@@ -33,7 +33,7 @@ export function ToolIcon({ name }: { name: string }) {
   if (name === 'redo') return <Glyph><path d="M10 4h3v3" /><path d="M12.5 7A5 5 0 1 0 12 11" /></Glyph>
   if (name === 'ocr') return <Glyph><path d="M3 6V3h3M10 3h3v3M13 10v3h-3M6 13H3v-3" /><path d="M5 8h6" /></Glyph>
   if (name === 'translate') return <Glyph><path d="M3 4h6M6 4c0 3-2 5-4 6" /><path d="M5 7h3" /><path d="M9 13l2-6 2 6M9.6 11.2h2.8" /></Glyph>
-  if (name === 'pin') return <Glyph><path d="M8 2.5 10 6l3 .4-2.4 2.1.7 3.2L8 10.2 4.7 11.7l.7-3.2L3 6.4 6 6z" /><path d="M8 10.2V14" /></Glyph>
+  if (name === 'pin') return <Glyph><path d="M5 2h6M6 2v5L3.5 10h9L10 7V2M8 10v4.5" /></Glyph>
   if (name === 'save') return <Glyph><path d="M3 2.5h8l2 2V13.5H3z" /><path d="M5 2.5v4h5" /><path d="M5 13.5v-3h6v3" /></Glyph>
   if (name === 'copy') return <Glyph><rect x="5" y="5" width="8" height="8" rx="1" /><path d="M3 11V3.5h7.5" /></Glyph>
   if (name === 'close') return <Glyph><path d="M4 4l8 8M12 4 4 12" /></Glyph>

@@ -14,6 +14,7 @@ for (const [source, version] of Object.entries({
   'package-lock.json': lock.version,
   'package-lock.json packages[""]': lock.packages[''].version,
   'tauri.conf.json': config.version,
+  'tauri.unsigned.conf.json': json('src-tauri/tauri.unsigned.conf.json').version,
   'Cargo.toml (locked)': app.version,
 })) assert.equal(version, manifest.version, 'Version mismatch in ' + source)
 
@@ -37,6 +38,7 @@ for (const p of packages) {
 }
 for (const [key, p] of Object.entries(lock.packages)) {
   if (!key || p.dev) continue
+  assert.ok(p.license && !/(?:^|[^A-Za-z])A?GPL\b/i.test(p.license), 'Review license for ' + key)
   const label = 'npm ' + key.replace(/^node_modules\//, '') + '@' + p.version
   assert.ok(index.has(label), 'Missing notice for ' + label)
   fullText(join(key, key.endsWith('/@tauri-apps/api') ? 'LICENSE-MIT' : 'LICENSE'))

@@ -1,7 +1,7 @@
 {
   "name": "snapink",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
@@ -17,7 +17,9 @@
     "@tauri-apps/cli": "^2",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "playwright-core": "^1.66.1",
     "typescript": "~5.9.3",
-    "vite": "^7"
+    "vite": "^7",
+    "yaml": "^2.9.1"
   }
 }

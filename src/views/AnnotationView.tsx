@@ -331,6 +331,7 @@ export function AnnotationView() {
 
         <div className={`annotation-canvas-wrap${state.inkHidden ? ' is-hidden' : ''}`}>
           <VectorCanvas
+            laserEnabled={!isPassthrough && !state.inkHidden}
             engine={engine}
             tool={state.tool}
             color={state.color}

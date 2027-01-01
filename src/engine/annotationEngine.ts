@@ -248,10 +248,11 @@ export class LaserTrailManager {
     const cutoff = now - this.lifetimeMs
     const next: LaserStroke[] = []
     for (const stroke of this.strokes) {
-      const alive = stroke.points.filter((pt) => pt.time > cutoff)
-      if (alive.length > 0) {
-        next.push({ ...stroke, points: alive })
-      }
+      const first = stroke.points.findIndex(pt => pt.time > cutoff)
+      if (first < 0) continue
+      // Preserve both controls of the curve straddling the expiry boundary.
+      if (first > 2) stroke.points.splice(0, first - 2)
+      next.push(stroke)
     }
     this.strokes = next
     return this.strokes.length > 0
