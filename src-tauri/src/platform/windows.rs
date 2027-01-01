@@ -1,12 +1,32 @@
 use super::*;
+use crate::ipc::types::TargetKind;
+use ::windows::core::Interface;
+use ::windows::Win32::{
+    Foundation::{HWND as UiaHwnd, POINT as UiaPoint, RECT as UiaRect, RPC_E_CHANGED_MODE},
+    System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    },
+    UI::Accessibility::{
+        CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
+        TreeScope_Children, UIA_BoundingRectanglePropertyId, UIA_WindowControlTypeId,
+    },
+};
 use std::{
     mem::size_of,
     ptr::{null, null_mut},
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{GetLastError, SetLastError, HWND, LPARAM, RECT},
+    Foundation::{GetLastError, SetLastError, HWND, LPARAM, POINT, RECT},
     Graphics::{Dwm::*, Gdi::*},
-    UI::{HiDpi::*, WindowsAndMessaging::*},
+    UI::{
+        HiDpi::*,
+        Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+        },
+        WindowsAndMessaging::*,
+    },
 };
 
 pub struct Native(pub tauri::AppHandle);
@@ -93,6 +113,23 @@ fn rect(r: RECT) -> Option<Rect> {
         width: r.right.abs_diff(r.left),
         height: r.bottom.abs_diff(r.top),
     })
+}
+
+fn contains(outer: &Rect, inner: &Rect) -> bool {
+    inner.width > 0
+        && inner.height > 0
+        && inner.x >= outer.x
+        && inner.y >= outer.y
+        && i64::from(inner.x) + i64::from(inner.width)
+            <= i64::from(outer.x) + i64::from(outer.width)
+        && i64::from(inner.y) + i64::from(inner.height)
+            <= i64::from(outer.y) + i64::from(outer.height)
+}
+
+fn owns_window(hwnd: HWND) -> bool {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    pid == std::process::id()
 }
 
 unsafe extern "system" fn monitor_callback(
@@ -244,6 +281,115 @@ fn grab(bounds: Rect) -> Result<Pixels> {
     Ok(Pixels { bounds, rgba })
 }
 
+// Hide only visible SnapInk windows intersecting the selection. In particular,
+// the fullscreen frozen capture WebView must not consume the wheel event.
+struct HiddenOverlays {
+    area: RECT,
+    handles: Vec<HWND>,
+    foreground: HWND,
+}
+
+unsafe extern "system" fn collect_overlays(hwnd: HWND, data: LPARAM) -> i32 {
+    let overlays = &mut *(data as *mut HiddenOverlays);
+    if owns_window(hwnd) && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+        let mut r = RECT::default();
+        let a = &overlays.area;
+        if GetWindowRect(hwnd, &mut r) != 0
+            && r.left < a.right
+            && r.right > a.left
+            && r.top < a.bottom
+            && r.bottom > a.top
+        {
+            overlays.handles.push(hwnd);
+        }
+    }
+    1
+}
+
+impl HiddenOverlays {
+    fn hide(bounds: &Rect) -> Result<Self> {
+        let area = RECT {
+            left: bounds.x,
+            top: bounds.y,
+            right: bounds
+                .x
+                .checked_add_unsigned(bounds.width)
+                .ok_or("invalid right edge")?,
+            bottom: bounds
+                .y
+                .checked_add_unsigned(bounds.height)
+                .ok_or("invalid bottom edge")?,
+        };
+        let mut guard = Self {
+            area,
+            handles: Vec::new(),
+            foreground: unsafe { GetForegroundWindow() },
+        };
+        // EnumWindows and ShowWindow run synchronously. Restore in reverse Z order
+        // on every return path, including failed SendInput, flush, or BitBlt.
+        unsafe {
+            if EnumWindows(Some(collect_overlays), &mut guard as *mut _ as LPARAM) == 0 {
+                guard.handles.clear();
+                return Err(last_error());
+            }
+            for &hwnd in &guard.handles {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            if guard.handles.iter().any(|&hwnd| IsWindowVisible(hwnd) != 0) {
+                return Err("cannot hide SnapInk overlays".into());
+            }
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for HiddenOverlays {
+    fn drop(&mut self) {
+        unsafe {
+            for &hwnd in self.handles.iter().rev() {
+                if owns_window(hwnd) {
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+            if self.handles.contains(&self.foreground) && owns_window(self.foreground) {
+                SetForegroundWindow(self.foreground);
+            }
+        }
+    }
+}
+
+fn wheel_at(point: POINT, delta: i32) -> Result<()> {
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                mouseData: delta as u32,
+                dwFlags: MOUSEEVENTF_WHEEL,
+                ..Default::default()
+            },
+        },
+    };
+    unsafe {
+        let mut previous = POINT::default();
+        if GetCursorPos(&mut previous) == 0 || SetCursorPos(point.x, point.y) == 0 {
+            return Err(last_error());
+        }
+        let sent = SendInput(1, &input, size_of::<INPUT>() as i32);
+        if sent == 1 {
+            // Let the target process the wheel and complete smooth scrolling.
+            std::thread::sleep(Duration::from_millis(240));
+        }
+        let mut current = POINT::default();
+        if GetCursorPos(&mut current) != 0 && current.x == point.x && current.y == point.y {
+            SetCursorPos(previous.x, previous.y);
+        }
+        if sent != 1 {
+            return Err("Windows rejected the scroll event".into());
+        }
+    }
+    Ok(())
+}
+
 impl ScreenCapturer for Native {
     fn displays(&self) -> Result<Vec<Display>> {
         enumerate()
@@ -261,6 +407,32 @@ impl ScreenCapturer for Native {
     }
     fn capture_desktop(&self) -> Result<Pixels> {
         grab(self.desktop_bounds()?)
+    }
+    fn capture_scroll(&self, bounds: &Rect, wheel_delta: Option<i32>) -> Result<Pixels> {
+        let _scope = DpiScope::enter()?;
+        byte_len(bounds)?;
+        if !contains(&self.desktop_bounds()?, bounds) {
+            return Err("scroll selection outside desktop".into());
+        }
+        let center = POINT {
+            x: bounds
+                .x
+                .checked_add_unsigned(bounds.width / 2)
+                .ok_or("invalid scroll x")?,
+            y: bounds
+                .y
+                .checked_add_unsigned(bounds.height / 2)
+                .ok_or("invalid scroll y")?,
+        };
+        if unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONULL) }.is_null() {
+            return Err("scroll selection is between displays".into());
+        }
+        let _overlays = HiddenOverlays::hide(bounds)?;
+        if let Some(delta) = wheel_delta {
+            wheel_at(center, delta)?;
+        }
+        self.flush_desktop()?;
+        grab(bounds.clone())
     }
 }
 
@@ -284,10 +456,7 @@ unsafe fn eligible_window(hwnd: HWND) -> bool {
         pid,
     )
 }
-unsafe extern "system" fn window_callback(hwnd: HWND, data: LPARAM) -> i32 {
-    if !eligible_window(hwnd) {
-        return 1;
-    }
+unsafe fn window_bounds(hwnd: HWND) -> Option<Rect> {
     let mut r = RECT::default();
     if DwmGetWindowAttribute(
         hwnd,
@@ -297,13 +466,22 @@ unsafe extern "system" fn window_callback(hwnd: HWND, data: LPARAM) -> i32 {
     ) < 0
         && GetWindowRect(hwnd, &mut r) == 0
     {
+        return None;
+    }
+    rect(r)
+}
+unsafe extern "system" fn window_callback(hwnd: HWND, data: LPARAM) -> i32 {
+    if !eligible_window(hwnd) {
         return 1;
     }
-    if let Some(bounds) = rect(r) {
+    if let Some(bounds) = window_bounds(hwnd) {
         let mut title = [0u16; 512];
         let n = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
         let targets = &mut *(data as *mut Vec<Target>);
         targets.push(Target {
+            id: format!("window-{:x}", hwnd as usize),
+            z_order: targets.len() as u32,
+            kind: TargetKind::Window,
             bounds,
             title: String::from_utf16_lossy(&title[..n as usize]),
             is_element: false,
@@ -311,6 +489,91 @@ unsafe extern "system" fn window_callback(hwnd: HWND, data: LPARAM) -> i32 {
     }
     1
 }
+
+struct ComScope;
+impl Drop for ComScope {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+struct HitWindow {
+    point: Rect,
+    hwnd: HWND,
+}
+
+unsafe extern "system" fn underlying_window(hwnd: HWND, data: LPARAM) -> i32 {
+    let hit = &mut *(data as *mut HitWindow);
+    if eligible_window(hwnd)
+        && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT == 0
+        && window_bounds(hwnd).is_some_and(|bounds| contains(&bounds, &hit.point))
+    {
+        hit.hwnd = hwnd;
+        return 0;
+    }
+    1
+}
+
+fn uia_bounds(r: UiaRect) -> Option<Rect> {
+    rect(RECT {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    })
+}
+
+fn valid_control(bounds: &Rect, point: &Rect, desktop: &Rect) -> bool {
+    bounds.width >= 4
+        && bounds.height >= 4
+        && contains(bounds, point)
+        && contains(desktop, bounds)
+        && bounds != desktop
+}
+
+// ElementFromPoint would otherwise hit our frozen fullscreen WebView. Start
+// at the first foreign HWND under it, and only descend into children covering
+// the physical point. Cache each level's rectangles in a single provider call.
+unsafe fn beneath_overlay(uia: &IUIAutomation, point: &Rect) -> Option<IUIAutomationElement> {
+    let mut hit = HitWindow {
+        point: point.clone(),
+        hwnd: null_mut(),
+    };
+    EnumWindows(Some(underlying_window), &mut hit as *mut _ as LPARAM);
+    if hit.hwnd.is_null() {
+        return None;
+    }
+    let mut node = uia.ElementFromHandle(UiaHwnd(hit.hwnd)).ok()?;
+    let all = uia.CreateTrueCondition().ok()?;
+    let cache = uia.CreateCacheRequest().ok()?;
+    cache.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
+    let start = Instant::now();
+    for _ in 0..32 {
+        if start.elapsed() > Duration::from_millis(250) {
+            break;
+        }
+        let children = node
+            .FindAllBuildCache(TreeScope_Children, &all, &cache)
+            .ok()?;
+        let mut best = None;
+        let mut area = u64::MAX;
+        for i in 0..children.Length().ok()?.min(1024) {
+            let child = children.GetElement(i).ok()?;
+            let Some(bounds) = child.CachedBoundingRectangle().ok().and_then(uia_bounds) else {
+                continue;
+            };
+            let size = u64::from(bounds.width) * u64::from(bounds.height);
+            if size < area && bounds.width >= 4 && bounds.height >= 4 && contains(&bounds, point) {
+                best = Some(child);
+                area = size;
+            }
+        }
+        let Some(child) = best else { break };
+        node = child;
+    }
+    Some(node)
+}
+
 impl WindowDetector for Native {
     fn visible_windows(&self) -> Result<Vec<Target>> {
         let _scope = DpiScope::enter()?;
@@ -320,6 +583,72 @@ impl WindowDetector for Native {
             return Err(last_error());
         }
         Ok(targets)
+    }
+
+    fn detect_control_at(&self, x: i32, y: i32) -> Option<Target> {
+        let _scope = DpiScope::enter().ok()?;
+        let desktop = self.desktop_bounds().ok()?;
+        let point = Rect {
+            x,
+            y,
+            width: 1,
+            height: 1,
+        };
+        if !contains(&desktop, &point) {
+            return None;
+        }
+        // The blocking pool may reuse a COM apartment. Balance S_OK and S_FALSE
+        // exactly once, but never uninitialize an apartment owned by another caller.
+        unsafe {
+            let status = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _com = if status.is_ok() {
+                Some(ComScope)
+            } else if status == RPC_E_CHANGED_MODE {
+                None
+            } else {
+                return None;
+            };
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
+                .ok()?;
+            if let Ok(client) = uia.cast::<IUIAutomation2>() {
+                let _ = client.SetConnectionTimeout(200);
+                let _ = client.SetTransactionTimeout(200);
+            }
+            let hwnd = WindowFromPoint(POINT { x, y });
+            if hwnd.is_null() {
+                return None;
+            }
+            let element = if owns_window(hwnd) || owns_window(GetAncestor(hwnd, GA_ROOT)) {
+                beneath_overlay(&uia, &point)?
+            } else {
+                uia.ElementFromPoint(UiaPoint { x, y }).ok()?
+            };
+            let pid = element.CurrentProcessId().ok()?;
+            if pid <= 0
+                || pid as u32 == std::process::id()
+                || element.CurrentIsOffscreen().ok()?.as_bool()
+                || element.CurrentControlType().ok()? == UIA_WindowControlTypeId
+            {
+                return None;
+            }
+            let bounds = uia_bounds(element.CurrentBoundingRectangle().ok()?)?;
+            if !valid_control(&bounds, &point, &desktop) {
+                return None;
+            }
+            let name = element.CurrentName().ok()?;
+            Some(Target {
+                id: format!(
+                    "control-{pid}-{}-{}-{}-{}",
+                    bounds.x, bounds.y, bounds.width, bounds.height
+                ),
+                title: String::from_utf16_lossy(&name[..name.len().min(512)]),
+                bounds,
+                z_order: 0,
+                kind: TargetKind::Control,
+                is_element: true,
+            })
+        }
     }
 }
 
@@ -577,6 +906,54 @@ impl Clipboard for Native {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn control_bounds_use_physical_pixels_and_reject_unsafe_edges() {
+        let desktop = Rect {
+            x: -1920,
+            y: -100,
+            width: 3840,
+            height: 1080,
+        };
+        let control = Rect {
+            x: -101,
+            y: 20,
+            width: 100,
+            height: 50,
+        };
+        let point = Rect {
+            x: -100,
+            y: 20,
+            width: 1,
+            height: 1,
+        };
+        assert!(valid_control(&control, &point, &desktop));
+        for bad in [
+            Rect {
+                width: 3,
+                ..control.clone()
+            },
+            Rect {
+                width: u32::MAX,
+                ..control.clone()
+            },
+            Rect {
+                y: i32::MAX,
+                ..control.clone()
+            },
+            Rect {
+                x: -200,
+                ..control.clone()
+            },
+            Rect {
+                y: -101,
+                height: 200,
+                ..control.clone()
+            },
+            desktop.clone(),
+        ] {
+            assert!(!valid_control(&bad, &point, &desktop));
+        }
+    }
     #[test]
     fn focus_transfer_excludes_minimized_and_snapink_windows() {
         let own = std::process::id();

@@ -85,9 +85,20 @@ pub struct Frame {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Target {
+    pub id: String,
     pub bounds: Rect,
     pub title: String,
+    pub z_order: u32,
+    pub kind: TargetKind,
+    // Kept for M1 clients.
     pub is_element: bool,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TargetKind {
+    Window,
+    Control,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]

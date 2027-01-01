@@ -1,40 +1,60 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { FloatingToolbar, pickVisibleRect, type ToolbarRect } from '../components/FloatingToolbar'
+import { HistoryDrawer } from '../components/HistoryDrawer'
 import { ToolIcon } from '../components/icons'
 import { Magnifier, type LoupeSample, type MagnifierHandle } from '../components/Magnifier'
 import { VectorCanvas } from '../components/VectorCanvas'
 import {
   AnnotationEngine,
+  BEAUTIFY_PRESET_LIST,
   clampRectInside,
+  DEFAULT_BEAUTIFY_OPTIONS,
   exportCompositedPng,
   normalizeRect,
   resizeRect,
+  resolveBeautifyExportRegion,
   rgbToHex,
+  stepStrokeWidth,
   type AnnotationTool,
+  type BeautifyOptions,
   type Point,
   type ResizeHandle,
+  type Shape,
 } from '../engine/annotationEngine'
 import { frameUrl, readRgba } from '../frame'
+import {
+  cancelScrollCapture,
+  detectControlAt,
+  finishScrollCapture,
+  startScrollCapture,
+  stepScrollCapture,
+} from '../ipc/capture'
 import { call, errorText, isTauri, onEvent, type CaptureReadyPayload, type ClientEvents, type DisplayMonitor } from '../ipc/client'
 import { openOcrResult } from '../ipc/ocr'
 import { pngBlob, savePinImage } from '../pins/store'
-import type { CaptureMode, Frame, Rect, Target } from '../types/ipc'
+import type { CaptureMode, Frame, HistoryItem, LoadedFrameResult, Rect, Target } from '../types/ipc'
 
-const TOOLS: { id: AnnotationTool; label: string }[] = [
-  { id: 'rect', label: '矩形' },
-  { id: 'ellipse', label: '圆形' },
-  { id: 'line', label: '直线' },
-  { id: 'arrow', label: '箭头' },
-  { id: 'pen', label: '画笔' },
-  { id: 'highlighter', label: '荧光笔' },
-  { id: 'text', label: '文字' },
-  { id: 'mosaic', label: '马赛克' },
+const TOOLS: { id: AnnotationTool; label: string; keyHint?: string }[] = [
+  { id: 'select', label: '选择编辑', keyHint: '1' },
+  { id: 'rect', label: '矩形', keyHint: '2' },
+  { id: 'ellipse', label: '圆形', keyHint: '3' },
+  { id: 'line', label: '直线', keyHint: '4' },
+  { id: 'arrow', label: '箭头', keyHint: '5' },
+  { id: 'pen', label: '画笔', keyHint: '6' },
+  { id: 'highlighter', label: '荧光笔', keyHint: '7' },
+  { id: 'text', label: '文字', keyHint: '8' },
+  { id: 'mosaic', label: '马赛克', keyHint: '9' },
+  { id: 'blur', label: '高斯模糊' },
+  { id: 'spotlight', label: '聚光灯' },
   { id: 'step', label: '序号' },
   { id: 'eraser', label: '橡皮擦' },
 ]
 
 const COLORS = ['#e81123', '#ff8c00', '#fce100', '#107c10', '#00b7c3', '#0078d4', '#744da9', '#1b1b1b', '#ffffff']
 const WIDTHS = [2, 4, 8]
+const UIA_THROTTLE_MS = 60
+const SCROLL_STEP_DELAY_MS = 260
+
 const HANDLES: { id: ResizeHandle; x: string; y: string; cursor: string }[] = [
   { id: 'nw', x: '0%', y: '0%', cursor: 'nwse-resize' },
   { id: 'n', x: '50%', y: '0%', cursor: 'ns-resize' },
@@ -54,6 +74,26 @@ interface Session {
   hover: Rect | null
   moved: boolean
 }
+
+interface HoverSnap {
+  rect: Rect
+  title: string
+  isElement: boolean
+}
+
+interface ScrollCaptureState {
+  sessionId: string
+  rect: Rect
+  framesCount: number
+  totalHeight: number
+  running: boolean
+  stepping: boolean
+  finishing: boolean
+}
+
+type ScrollOpPhase = 'idle' | 'starting' | 'stepping' | 'finishing' | 'cancelling'
+
+type StageMode = 'desktop' | 'contained'
 
 function frameFromUrl(): Frame | null {
   const hashQuery = location.hash.split('?')[1] ?? ''
@@ -95,6 +135,35 @@ async function loadImageFromFrame(frame: Frame): Promise<HTMLCanvasElement | HTM
   }
 }
 
+function makeSyntheticLoadedCanvas(width: number, height: number, title: string): HTMLCanvasElement {
+  const w = Math.max(120, Math.round(width))
+  const h = Math.max(120, Math.round(height))
+  const canvas = document.createElement('canvas')
+  canvas.width = w
+  canvas.height = h
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return canvas
+  const grad = ctx.createLinearGradient(0, 0, 0, h)
+  grad.addColorStop(0, '#eef6ff')
+  grad.addColorStop(0.5, '#f8fafc')
+  grad.addColorStop(1, '#ede9fe')
+  ctx.fillStyle = grad
+  ctx.fillRect(0, 0, w, h)
+  ctx.fillStyle = '#0f172a'
+  ctx.font = '600 20px "Segoe UI Variable", "Microsoft YaHei UI", sans-serif'
+  ctx.fillText(title, 24, 42)
+  ctx.fillStyle = '#475569'
+  ctx.font = '13px "Segoe UI Variable", "Microsoft YaHei UI", sans-serif'
+  ctx.fillText(`${w} × ${h} · 浏览器预览帧`, 24, 68)
+  for (let y = 104; y < h - 32; y += 64) {
+    ctx.fillStyle = 'rgba(255,255,255,0.85)'
+    ctx.fillRect(24, y, Math.max(60, w - 48), 44)
+    ctx.fillStyle = '#64748b'
+    ctx.fillText(`内容区块 #${Math.floor((y - 104) / 64) + 1}`, 38, y + 27)
+  }
+  return canvas
+}
+
 function downloadPng(bytes: Uint8Array, filename: string): void {
   const url = URL.createObjectURL(pngBlob(bytes))
   const link = document.createElement('a')
@@ -128,6 +197,11 @@ function targetRegion(target: Target, frame: Frame): Rect {
     width: target.bounds.width,
     height: target.bounds.height,
   }, localBounds(frame))
+}
+
+function sameRect(a: Rect | null, b: Rect | null): boolean {
+  if (!a || !b) return a === b
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
 }
 
 function readPatch(canvas: HTMLCanvasElement, x: number, y: number): LoupeSample | null {
@@ -176,7 +250,7 @@ function makePreview(): { frame: Frame; canvas: HTMLCanvasElement; targets: Targ
   ctx.fillStyle = sky
   ctx.fillRect(0, 0, 1280, 800)
   const windows = [
-    { x: 760, y: 160, width: 180, height: 48, title: '按钮', isElement: true, color: '#0067c0' },
+    { x: 760, y: 160, width: 180, height: 48, title: '主操作按钮', isElement: true, color: '#0067c0' },
     { x: 680, y: 90, width: 460, height: 520, title: '浏览器', isElement: false, color: '#f7f9fc' },
     { x: 80, y: 70, width: 520, height: 340, title: '文档', isElement: false, color: '#ffffff' },
   ]
@@ -197,9 +271,12 @@ function makePreview(): { frame: Frame; canvas: HTMLCanvasElement; targets: Targ
   return {
     frame: { frameId: 'preview', bounds: { x: 0, y: 0, width: 1280, height: 800 }, format: 'png' },
     canvas,
-    targets: windows.map(({ x, y, width, height, title, isElement }) => ({
+    targets: windows.map(({ x, y, width, height, title, isElement }, index) => ({
+      id: `preview-target-${index + 1}`,
       bounds: { x, y, width, height },
       title,
+      zOrder: index,
+      kind: isElement ? 'control' : 'window',
       isElement,
     })),
   }
@@ -210,14 +287,17 @@ export function CaptureView() {
   if (!engineRef.current) engineRef.current = new AnnotationEngine()
   const engine = engineRef.current
   const revision = useSyncExternalStore(engine.subscribe, engine.getRevision, engine.getRevision)
+
   const rootRef = useRef<HTMLDivElement>(null)
   const baseRef = useRef<HTMLCanvasElement>(null)
   const loupeRef = useRef<MagnifierHandle>(null)
   const frameRef = useRef<Frame | null>(null)
   const pendingFrameIdRef = useRef<string | null>(null)
+  const sessionFrameIdRef = useRef<string | null>(null)
   const loadSeqRef = useRef(0)
   const selectionRef = useRef<Rect | null>(null)
   const rubberRef = useRef<Rect | null>(null)
+  const hoverSnapRef = useRef<HoverSnap | null>(null)
   const targetsRef = useRef<Target[]>([])
   const sessionRef = useRef<Session | null>(null)
   const sampleRef = useRef<LoupeSample | null>(null)
@@ -226,37 +306,115 @@ export function CaptureView() {
   const saveRef = useRef<() => Promise<void>>(async () => {})
   const closeRef = useRef<() => Promise<void>>(async () => {})
   const ocrRef = useRef<(initialTab: 'ocr' | 'translate', explicitRegion?: Rect) => Promise<void>>(async () => {})
+  const cancelScrollRef = useRef<() => Promise<void>>(async () => {})
   const captureModeRef = useRef<CaptureMode>('capture')
+  const stageModeRef = useRef<StageMode>('desktop')
+  const historyOpenRef = useRef(false)
+  const scrollStateRef = useRef<ScrollCaptureState | null>(null)
+  const selectedShapeIdRef = useRef<string | null>(null)
   const busy = useRef(false)
+
+  // UIA control snapping throttle state (60ms)
+  const uiaLastTimeRef = useRef(0)
+  const uiaTimerRef = useRef<number | null>(null)
+  const uiaSeqRef = useRef(0)
+  const uiaInFlightRef = useRef(false)
+  const uiaPendingPointRef = useRef<Point | null>(null)
+
+  // Scroll capture auto-step loop timer, mutex & generation guard
+  const scrollTimerRef = useRef<number | null>(null)
+  const scrollGenRef = useRef(0)
+  const scrollOpRef = useRef<ScrollOpPhase>('idle')
+  const finishRequestedRef = useRef(false)
+
   const [frame, setFrame] = useState<Frame | null>(null)
+  const [stageMode, setStageMode] = useState<StageMode>('desktop')
   const [monitors, setMonitors] = useState<DisplayMonitor[]>([])
   const [captureMode, setCaptureMode] = useState<CaptureMode>('capture')
   const [selection, setSelection] = useState<Rect | null>(null)
   const [rubber, setRubber] = useState<Rect | null>(null)
-  const [hover, setHover] = useState<Rect | null>(null)
+  const [hoverSnap, setHoverSnap] = useState<HoverSnap | null>(null)
   const [status, setStatus] = useState<string | null>(isTauri() ? '等待截屏帧' : null)
   const [toast, setToast] = useState<string | null>(null)
   const [tool, setTool] = useState<AnnotationTool>('rect')
   const [color, setColor] = useState(COLORS[0] ?? '#e81123')
   const [strokeWidth, setStrokeWidth] = useState(4)
+  const [selectedShapeId, setSelectedShapeId] = useState<string | null>(null)
+  const [beautify, setBeautify] = useState<BeautifyOptions>(() => ({ ...DEFAULT_BEAUTIFY_OPTIONS }))
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [scrollState, setScrollState] = useState<ScrollCaptureState | null>(null)
   const [baseReady, setBaseReady] = useState(false)
   const [viewportTick, setViewportTick] = useState(0)
 
-  function notify(message: string) {
+  stageModeRef.current = stageMode
+  historyOpenRef.current = historyOpen
+  scrollStateRef.current = scrollState
+  selectedShapeIdRef.current = selectedShapeId
+
+  const notify = useCallback((message: string) => {
     setToast(message)
     window.setTimeout(() => setToast((current) => (current === message ? null : current)), 2200)
-  }
+  }, [])
   notifyRef.current = notify
 
   function commitSelection(rect: Rect | null, resetInk: boolean) {
     selectionRef.current = rect
     engine.bounds = rect
     setSelection(rect)
-    if (resetInk) engine.reset()
+    if (resetInk) {
+      engine.reset()
+      setSelectedShapeId(null)
+    }
+  }
+
+  function updateHoverSnap(next: HoverSnap | null) {
+    const prev = hoverSnapRef.current
+    if (
+      prev &&
+      next &&
+      sameRect(prev.rect, next.rect) &&
+      prev.isElement === next.isElement &&
+      prev.title === next.title
+    ) {
+      return
+    }
+    hoverSnapRef.current = next
+    setHoverSnap(next)
+  }
+
+  function findDwmTarget(point: Point, current: Frame): HoverSnap | null {
+    for (const item of targetsRef.current) {
+      const region = targetRegion(item, current)
+      if (region.width > 1 && region.height > 1 && contains(region, point)) {
+        return { rect: region, title: item.title, isElement: item.kind === 'control' || item.isElement }
+      }
+    }
+    return null
+  }
+
+  function clearUiaPending() {
+    uiaSeqRef.current += 1
+    uiaPendingPointRef.current = null
+    if (uiaTimerRef.current !== null) {
+      window.clearTimeout(uiaTimerRef.current)
+      uiaTimerRef.current = null
+    }
+  }
+
+  function clearScrollTimer() {
+    if (scrollTimerRef.current !== null) {
+      window.clearTimeout(scrollTimerRef.current)
+      scrollTimerRef.current = null
+    }
   }
 
   function clearStage(nextStatus: string | null, invalidateLoad = true) {
     if (invalidateLoad) loadSeqRef.current += 1
+    scrollGenRef.current += 1
+    scrollOpRef.current = 'idle'
+    finishRequestedRef.current = false
+    clearUiaPending()
+    clearScrollTimer()
     const view = baseRef.current
     if (view) {
       const ctx = view.getContext('2d')
@@ -271,15 +429,89 @@ export function CaptureView() {
     targetsRef.current = []
     frameRef.current = null
     pendingFrameIdRef.current = null
+    sessionFrameIdRef.current = null
+    scrollStateRef.current = null
     commitSelection(null, true)
     setRubber(null)
-    setHover(null)
+    updateHoverSnap(null)
     setFrame(null)
     setMonitors([])
+    setScrollState(null)
+    setHistoryOpen(false)
+    setStageMode('desktop')
     loupeRef.current?.hide()
     setBaseReady(false)
     setStatus(nextStatus)
   }
+
+  const loadStandaloneFrame = useCallback(
+    async (loaded: LoadedFrameResult, label: string, previewTitle: string) => {
+      const seq = ++loadSeqRef.current
+      clearUiaPending()
+      clearScrollTimer()
+      const nextFrame: Frame = {
+        frameId: loaded.frameId,
+        bounds: { x: 0, y: 0, width: Math.max(1, loaded.width), height: Math.max(1, loaded.height) },
+        format: 'png',
+      }
+      // Backend Capture::install has already swapped the active session frameId to loaded.frameId.
+      // Sync immediately before awaiting decode so Esc / pin / OCR capture_close always matches.
+      pendingFrameIdRef.current = nextFrame.frameId
+      sessionFrameIdRef.current = nextFrame.frameId
+      setStatus('正在载入画面')
+      const view = baseRef.current
+      if (!view) return
+      try {
+        const isSyntheticPreview = !isTauri() || loaded.frameId.startsWith('preview-')
+        const image = isSyntheticPreview
+          ? makeSyntheticLoadedCanvas(nextFrame.bounds.width, nextFrame.bounds.height, previewTitle)
+          : await loadImageFromFrame(nextFrame)
+        if (seq !== loadSeqRef.current) return
+        const width =
+          image instanceof HTMLCanvasElement
+            ? image.width
+            : image instanceof HTMLImageElement
+              ? image.naturalWidth
+              : nextFrame.bounds.width
+        const height =
+          image instanceof HTMLCanvasElement
+            ? image.height
+            : image instanceof HTMLImageElement
+              ? image.naturalHeight
+              : nextFrame.bounds.height
+        const finalW = width || nextFrame.bounds.width
+        const finalH = height || nextFrame.bounds.height
+        view.width = finalW
+        view.height = finalH
+        const ctx = view.getContext('2d', { willReadFrequently: true })
+        ctx?.drawImage(image, 0, 0)
+        const resolvedFrame: Frame = {
+          frameId: nextFrame.frameId,
+          bounds: { x: 0, y: 0, width: finalW, height: finalH },
+          format: 'png',
+        }
+        frameRef.current = resolvedFrame
+        targetsRef.current = []
+        setFrame(resolvedFrame)
+        setStageMode('contained')
+        setScrollState(null)
+        setHistoryOpen(false)
+        updateHoverSnap(null)
+        setRubber(null)
+        rubberRef.current = null
+        commitSelection({ x: 0, y: 0, width: finalW, height: finalH }, true)
+        setBaseReady(true)
+        setStatus(null)
+        notify(label)
+      } catch (err) {
+        if (seq === loadSeqRef.current) {
+          setStatus(null)
+          notify(errorText(err))
+        }
+      }
+    },
+    [engine, notify],
+  )
 
   useEffect(() => {
     let alive = true
@@ -302,10 +534,12 @@ export function CaptureView() {
       const seq = ++loadSeqRef.current
       clearStage('正在载入画面', false)
       pendingFrameIdRef.current = next.frameId
+      sessionFrameIdRef.current = next.frameId
       if (next.monitors) setMonitors(next.monitors)
       const mode = next.mode ?? 'capture'
       captureModeRef.current = mode
       setCaptureMode(mode)
+      setStageMode('desktop')
 
       const view = baseRef.current
       if (!view) return
@@ -324,7 +558,7 @@ export function CaptureView() {
         commitSelection(null, true)
         setRubber(null)
         rubberRef.current = null
-        setHover(null)
+        updateHoverSnap(null)
         setBaseReady(true)
         setStatus(null)
       } catch (error) {
@@ -359,13 +593,21 @@ export function CaptureView() {
     return () => {
       alive = false
       loadSeqRef.current += 1
+      scrollGenRef.current += 1
+      finishRequestedRef.current = false
+      clearUiaPending()
+      clearScrollTimer()
+      const activeScroll = scrollStateRef.current
+      if (activeScroll) {
+        void cancelScrollCapture(activeScroll.sessionId).catch(() => {})
+      }
       for (const off of unlisteners.splice(0)) off()
     }
   }, [engine])
 
   useEffect(() => {
     const frameId = frame?.frameId
-    if (!frameId || !isTauri() || frameId === 'preview') return
+    if (!frameId || !isTauri() || frameId === 'preview' || stageMode !== 'desktop') return
     let alive = true
     call('capture_detect_windows', { frameId })
       .then((targets) => {
@@ -375,9 +617,94 @@ export function CaptureView() {
         if (alive && frameRef.current?.frameId === frameId) targetsRef.current = []
       })
     return () => { alive = false }
-  }, [frame])
+  }, [frame, stageMode])
 
   useEffect(() => {
+    function runUiaProbe(point: Point) {
+      const current = frameRef.current
+      if (!current || selectionRef.current || sessionRef.current || scrollStateRef.current || historyOpenRef.current || stageModeRef.current !== 'desktop') {
+        return
+      }
+      if (!isTauri() || current.frameId === 'preview') {
+        updateHoverSnap(findDwmTarget(point, current))
+        return
+      }
+      uiaLastTimeRef.current = performance.now()
+      uiaInFlightRef.current = true
+      const seq = ++uiaSeqRef.current
+      const physX = Math.round(current.bounds.x + point.x)
+      const physY = Math.round(current.bounds.y + point.y)
+      const probeFrameId = current.frameId
+
+      void detectControlAt(physX, physY)
+        .then((control) => {
+          uiaInFlightRef.current = false
+          if (
+            seq !== uiaSeqRef.current ||
+            frameRef.current?.frameId !== probeFrameId ||
+            selectionRef.current ||
+            sessionRef.current ||
+            scrollStateRef.current ||
+            historyOpenRef.current
+          ) {
+            return
+          }
+          if (control) {
+            const region = targetRegion(control, current)
+            if (region.width > 1 && region.height > 1) {
+              updateHoverSnap({
+                rect: region,
+                title: control.title,
+                isElement: control.kind === 'control' || control.isElement,
+              })
+              return
+            }
+          }
+          updateHoverSnap(findDwmTarget(point, current))
+        })
+        .catch(() => {
+          uiaInFlightRef.current = false
+          if (seq === uiaSeqRef.current && frameRef.current?.frameId === probeFrameId && !selectionRef.current) {
+            updateHoverSnap(findDwmTarget(point, current))
+          }
+        })
+        .finally(() => {
+          const queued = uiaPendingPointRef.current
+          if (queued && !selectionRef.current && !sessionRef.current) {
+            uiaPendingPointRef.current = null
+            scheduleUiaProbe(queued)
+          }
+        })
+    }
+
+    function scheduleUiaProbe(point: Point) {
+      const current = frameRef.current
+      if (!current) return
+      if (!isTauri() || current.frameId === 'preview') {
+        updateHoverSnap(findDwmTarget(point, current))
+        return
+      }
+      const elapsed = performance.now() - uiaLastTimeRef.current
+      if (!uiaInFlightRef.current && elapsed >= UIA_THROTTLE_MS) {
+        if (uiaTimerRef.current !== null) {
+          window.clearTimeout(uiaTimerRef.current)
+          uiaTimerRef.current = null
+        }
+        runUiaProbe(point)
+        return
+      }
+      uiaPendingPointRef.current = point
+      if (uiaTimerRef.current === null) {
+        const wait = Math.max(12, UIA_THROTTLE_MS - elapsed)
+        uiaTimerRef.current = window.setTimeout(() => {
+          uiaTimerRef.current = null
+          const nextPt = uiaPendingPointRef.current
+          uiaPendingPointRef.current = null
+          if (nextPt && !uiaInFlightRef.current) runUiaProbe(nextPt)
+        }, wait)
+      }
+    }
+
     const onMove = (event: PointerEvent) => {
       const root = rootRef.current
       const current = frameRef.current
@@ -389,7 +716,11 @@ export function CaptureView() {
         y: ((event.clientY - box.top) / Math.max(box.height, 1)) * current.bounds.height,
       }
       const target = event.target instanceof Element ? event.target : null
-      const hideLoupe = Boolean(target?.closest('.float-bar, .vector-text')) || (event.buttons > 0 && Boolean(target?.closest('.vector-canvas')))
+      const overUi = Boolean(target?.closest('.float-bar, .vector-text, .history-drawer, .history-trigger-btn, .scroll-bar, .beautify-bar'))
+      const hideLoupe =
+        overUi ||
+        Boolean(scrollStateRef.current) ||
+        (event.buttons > 0 && Boolean(target?.closest('.vector-canvas')))
       if (hideLoupe) loupeRef.current?.hide()
       else {
         try {
@@ -404,14 +735,13 @@ export function CaptureView() {
       }
       const session = sessionRef.current
       if (!session) {
-        if (!selectionRef.current) {
-          const hit = targetsRef.current
-            .map((item) => targetRegion(item, current))
-            .find((region) => region.width > 1 && region.height > 1 && contains(region, point)) ?? null
-          setHover((prev) => {
-            if (prev && hit && prev.x === hit.x && prev.y === hit.y && prev.width === hit.width && prev.height === hit.height) return prev
-            return hit
-          })
+        if (!selectionRef.current && !scrollStateRef.current && !historyOpenRef.current && !overUi && stageModeRef.current === 'desktop') {
+          // Provide immediate DWM fallback if no hover yet, then refine via 60ms-throttled UIA probe
+          if (!hoverSnapRef.current) {
+            const dwm = findDwmTarget(point, current)
+            if (dwm) updateHoverSnap(dwm)
+          }
+          scheduleUiaProbe(point)
         }
         return
       }
@@ -425,7 +755,7 @@ export function CaptureView() {
         const next = clampRectInside(normalizeRect(session.start.x, session.start.y, point.x, point.y), bounds)
         rubberRef.current = next
         setRubber(next)
-        setHover(null)
+        updateHoverSnap(null)
         return
       }
       if (!session.origin) return
@@ -470,16 +800,57 @@ export function CaptureView() {
     return () => window.removeEventListener('resize', onResize)
   }, [])
 
+  // Keyboard shortcuts: Esc, C (color), Enter (copy), 1-9 (tools), Delete/Backspace (delete selected), Ctrl+Z/Y/C/S
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const typing = document.activeElement instanceof HTMLTextAreaElement || document.activeElement instanceof HTMLInputElement
       if (event.key === 'Escape') {
         event.preventDefault()
+        if (historyOpenRef.current) {
+          setHistoryOpen(false)
+          return
+        }
+        if (scrollStateRef.current || scrollOpRef.current !== 'idle') {
+          void cancelScrollRef.current()
+          return
+        }
+        if (selectedShapeIdRef.current) {
+          setSelectedShapeId(null)
+          return
+        }
         void closeRef.current()
         return
       }
+      // Isolate all capture hotkeys (Enter/C/1-9/Delete/Ctrl+C/Ctrl+S) while HistoryDrawer is open
+      if (typing || historyOpenRef.current) return
       const meta = event.ctrlKey || event.metaKey
-      if (!typing && !meta && event.key.toLowerCase() === 'c') {
+
+      // Delete selected vector shape
+      if (!meta && !event.altKey && (event.key === 'Delete' || event.key === 'Backspace') && selectedShapeIdRef.current) {
+        event.preventDefault()
+        const id = selectedShapeIdRef.current
+        if (engine.removeIds([id])) {
+          setSelectedShapeId(null)
+          notifyRef.current('已删除选中图元 · Ctrl+Z 可撤销')
+        }
+        return
+      }
+
+      // Number keys 1~9 switch annotation tools when selection is active
+      if (!meta && !event.altKey && selectionRef.current && !scrollStateRef.current && !historyOpenRef.current) {
+        if (event.key >= '1' && event.key <= '9') {
+          const idx = Number(event.key) - 1
+          const picked = TOOLS[idx]
+          if (picked) {
+            event.preventDefault()
+            setTool(picked.id)
+            if (picked.id !== 'select') setSelectedShapeId(null)
+            return
+          }
+        }
+      }
+
+      if (!meta && event.key.toLowerCase() === 'c') {
         const sample = sampleRef.current
         if (!sample) return
         event.preventDefault()
@@ -489,12 +860,12 @@ export function CaptureView() {
         )
         return
       }
-      if (!typing && !meta && event.key === 'Enter' && selectionRef.current) {
+      if (!meta && event.key === 'Enter' && selectionRef.current && !scrollStateRef.current) {
         event.preventDefault()
         void copyRef.current()
         return
       }
-      if (!meta || typing) return
+      if (!meta) return
       const key = event.key.toLowerCase()
       if (key === 'z' && !event.shiftKey) {
         event.preventDefault()
@@ -502,10 +873,10 @@ export function CaptureView() {
       } else if (key === 'y' || (key === 'z' && event.shiftKey)) {
         event.preventDefault()
         engine.redo()
-      } else if (key === 'c' && selectionRef.current) {
+      } else if (key === 'c' && selectionRef.current && !scrollStateRef.current) {
         event.preventDefault()
         void copyRef.current()
-      } else if (key === 's' && selectionRef.current) {
+      } else if (key === 's' && selectionRef.current && !scrollStateRef.current) {
         event.preventDefault()
         void saveRef.current()
       }
@@ -513,6 +884,251 @@ export function CaptureView() {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [engine])
+
+  // Mouse wheel adjusts stroke width when a selection is active
+  useEffect(() => {
+    const onWheel = (event: WheelEvent) => {
+      if (!selectionRef.current || scrollStateRef.current || historyOpenRef.current) return
+      const target = event.target instanceof Element ? event.target : null
+      if (target?.closest('.float-bar, .history-drawer, .scroll-bar, .beautify-bar, .vector-text')) return
+      event.preventDefault()
+      setStrokeWidth((prev) => {
+        const next = stepStrokeWidth(prev, event.deltaY, 1, 24)
+        if (next !== prev) {
+          if (selectedShapeIdRef.current) {
+            engine.updateStyle(selectedShapeIdRef.current, { width: next })
+          }
+          notifyRef.current(`线宽 ${next}px`)
+        }
+        return next
+      })
+    }
+    window.addEventListener('wheel', onWheel, { passive: false })
+    return () => window.removeEventListener('wheel', onWheel)
+  }, [engine])
+
+  // Scrolling long screenshot state machine with mutex & monotonic generation checks
+  const finishScroll = useCallback(
+    async (
+      sessionId: string,
+      fallbackRect?: Rect,
+      fallbackFrameId?: string | null,
+      fallbackHeight?: number,
+      expectedGen?: number,
+    ) => {
+      clearScrollTimer()
+      const gen = expectedGen ?? scrollGenRef.current
+      if (gen !== scrollGenRef.current) return
+      // If a step IPC is currently in flight, queue finish cleanly after the step settles
+      if (scrollOpRef.current === 'stepping') {
+        finishRequestedRef.current = true
+        setScrollState((prev) =>
+          prev && prev.sessionId === sessionId ? { ...prev, running: false, finishing: true } : prev,
+        )
+        return
+      }
+      if (scrollOpRef.current !== 'idle' || busy.current) return
+      scrollOpRef.current = 'finishing'
+      finishRequestedRef.current = false
+      busy.current = true
+      setScrollState((prev) =>
+        prev && prev.sessionId === sessionId ? { ...prev, running: false, finishing: true } : prev,
+      )
+      try {
+        let result: LoadedFrameResult
+        try {
+          result = await finishScrollCapture(sessionId)
+        } catch (err) {
+          if (gen !== scrollGenRef.current) return
+          if (fallbackFrameId && fallbackRect) {
+            result = {
+              frameId: fallbackFrameId,
+              width: fallbackRect.width,
+              height: fallbackHeight ?? fallbackRect.height,
+            }
+          } else {
+            throw err
+          }
+        }
+        if (gen !== scrollGenRef.current) {
+          // If backend already swapped the active capture frame before Esc, keep sessionFrameId aligned
+          if (sessionFrameIdRef.current !== null) {
+            sessionFrameIdRef.current = result.frameId
+            pendingFrameIdRef.current = result.frameId
+          }
+          return
+        }
+        scrollStateRef.current = null
+        setScrollState(null)
+        if (scrollOpRef.current === 'finishing') scrollOpRef.current = 'idle'
+        busy.current = false
+        await loadStandaloneFrame(result, `长截屏完成（${result.width} × ${result.height}）`, '滚动长截屏拼接结果')
+      } catch (err) {
+        if (gen !== scrollGenRef.current) return
+        scrollStateRef.current = null
+        setScrollState(null)
+        notify(errorText(err))
+      } finally {
+        if (scrollOpRef.current === 'finishing') scrollOpRef.current = 'idle'
+        busy.current = false
+      }
+    },
+    [loadStandaloneFrame, notify],
+  )
+
+  const performScrollStep = useCallback(async () => {
+    const active = scrollStateRef.current
+    if (!active || active.stepping || active.finishing || scrollOpRef.current !== 'idle' || busy.current) return
+    const gen = scrollGenRef.current
+    scrollOpRef.current = 'stepping'
+    setScrollState((prev) => (prev && prev.sessionId === active.sessionId ? { ...prev, stepping: true } : prev))
+    try {
+      const step = await stepScrollCapture(active.sessionId)
+      if (scrollOpRef.current === 'stepping') scrollOpRef.current = 'idle'
+      if (gen !== scrollGenRef.current || !scrollStateRef.current || scrollStateRef.current.sessionId !== active.sessionId) {
+        return
+      }
+      const shouldFinish = step.finished || finishRequestedRef.current
+      finishRequestedRef.current = false
+      setScrollState((prev) =>
+        prev && prev.sessionId === active.sessionId
+          ? {
+              ...prev,
+              framesCount: step.framesCount,
+              totalHeight: step.totalHeight,
+              running: shouldFinish ? false : prev.running,
+              stepping: false,
+            }
+          : prev,
+      )
+      if (shouldFinish) {
+        await finishScroll(active.sessionId, active.rect, step.frameId, step.totalHeight, gen)
+      }
+    } catch (err) {
+      if (scrollOpRef.current === 'stepping') scrollOpRef.current = 'idle'
+      if (gen !== scrollGenRef.current || !scrollStateRef.current || scrollStateRef.current.sessionId !== active.sessionId) {
+        return
+      }
+      finishRequestedRef.current = false
+      setScrollState((prev) =>
+        prev && prev.sessionId === active.sessionId
+          ? { ...prev, running: false, stepping: false, finishing: false }
+          : prev,
+      )
+      notify(errorText(err))
+    }
+  }, [finishScroll, notify])
+
+  useEffect(() => {
+    clearScrollTimer()
+    if (!scrollState || !scrollState.running || scrollState.stepping || scrollState.finishing) return
+    scrollTimerRef.current = window.setTimeout(() => {
+      scrollTimerRef.current = null
+      void performScrollStep()
+    }, SCROLL_STEP_DELAY_MS)
+    return () => clearScrollTimer()
+  }, [scrollState, performScrollStep])
+
+  async function beginScrollCapture() {
+    const current = frameRef.current
+    const regionRaw = selectionRef.current
+    if (!current || !regionRaw || busy.current || scrollStateRef.current || scrollOpRef.current !== 'idle') return
+    const region = ipcRegion(regionRaw, current)
+    const physicalRect: Rect = {
+      x: current.bounds.x + region.x,
+      y: current.bounds.y + region.y,
+      width: region.width,
+      height: region.height,
+    }
+    const gen = ++scrollGenRef.current
+    scrollOpRef.current = 'starting'
+    finishRequestedRef.current = false
+    busy.current = true
+    try {
+      const session = await startScrollCapture(physicalRect)
+      if (gen !== scrollGenRef.current) {
+        // Cancelled / Esc / closed while startScrollCapture was in flight: clean up backend session immediately
+        void cancelScrollCapture(session.sessionId).catch(() => {})
+        return
+      }
+      setSelectedShapeId(null)
+      setHistoryOpen(false)
+      const nextScroll: ScrollCaptureState = {
+        sessionId: session.sessionId,
+        rect: region,
+        framesCount: 1,
+        totalHeight: region.height,
+        running: true,
+        stepping: false,
+        finishing: false,
+      }
+      scrollStateRef.current = nextScroll
+      setScrollState(nextScroll)
+      notify('已开始滚动长截屏 · 滚到底自动完成，或随时点击完成')
+    } catch (err) {
+      if (gen === scrollGenRef.current) notify(errorText(err))
+    } finally {
+      if (scrollOpRef.current === 'starting') scrollOpRef.current = 'idle'
+      busy.current = false
+    }
+  }
+
+  async function cancelActiveScroll(silent = false) {
+    const active = scrollStateRef.current
+    const hadInFlight = scrollOpRef.current !== 'idle'
+    // Invalidate generation immediately so any in-flight start/step/finish discards its late response
+    scrollGenRef.current += 1
+    finishRequestedRef.current = false
+    clearScrollTimer()
+    scrollStateRef.current = null
+    setScrollState(null)
+    if (!active) {
+      if (hadInFlight && !silent) notify('已取消滚动长截屏')
+      return
+    }
+    scrollOpRef.current = 'cancelling'
+    try {
+      await cancelScrollCapture(active.sessionId)
+      if (!silent) notify('已取消滚动长截屏')
+    } catch (err) {
+      if (!silent) notify(errorText(err))
+    } finally {
+      if (scrollOpRef.current === 'cancelling') scrollOpRef.current = 'idle'
+    }
+  }
+  cancelScrollRef.current = cancelActiveScroll
+
+  function handleSelectShape(shape: Shape | null) {
+    setSelectedShapeId(shape?.id ?? null)
+    if (!shape) return
+    if ('style' in shape) {
+      setColor(shape.style.color)
+      setStrokeWidth(shape.style.width)
+    } else if (shape.type === 'blur') {
+      setStrokeWidth(Math.max(1, Math.round(shape.radius / 3)))
+    } else if (shape.type === 'mosaic') {
+      setStrokeWidth(Math.max(1, Math.round(shape.block / 4)))
+    }
+  }
+
+  function handleColorPick(nextColor: string) {
+    setColor(nextColor)
+    if (selectedShapeIdRef.current) {
+      engine.updateStyle(selectedShapeIdRef.current, { color: nextColor })
+    }
+  }
+
+  function handleWidthPick(nextWidth: number) {
+    setStrokeWidth(nextWidth)
+    if (selectedShapeIdRef.current) {
+      engine.updateStyle(selectedShapeIdRef.current, { width: nextWidth })
+    }
+  }
+
+  function handleToolPick(nextTool: AnnotationTool) {
+    setTool(nextTool)
+    if (nextTool !== 'select') setSelectedShapeId(null)
+  }
 
   function clientBox(rect: Rect): { x: number; y: number; w: number; h: number } | null {
     const root = rootRef.current
@@ -530,15 +1146,17 @@ export function CaptureView() {
   function beginSession(mode: Session['mode'], event: { clientX: number; clientY: number }, handle: ResizeHandle | null) {
     const current = frameRef.current
     const root = rootRef.current
-    if (!current || !root) return
+    if (!current || !root || scrollStateRef.current) return
+    clearUiaPending()
     const box = root.getBoundingClientRect()
     const start = {
       x: ((event.clientX - box.left) / Math.max(box.width, 1)) * current.bounds.width,
       y: ((event.clientY - box.top) / Math.max(box.height, 1)) * current.bounds.height,
     }
-    const hoverHit = targetsRef.current
-      .map((item) => targetRegion(item, current))
-      .find((region) => region.width > 1 && region.height > 1 && contains(region, start)) ?? null
+    const hoverHit =
+      hoverSnapRef.current?.rect ??
+      findDwmTarget(start, current)?.rect ??
+      null
     sessionRef.current = {
       mode,
       handle,
@@ -550,9 +1168,13 @@ export function CaptureView() {
   }
 
   async function closeCapture() {
-    const targetFrameId = frameRef.current?.frameId ?? pendingFrameIdRef.current ?? ''
-    if (!isTauri() || targetFrameId === 'preview') {
+    if (scrollStateRef.current || scrollOpRef.current !== 'idle') {
+      await cancelActiveScroll(true)
+    }
+    const targetFrameId = sessionFrameIdRef.current ?? frameRef.current?.frameId ?? pendingFrameIdRef.current ?? ''
+    if (!isTauri() || targetFrameId === 'preview' || targetFrameId.startsWith('preview-')) {
       commitSelection(null, true)
+      setHistoryOpen(false)
       notify('已取消')
       return
     }
@@ -568,7 +1190,7 @@ export function CaptureView() {
     const current = frameRef.current
     const region = selectionRef.current
     if (!current || !region || busy.current) return
-    const previewMode = !isTauri() || current.frameId === 'preview'
+    const previewMode = !isTauri() || current.frameId === 'preview' || current.frameId.startsWith('preview-')
     busy.current = true
     try {
       await task(current, ipcRegion(region, current), previewMode)
@@ -582,12 +1204,14 @@ export function CaptureView() {
   async function copySelection() {
     await withSelection(async (current, region, previewMode) => {
       const view = baseRef.current
+      const beautifyActive = beautify.enabled
+      const needsComposite = engine.items.length > 0 || beautifyActive
       if (previewMode) {
         if (view && typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
-          const png = await exportCompositedPng(view, region, engine.items)
+          const png = await exportCompositedPng(view, region, engine.items, beautifyActive ? beautify : null)
           try {
             await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob(png) })])
-            notify('浏览器预览：已复制到剪贴板')
+            notify(beautifyActive ? '浏览器预览：已复制美化后的图像' : '浏览器预览：已复制到剪贴板')
             return
           } catch {
             // Fall through to gentle browser notice
@@ -596,37 +1220,65 @@ export function CaptureView() {
         notify('浏览器预览模式没有桌面剪贴板接口')
         return
       }
-      const png = engine.items.length > 0 && view
-        ? Array.from(await exportCompositedPng(view, region, engine.items))
+      const { exportRegion, outputSize } = resolveBeautifyExportRegion(
+        region,
+        localBounds(current),
+        beautifyActive ? beautify : null,
+      )
+      const png = needsComposite && view
+        ? Array.from(
+            await exportCompositedPng(
+              view,
+              region,
+              engine.items,
+              beautifyActive ? { ...beautify, outputSize } : null,
+            ),
+          )
         : undefined
       await call(
         'capture_save_clipboard',
-        png ? { frameId: current.frameId, region, pngBytes: png } : { frameId: current.frameId, region },
+        png
+          ? { frameId: current.frameId, region: exportRegion, pngBytes: png }
+          : { frameId: current.frameId, region },
       )
-      notify(png ? '已复制标注后的图像' : '已复制到剪贴板')
+      notify(beautifyActive ? '已复制美化后的图像' : png ? '已复制标注后的图像' : '已复制到剪贴板')
     })
   }
 
   async function saveSelection() {
     await withSelection(async (current, region, previewMode) => {
       const view = baseRef.current
+      const beautifyActive = beautify.enabled
+      const needsComposite = engine.items.length > 0 || beautifyActive
       if (previewMode) {
         if (view) {
-          const png = await exportCompositedPng(view, region, engine.items)
-          downloadPng(png, 'SnapInk_preview.png')
-          notify('浏览器预览：已下载 PNG')
+          const png = await exportCompositedPng(view, region, engine.items, beautifyActive ? beautify : null)
+          downloadPng(png, beautifyActive ? 'SnapInk_beautified.png' : 'SnapInk_preview.png')
+          notify(beautifyActive ? '浏览器预览：已下载美化 PNG' : '浏览器预览：已下载 PNG')
           return
         }
         notify('浏览器预览模式没有桌面文件系统接口')
         return
       }
-      const png = engine.items.length > 0 && view
-        ? Array.from(await exportCompositedPng(view, region, engine.items))
+      const { exportRegion, outputSize } = resolveBeautifyExportRegion(
+        region,
+        localBounds(current),
+        beautifyActive ? beautify : null,
+      )
+      const png = needsComposite && view
+        ? Array.from(
+            await exportCompositedPng(
+              view,
+              region,
+              engine.items,
+              beautifyActive ? { ...beautify, outputSize } : null,
+            ),
+          )
         : undefined
       const path = await call(
         'capture_save_file',
         png
-          ? { selection: { frameId: current.frameId, region }, format: 'png', pngBytes: png }
+          ? { selection: { frameId: current.frameId, region: exportRegion }, format: 'png', pngBytes: png }
           : { selection: { frameId: current.frameId, region }, format: 'png' },
       )
       notify(`已保存 ${path}`)
@@ -636,10 +1288,12 @@ export function CaptureView() {
   async function pinSelection() {
     await withSelection(async (current, region, previewMode) => {
       const view = baseRef.current
+      const beautifyActive = beautify.enabled
+      const needsComposite = engine.items.length > 0 || beautifyActive
       if (previewMode) {
         if (view) {
           const pinId = `preview-${Date.now().toString(36)}`
-          const png = await exportCompositedPng(view, region, engine.items)
+          const png = await exportCompositedPng(view, region, engine.items, beautifyActive ? beautify : null)
           await savePinImage({ pinId, png, frameId: current.frameId, region, width: region.width, height: region.height })
           notify('浏览器预览：已缓存贴图，可切换到 #pin 查看')
           return
@@ -647,16 +1301,31 @@ export function CaptureView() {
         notify('浏览器预览模式没有桌面贴图窗口')
         return
       }
-      const png = engine.items.length > 0 && view
-        ? Array.from(await exportCompositedPng(view, region, engine.items))
+      const { exportRegion, outputSize } = resolveBeautifyExportRegion(
+        region,
+        localBounds(current),
+        beautifyActive ? beautify : null,
+      )
+      const png = needsComposite && view
+        ? Array.from(
+            await exportCompositedPng(
+              view,
+              region,
+              engine.items,
+              beautifyActive ? { ...beautify, outputSize } : null,
+            ),
+          )
         : undefined
       await call(
         'pin_create',
-        png ? { frameId: current.frameId, region, pngBytes: png } : { frameId: current.frameId, region },
+        png
+          ? { frameId: current.frameId, region: exportRegion, pngBytes: png }
+          : { frameId: current.frameId, region },
       )
       notify('已创建贴图')
+      const closeId = sessionFrameIdRef.current ?? current.frameId ?? ''
       clearStage(null)
-      await call('capture_close', { frameId: current.frameId })
+      await call('capture_close', { frameId: closeId })
     })
   }
 
@@ -665,7 +1334,7 @@ export function CaptureView() {
     const regionRaw = explicitRegion ?? selectionRef.current
     if (!current || !regionRaw || busy.current) return
     const region = ipcRegion(regionRaw, current)
-    const previewMode = !isTauri() || current.frameId === 'preview'
+    const previewMode = !isTauri() || current.frameId === 'preview' || current.frameId.startsWith('preview-')
     const view = baseRef.current
     busy.current = true
     try {
@@ -722,8 +1391,9 @@ export function CaptureView() {
               source: 'capture',
             },
       )
+      const closeId = sessionFrameIdRef.current ?? current.frameId ?? ''
       clearStage(null)
-      await call('capture_close', { frameId: current.frameId })
+      await call('capture_close', { frameId: closeId })
     } catch (error) {
       notify(errorText(error))
     } finally {
@@ -736,16 +1406,37 @@ export function CaptureView() {
   closeRef.current = closeCapture
   ocrRef.current = openSelectionInOcr
 
-  const shown = rubber ?? (selection ? null : hover) ?? selection
+  // Compute stage geometry for contained mode (history / scroll capture result)
+  const containedStyle = useMemo(() => {
+    if (stageMode !== 'contained' || !frame) return undefined
+    const padX = 96
+    const padY = 148
+    const availW = Math.max(240, window.innerWidth - padX)
+    const availH = Math.max(200, window.innerHeight - padY)
+    const scale = Math.min(availW / Math.max(1, frame.bounds.width), availH / Math.max(1, frame.bounds.height), 1)
+    const w = Math.max(1, Math.round(frame.bounds.width * scale))
+    const h = Math.max(1, Math.round(frame.bounds.height * scale))
+    const left = Math.round((window.innerWidth - w) / 2)
+    const top = Math.round((window.innerHeight - h) / 2) - 16
+    return { left, top: Math.max(24, top), width: w, height: h }
+  }, [stageMode, frame, viewportTick])
+
+  const shown = rubber ?? (selection ? null : hoverSnap?.rect ?? null) ?? selection
   const client = shown ? clientBox(shown) : null
+  const stageOffset = useMemo(() => {
+    if (stageMode !== 'contained' || !containedStyle) return { x: 0, y: 0 }
+    return { x: containedStyle.left, y: containedStyle.top }
+  }, [stageMode, containedStyle])
+
   const anchor = useMemo(() => {
     if (!selection) return null
     const box = clientBox(selection)
     if (!box) return null
-    return { x: box.x, y: box.y, width: box.w, height: box.h }
-  }, [selection, frame, baseReady, viewportTick])
+    return { x: stageOffset.x + box.x, y: stageOffset.y + box.y, width: box.w, height: box.h }
+  }, [selection, frame, baseReady, viewportTick, stageOffset])
 
   const visibleMonitorRects = useMemo<ToolbarRect[]>(() => {
+    if (stageMode === 'contained') return []
     const root = rootRef.current
     if (!root || !frame || frame.bounds.width <= 0 || frame.bounds.height <= 0 || monitors.length === 0) return []
     const box = root.getBoundingClientRect()
@@ -771,7 +1462,7 @@ export function CaptureView() {
       })
     }
     return rects
-  }, [monitors, frame, baseReady, viewportTick])
+  }, [monitors, frame, baseReady, viewportTick, stageMode])
 
   const activeMonitorRect = useMemo<ToolbarRect | null>(() => {
     if (visibleMonitorRects.length === 0) return null
@@ -780,119 +1471,340 @@ export function CaptureView() {
   }, [visibleMonitorRects, anchor, viewportTick])
 
   const sizeTagTop = client
-    ? Math.max((activeMonitorRect?.y ?? 0) + 8, client.y - 26)
+    ? Math.max((activeMonitorRect?.y ?? 0) - stageOffset.y + 8, client.y - 26)
     : 8
   const label = shown ? `${Math.round(shown.width)} × ${Math.round(shown.height)}` : ''
   const hintText = captureMode === 'ocr'
-    ? '截屏识字：拖拽框选区域 · Esc 取消，C 复制色值'
+    ? '截屏识字：拖拽框选或悬浮吸附控件 · Esc 取消，C 复制色值'
     : captureMode === 'translate'
-      ? '截屏翻译：拖拽框选区域 · Esc 取消，C 复制色值'
-      : '拖拽框选，悬浮吸附窗口 · Esc 取消，C 复制色值'
+      ? '截屏翻译：拖拽框选或悬浮吸附控件 · Esc 取消，C 复制色值'
+      : '拖拽框选，悬浮智能吸附 UI 控件与窗口 · Esc 取消，C 复制色值'
 
   return (
     <div
-      className="capture-root"
-      ref={rootRef}
-      onPointerDown={(event) => {
-        if (event.button !== 0) return
-        if (event.target instanceof Element && event.target.closest('.selection-ring, .float-bar, .size-tag')) return
-        beginSession('create', event, null)
-      }}
+      className={`capture-backdrop${stageMode === 'contained' ? ' is-contained' : ''}`}
       onContextMenu={(event) => event.preventDefault()}
     >
-      <canvas ref={baseRef} className="capture-base" />
-      <svg className="capture-mask" aria-hidden="true">
-        <defs>
-          <mask id="capture-hole">
-            <rect width="100%" height="100%" fill="white" />
-            {client && <rect x={client.x} y={client.y} width={client.w} height={client.h} fill="black" />}
-          </mask>
-        </defs>
-        <rect width="100%" height="100%" fill="var(--mask)" mask="url(#capture-hole)" />
-      </svg>
-      {client && !selection && !rubber && <div className="snap-box" style={{ left: client.x, top: client.y, width: client.w, height: client.h }} />}
-      {client && (selection || rubber) && (
-        <div
-          className="selection-ring"
-          style={{ left: client.x - 12, top: client.y - 12, width: client.w + 24, height: client.h + 24 }}
-          onPointerDown={(event) => {
-            if (event.button !== 0 || event.target !== event.currentTarget) return
-            event.stopPropagation()
-            beginSession('move', event, null)
-          }}
-        >
-          <div className="selection-box" onPointerDown={(event) => event.stopPropagation()}>
-            {selection && !rubber && (
-              <VectorCanvas engine={engine} tool={tool} color={color} strokeWidth={strokeWidth} region={selection} base={baseRef.current} />
+      <div
+        className={`capture-root${stageMode === 'contained' ? ' is-contained' : ''}`}
+        style={containedStyle}
+        ref={rootRef}
+        onPointerDown={(event) => {
+          if (event.button !== 0 || scrollState) return
+          if (
+            event.target instanceof Element &&
+            event.target.closest('.selection-ring, .float-bar, .size-tag, .history-drawer, .history-trigger-btn, .scroll-bar, .beautify-bar')
+          ) {
+            return
+          }
+          beginSession('create', event, null)
+        }}
+      >
+        <canvas ref={baseRef} className="capture-base" />
+        <svg className="capture-mask" aria-hidden="true">
+          <defs>
+            <mask id="capture-hole">
+              <rect width="100%" height="100%" fill="white" />
+              {client && <rect x={client.x} y={client.y} width={client.w} height={client.h} fill="black" />}
+            </mask>
+          </defs>
+          <rect width="100%" height="100%" fill="var(--mask)" mask="url(#capture-hole)" />
+        </svg>
+
+        {client && !selection && !rubber && (
+          <div
+            className={`snap-box${hoverSnap?.isElement ? ' is-element' : ''}`}
+            style={{ left: client.x, top: client.y, width: client.w, height: client.h }}
+          >
+            {hoverSnap?.isElement && (
+              <span className="snap-pill">
+                {hoverSnap.title ? `控件 · ${hoverSnap.title}` : 'UI 控件'}
+              </span>
             )}
-            {HANDLES.map((handle) => (
-              <i
-                key={handle.id}
-                className="handle"
-                style={{ left: handle.x, top: handle.y, cursor: handle.cursor }}
-                onPointerDown={(event) => {
-                  if (event.button !== 0) return
-                  event.stopPropagation()
-                  beginSession('resize', event, handle.id)
-                }}
-              />
-            ))}
           </div>
-        </div>
-      )}
-      {client && (
-        <div
-          className="size-tag"
-          style={{ left: client.x, top: sizeTagTop }}
-          onPointerDown={(event) => {
-            if (event.button !== 0 || !selection) return
-            event.stopPropagation()
-            beginSession('move', event, null)
-          }}
+        )}
+
+        {client && (selection || rubber) && (
+          <div
+            className="selection-ring"
+            style={{ left: client.x - 12, top: client.y - 12, width: client.w + 24, height: client.h + 24 }}
+            onPointerDown={(event) => {
+              if (event.button !== 0 || event.target !== event.currentTarget || scrollState) return
+              event.stopPropagation()
+              beginSession('move', event, null)
+            }}
+          >
+            <div
+              className={`selection-box${beautify.enabled ? ' is-beautify-preview' : ''}`}
+              onPointerDown={(event) => event.stopPropagation()}
+            >
+              {selection && !rubber && !scrollState && (
+                <VectorCanvas
+                  engine={engine}
+                  tool={tool}
+                  color={color}
+                  strokeWidth={strokeWidth}
+                  region={selection}
+                  base={baseRef.current}
+                  selectedId={selectedShapeId}
+                  onSelectShape={handleSelectShape}
+                />
+              )}
+              {!scrollState &&
+                HANDLES.map((handle) => (
+                  <i
+                    key={handle.id}
+                    className="handle"
+                    style={{ left: handle.x, top: handle.y, cursor: handle.cursor }}
+                    onPointerDown={(event) => {
+                      if (event.button !== 0) return
+                      event.stopPropagation()
+                      beginSession('resize', event, handle.id)
+                    }}
+                  />
+                ))}
+            </div>
+          </div>
+        )}
+
+        {client && (
+          <div
+            className="size-tag"
+            style={{ left: client.x, top: sizeTagTop }}
+            onPointerDown={(event) => {
+              if (event.button !== 0 || !selection || scrollState) return
+              event.stopPropagation()
+              beginSession('move', event, null)
+            }}
+          >
+            {label}
+            {beautify.enabled && <span className="size-tag-badge">美化</span>}
+          </div>
+        )}
+
+        {!selection && !rubber && <div className="capture-hint glass">{hintText}</div>}
+        {status && <div className="capture-status">{status}</div>}
+      </div>
+
+      {/* Top-right History entry accessible even before creating a selection */}
+      {!scrollState && (
+        <button
+          type="button"
+          className="history-trigger-btn glass"
+          aria-pressed={historyOpen}
+          title="打开截图历史抽屉"
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={() => setHistoryOpen((prev) => !prev)}
         >
-          {label}
+          <ToolIcon name="history" />
+          <span>历史</span>
+        </button>
+      )}
+
+      <Magnifier ref={loupeRef} />
+
+      {/* Beautify preset strip when Beautify Export is enabled */}
+      {selection && !rubber && !scrollState && beautify.enabled && (
+        <div
+          className="beautify-bar glass"
+          role="group"
+          aria-label="美化导出底衬"
+          onPointerDown={(event) => event.stopPropagation()}
+        >
+          <span className="beautify-bar-label">美化底衬</span>
+          {BEAUTIFY_PRESET_LIST.map((preset) => (
+            <button
+              key={preset.id}
+              type="button"
+              className="beautify-chip"
+              aria-pressed={beautify.preset === preset.id}
+              title={preset.label}
+              style={{
+                background: `linear-gradient(${preset.angleDeg}deg, ${preset.stops[0]}, ${preset.stops[1]})`,
+              }}
+              onClick={() => setBeautify((prev) => ({ ...prev, preset: preset.id, background: undefined }))}
+            />
+          ))}
+          <span className="beautify-meta">圆角 {beautify.borderRadius}px · 阴影</span>
         </div>
       )}
-      {!selection && !rubber && <div className="capture-hint glass">{hintText}</div>}
-      {status && <div className="capture-status">{status}</div>}
-      <Magnifier ref={loupeRef} />
-      {selection && !rubber && (
+
+      {/* Scrolling Long Screenshot floating control bar */}
+      {scrollState && (
+        <div
+          className="scroll-bar glass"
+          role="region"
+          aria-label="滚动长截屏控制"
+          onPointerDown={(event) => event.stopPropagation()}
+        >
+          <span className={`scroll-pulse${scrollState.running ? ' is-active' : ''}`} aria-hidden="true" />
+          <div className="scroll-stats">
+            <strong>{scrollState.running ? '正在滚动拼接' : '滚动已暂停'}</strong>
+            <span>
+              {scrollState.framesCount} 帧 · 总高度 {scrollState.totalHeight} px
+            </span>
+          </div>
+          <span className="bar-sep" />
+          <button
+            type="button"
+            className="scroll-btn"
+            disabled={scrollState.finishing}
+            title={scrollState.running ? '暂停自动滚动' : '继续自动滚动'}
+            onClick={() => setScrollState((prev) => (prev && !prev.finishing ? { ...prev, running: !prev.running } : prev))}
+          >
+            <ToolIcon name={scrollState.running ? 'pause' : 'play'} />
+            <span>{scrollState.running ? '暂停' : '继续'}</span>
+          </button>
+          {!scrollState.running && (
+            <button
+              type="button"
+              className="scroll-btn"
+              disabled={scrollState.stepping || scrollState.finishing}
+              onClick={() => void performScrollStep()}
+            >
+              <span>单步</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="scroll-btn is-primary"
+            disabled={scrollState.finishing}
+            onClick={() => void finishScroll(scrollState.sessionId, scrollState.rect, null, scrollState.totalHeight)}
+          >
+            <ToolIcon name="check" />
+            <span>{scrollState.finishing ? '生成中…' : '完成'}</span>
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="取消长截屏"
+            title="取消 (Esc)"
+            onClick={() => void cancelActiveScroll()}
+          >
+            <ToolIcon name="close" />
+          </button>
+        </div>
+      )}
+
+      {selection && !rubber && !scrollState && (
         <FloatingToolbar storageKey="capture" anchor={anchor} bounds={activeMonitorRect} visibleRects={visibleMonitorRects}>
           {TOOLS.map((item) => (
-            <button key={item.id} type="button" className="icon-btn" aria-label={item.label} title={item.label} aria-pressed={tool === item.id} onClick={() => setTool(item.id)}>
+            <button
+              key={item.id}
+              type="button"
+              className="icon-btn"
+              aria-label={item.label}
+              title={item.keyHint ? `${item.label} (${item.keyHint})` : item.label}
+              aria-pressed={tool === item.id}
+              onClick={() => handleToolPick(item.id)}
+            >
               <ToolIcon name={item.id} />
             </button>
           ))}
           <span className="bar-sep" />
           <div className="swatches">
             {COLORS.map((swatch) => (
-              <button key={swatch} type="button" className="swatch" style={{ background: swatch }} aria-label={swatch} aria-pressed={color === swatch} onClick={() => setColor(swatch)} />
+              <button
+                key={swatch}
+                type="button"
+                className="swatch"
+                style={{ background: swatch }}
+                aria-label={swatch}
+                aria-pressed={color.toLowerCase() === swatch.toLowerCase()}
+                onClick={() => handleColorPick(swatch)}
+              />
             ))}
-            <input className="color-input" type="color" value={color} aria-label="色盘" onChange={(event) => setColor(event.target.value)} />
+            <input
+              className="color-input"
+              type="color"
+              value={color}
+              aria-label="色盘"
+              onChange={(event) => handleColorPick(event.target.value)}
+            />
           </div>
-          <div className="widths">
+          <div className="widths" title="滚轮可微调线宽">
             {WIDTHS.map((width) => (
-              <button key={width} type="button" className="width-btn" aria-label={`线宽 ${width}`} aria-pressed={strokeWidth === width} onClick={() => setStrokeWidth(width)}>
+              <button
+                key={width}
+                type="button"
+                className="width-btn"
+                aria-label={`线宽 ${width}`}
+                aria-pressed={strokeWidth === width}
+                onClick={() => handleWidthPick(width)}
+              >
                 <i style={{ width, height: width }} />
               </button>
             ))}
+            <span className="width-readout">{strokeWidth}</span>
           </div>
           <span className="bar-sep" />
-          <button type="button" className="icon-btn" aria-label="撤销" title="撤销" disabled={!engine.canUndo()} onClick={() => engine.undo()}>
+          <button type="button" className="icon-btn" aria-label="撤销" title="撤销 (Ctrl+Z)" disabled={!engine.canUndo()} onClick={() => engine.undo()}>
             <ToolIcon name="undo" />
           </button>
-          <button type="button" className="icon-btn" aria-label="重做" title="重做" disabled={!engine.canRedo()} onClick={() => engine.redo()}>
+          <button type="button" className="icon-btn" aria-label="重做" title="重做 (Ctrl+Y)" disabled={!engine.canRedo()} onClick={() => engine.redo()}>
             <ToolIcon name="redo" />
+          </button>
+          <span className="bar-sep" />
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="美化导出"
+            title={beautify.enabled ? '关闭圆角阴影美化导出' : '开启汇报级美化导出（圆角+阴影+底衬）'}
+            aria-pressed={beautify.enabled}
+            onClick={() => {
+              setBeautify((prev) => {
+                const next = !prev.enabled
+                notify(next ? '已开启美化导出 · 圆角 + 柔和阴影' : '已关闭美化导出')
+                return { ...prev, enabled: next }
+              })
+            }}
+          >
+            <ToolIcon name="beautify" />
+          </button>
+          {stageMode === 'desktop' && (
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="滚动长截屏"
+              title="滚动长截屏"
+              onClick={() => void beginScrollCapture()}
+            >
+              <ToolIcon name="scroll" />
+            </button>
+          )}
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="历史记录"
+            title="截图历史"
+            aria-pressed={historyOpen}
+            onClick={() => setHistoryOpen((prev) => !prev)}
+          >
+            <ToolIcon name="history" />
           </button>
           <span className="bar-sep" />
           <button type="button" className="icon-btn" aria-label="识字" title="识字" onClick={() => void openSelectionInOcr('ocr')}><ToolIcon name="ocr" /></button>
           <button type="button" className="icon-btn" aria-label="翻译" title="翻译" onClick={() => void openSelectionInOcr('translate')}><ToolIcon name="translate" /></button>
           <button type="button" className="icon-btn" aria-label="贴图" title="贴图" onClick={() => void pinSelection()}><ToolIcon name="pin" /></button>
-          <button type="button" className="icon-btn" aria-label="保存" title="保存" onClick={() => void saveSelection()}><ToolIcon name="save" /></button>
-          <button type="button" className="icon-btn" aria-label="复制" title="复制" onClick={() => void copySelection()}><ToolIcon name="copy" /></button>
-          <button type="button" className="icon-btn" aria-label="取消" title="取消" onClick={() => void closeCapture()}><ToolIcon name="close" /></button>
+          <button type="button" className="icon-btn" aria-label="保存" title="保存 (Ctrl+S)" onClick={() => void saveSelection()}><ToolIcon name="save" /></button>
+          <button type="button" className="icon-btn" aria-label="复制" title="复制 (Enter / Ctrl+C)" onClick={() => void copySelection()}><ToolIcon name="copy" /></button>
+          <button type="button" className="icon-btn" aria-label="取消" title="取消 (Esc)" onClick={() => void closeCapture()}><ToolIcon name="close" /></button>
         </FloatingToolbar>
       )}
+
+      <HistoryDrawer
+        open={historyOpen}
+        onClose={() => setHistoryOpen(false)}
+        onNotify={notify}
+        onSelectFrame={(loaded: LoadedFrameResult, item: HistoryItem) => {
+          void loadStandaloneFrame(
+            loaded,
+            `已载入历史截图（${loaded.width} × ${loaded.height}）`,
+            `历史截图 · ${item.source}`,
+          )
+        }}
+      />
+
       {toast && <div className="toast glass">{toast}</div>}
       <span hidden>{revision}</span>
     </div>

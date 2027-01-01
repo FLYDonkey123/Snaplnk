@@ -48,7 +48,7 @@ export function AnnotationToolbarControls({
           type="button"
           className="icon-btn"
           aria-label={item.label}
-          title={item.label}
+          title={item.keyHint ? `${item.label} (${item.keyHint})` : item.label}
           aria-pressed={state.tool === item.id}
           onClick={() => onAction({ type: 'setTool', tool: item.id })}
         >
@@ -81,7 +81,7 @@ export function AnnotationToolbarControls({
         />
       </div>
 
-      <div className="widths" role="group" aria-label="线宽">
+      <div className="widths" role="group" aria-label="线宽" title="批注模式下滚轮可微调笔刷粗细">
         {ANNOTATION_WIDTHS.map((item) => (
           <button
             key={item.value}
@@ -95,6 +95,7 @@ export function AnnotationToolbarControls({
             <i style={{ width: Math.min(12, item.value + 1), height: Math.min(12, item.value + 1) }} />
           </button>
         ))}
+        <span className="width-readout">{state.strokeWidth}</span>
       </div>
 
       <span className="bar-sep" />

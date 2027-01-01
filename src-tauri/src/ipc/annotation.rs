@@ -414,28 +414,35 @@ pub async fn annotation_capture_with_ink(
     app: AppHandle,
     input: Option<InkInput>,
 ) -> Reply<InkResult> {
-    let pixels = grab_ink(&app)?;
-    let png = encode(&pixels, &FrameFormat::Png)?;
-    let bounds = pixels.bounds.clone();
-    let path = match input.unwrap_or_default().target {
-        Target::Frame => None,
-        Target::Clipboard => {
-            Native(app.clone()).write_image(pixels).map_err(failure)?;
-            None
+    blocking(move || {
+        let pixels = grab_ink(&app)?;
+        let png = encode(&pixels, &FrameFormat::Png)?;
+        let bounds = pixels.bounds.clone();
+        let target = input.unwrap_or_default().target;
+        let path = match target {
+            Target::Frame => None,
+            Target::Clipboard => {
+                Native(app.clone()).write_image(pixels).map_err(failure)?;
+                None
+            }
+            Target::File => Some(save_encoded(
+                &app,
+                &png,
+                FrameFormat::Png,
+                None,
+                "SnapInk_Ink",
+            )?),
+        };
+        if !matches!(target, Target::Frame) {
+            super::history::archive(&app, &bounds, &png, crate::history::Source::Ink);
         }
-        Target::File => Some(save_encoded(
-            &app,
-            &png,
-            FrameFormat::Png,
-            None,
-            "SnapInk_Ink",
-        )?),
-    };
-    let frame = app
-        .state::<FrameStore>()
-        .ink_png(bounds, png)
-        .map_err(failure)?;
-    Ok(InkResult { frame, path })
+        let frame = app
+            .state::<FrameStore>()
+            .ink_png(bounds, png)
+            .map_err(failure)?;
+        Ok(InkResult { frame, path })
+    })
+    .await
 }
 
 // Reuse the process-wide Tauri event loop from the desktop lifecycle test.

@@ -9,14 +9,22 @@ function Glyph({ children }: { children: ReactNode }) {
 }
 
 export function ToolIcon({ name }: { name: string }) {
+  if (name === 'select') return <Glyph><path d="M4 2.5 12 8.2 8.4 8.8 10.2 13 8.6 13.7 6.8 9.5 4 11.8z" /></Glyph>
   if (name === 'rect') return <Glyph><rect x="2.5" y="3.5" width="11" height="9" rx="1" /></Glyph>
   if (name === 'ellipse') return <Glyph><ellipse cx="8" cy="8" rx="5.5" ry="4" /></Glyph>
   if (name === 'line') return <Glyph><line x1="3" y1="13" x2="13" y2="3" /></Glyph>
   if (name === 'arrow') return <Glyph><line x1="3" y1="13" x2="12" y2="4" /><polyline points="7,4 12,4 12,9" /></Glyph>
   if (name === 'pen') return <Glyph><path d="M3 13c2-1 3-4 4-6s3-3 6-4" /><path d="M3 13c.4.8 1.2 1.2 2 .8" /></Glyph>
+  if (name === 'laser') return <Glyph><circle cx="11.2" cy="4.8" r="1.6" fill="currentColor" stroke="none" /><path d="M2.6 13.4 9.5 6.5" /><path d="M11.2 1.8v1.1M14.2 4.8h-1.1M13.3 2.7l-.8.8M13.3 6.9l-.8-.8M9.1 2.7l.8.8" /></Glyph>
   if (name === 'highlighter') return <Glyph><path d="M3 12.5 10 4.5l2 2-7 8z" fill="currentColor" stroke="none" opacity=".35" /><path d="M3 12.5 10 4.5l2 2-7 8z" /></Glyph>
   if (name === 'text') return <Glyph><path d="M4 3.5h8M8 3.5v9" /></Glyph>
   if (name === 'mosaic') return <Glyph><rect x="2.5" y="2.5" width="4.5" height="4.5" fill="currentColor" stroke="none" /><rect x="9" y="2.5" width="4.5" height="4.5" /><rect x="2.5" y="9" width="4.5" height="4.5" /><rect x="9" y="9" width="4.5" height="4.5" fill="currentColor" stroke="none" /></Glyph>
+  if (name === 'blur') return <Glyph><path d="M8 2.4C6 5.2 4.2 7.2 4.2 9.4a3.8 3.8 0 0 0 7.6 0c0-2.2-1.8-4.2-3.8-7z" /><circle cx="6.8" cy="10" r="0.8" fill="currentColor" stroke="none" opacity=".6" /><circle cx="9.2" cy="8.8" r="0.6" fill="currentColor" stroke="none" opacity=".45" /></Glyph>
+  if (name === 'spotlight') return <Glyph><rect x="2.2" y="3" width="11.6" height="10" rx="1.4" opacity=".45" /><circle cx="8" cy="8" r="2.8" fill="currentColor" fillOpacity=".2" /></Glyph>
+  if (name === 'beautify') return <Glyph><rect x="2.2" y="2.6" width="11.6" height="10.8" rx="2.4" /><rect x="4.5" y="4.8" width="7" height="6.4" rx="1.1" fill="currentColor" fillOpacity=".18" /></Glyph>
+  if (name === 'scroll') return <Glyph><rect x="3.2" y="2.2" width="9.6" height="11.6" rx="1.2" /><path d="M8 5v6M6.2 9.2 8 11l1.8-1.8" /></Glyph>
+  if (name === 'pause') return <Glyph><rect x="4.2" y="3.5" width="2.4" height="9" rx="0.6" fill="currentColor" stroke="none" /><rect x="9.4" y="3.5" width="2.4" height="9" rx="0.6" fill="currentColor" stroke="none" /></Glyph>
+  if (name === 'play') return <Glyph><polygon points="5,3.2 13,8 5,12.8" fill="currentColor" stroke="none" /></Glyph>
   if (name === 'step') return <Glyph><circle cx="8" cy="8" r="5.5" /><path d="M8 5.2v3.2l2 1.4" /></Glyph>
   if (name === 'eraser') return <Glyph><path d="M6 13h7" /><path d="m9.2 3.2 3.6 3.6-4.8 4.8H4.6L3 10.2z" /></Glyph>
   if (name === 'undo') return <Glyph><path d="M6 4H3v3" /><path d="M3.5 7A5 5 0 1 1 4 11" /></Glyph>

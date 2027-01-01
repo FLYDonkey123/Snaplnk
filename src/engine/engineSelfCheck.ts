@@ -1,20 +1,34 @@
 import type {
   BlockTranslationRequest,
   ConnectionProbe,
+  HistoryItem,
+  Target,
   TextTranslation,
 } from '../types/ipc'
+import { normalizeHistoryItem } from '../ipc/capture'
 import {
   AnnotationEngine,
   clampPoint,
   clampRectInside,
   clampToVisibleRect,
+  computeBeautifiedSize,
+  constrainPoint,
   createId,
+  DEFAULT_BEAUTIFY_OPTIONS,
   fitShape,
+  getShapeBounds,
   hitTest,
+  LASER_LIFETIME_MS,
+  LaserTrailManager,
   pickVisibleRect,
   resizeRect,
+  resizeShape,
+  resolveBeautifyExportRegion,
+  restyleShape,
   smoothPen,
   stepGlyph,
+  stepStrokeWidth,
+  translateShape,
   type Shape,
 } from './annotationEngine'
 import {
@@ -205,8 +219,13 @@ export function runEngineSelfCheck(): void {
   session = applyAnnotationAction(session, { type: 'toggleInkHidden' }, boardEngine).state
   assert(session.inkHidden === false, 'show ink restores visibility')
 
-  // Verify all 8 Phase 2 drawing tools switch cleanly
-  assert(ANNOTATION_DRAW_TOOLS.length === 8, 'all 8 annotation tools registered')
+  // Verify all 10 M2 annotation tools (including select & laser) switch cleanly
+  assert(ANNOTATION_DRAW_TOOLS.length === 10, 'all 10 M2 annotation tools registered')
+  assert(
+    ANNOTATION_DRAW_TOOLS.some((item) => item.id === 'laser') &&
+      ANNOTATION_DRAW_TOOLS.some((item) => item.id === 'select'),
+    'laser and select tools registered in annotation toolbar',
+  )
   for (const item of ANNOTATION_DRAW_TOOLS) {
     session = applyAnnotationAction(session, { type: 'setTool', tool: item.id }, boardEngine).state
     assert(session.tool === item.id, `switch tool ${item.id}`)
@@ -609,5 +628,289 @@ export function runEngineSelfCheck(): void {
   assert(
     afterStaleChunk.activeRequestId === null && afterStaleChunk.output === 'partial ',
     'cancelling stream on engine switch blocks stale chunks from overwriting output',
+  )
+
+  // v0.2.0 M2: Secondary vector editing (select / translate / resize / restyle / delete + undo)
+  const editEngine = new AnnotationEngine()
+  editEngine.bounds = { x: 0, y: 0, width: 600, height: 400 }
+  const rectId = 'm2-rect'
+  const lineId = 'm2-line'
+  const textId = 'm2-text'
+  assert(editEngine.add(rect(rectId, 40, 50, 120, 80)), 'm2 add rect')
+  assert(
+    editEngine.add({
+      id: lineId,
+      type: 'arrow',
+      x1: 200,
+      y1: 200,
+      x2: 320,
+      y2: 260,
+      style: { color: '#0078d4', width: 3 },
+    }),
+    'm2 add arrow',
+  )
+  assert(
+    editEngine.add({
+      id: textId,
+      type: 'text',
+      x: 100,
+      y: 280,
+      text: '瞬墨标注',
+      fontSize: 24,
+      style: { color: '#107c10', width: 4 },
+    }),
+    'm2 add text',
+  )
+
+  // Select via hitTest and translate inside bounds (clamping without deforming size)
+  const pickedRect = hitTest(editEngine.items, 100, 90)
+  assert(pickedRect?.id === rectId, 'm2 hitTest selects rect')
+  assert(
+    editEngine.update(rectId, (shape) => translateShape(shape, 1000, -100, editEngine.bounds)),
+    'm2 translate rect pushes undo',
+  )
+  const movedRect = editEngine.getById(rectId)
+  assert(
+    movedRect?.type === 'rect' && movedRect.x === 480 && movedRect.y === 0 && movedRect.w === 120 && movedRect.h === 80,
+    'm2 translate clamps to bounds while preserving exact size',
+  )
+
+  // Restyle color & width + undo restores previous color/position
+  assert(editEngine.updateStyle(rectId, { color: '#00b7c3', width: 8 }), 'm2 updateStyle changes color and width')
+  const styledRect = editEngine.getById(rectId)
+  assert(
+    styledRect?.type === 'rect' && styledRect.style.color === '#00b7c3' && styledRect.style.width === 8,
+    'm2 updated color and width applied',
+  )
+  assert(editEngine.undo(), 'm2 undo restyle')
+  const afterUndoStyle = editEngine.getById(rectId)
+  assert(
+    afterUndoStyle?.type === 'rect' && afterUndoStyle.style.color === '#e81123' && afterUndoStyle.style.width === 2,
+    'm2 undo restores original color and width',
+  )
+  assert(editEngine.undo(), 'm2 undo translate')
+  const afterUndoMove = editEngine.getById(rectId)
+  assert(
+    afterUndoMove?.type === 'rect' && afterUndoMove.x === 40 && afterUndoMove.y === 50,
+    'm2 undo restores original position',
+  )
+
+  // Resize rect and arrow endpoint with Shift constraint
+  const resizedRect = resizeShape(afterUndoMove!, 'se', 60, 20, editEngine.bounds, true)
+  assert(
+    resizedRect.type === 'rect' && Math.abs(resizedRect.w - resizedRect.h) < 1e-6,
+    'm2 constrained se resize keeps square aspect',
+  )
+  const arrowShape = editEngine.getById(lineId)!
+  const snappedArrow = resizeShape(arrowShape, 'end', 10, -52, editEngine.bounds, true)
+  assert(snappedArrow.type === 'arrow', 'm2 arrow endpoint resize returns arrow')
+  if (snappedArrow.type === 'arrow') {
+    const angleDeg = Math.abs((Math.atan2(snappedArrow.y2 - snappedArrow.y1, snappedArrow.x2 - snappedArrow.x1) * 180) / Math.PI)
+    assert(Math.abs(angleDeg % 45) < 1e-4, 'm2 Shift endpoint resize snaps arrow to 45deg increment')
+  }
+
+  // Restyle text fontSize and delete selected with undo recovery
+  const styledText = restyleShape(editEngine.getById(textId)!, { color: '#744da9', fontSize: 32 })
+  assert(
+    styledText.type === 'text' && styledText.fontSize === 32 && styledText.style.color === '#744da9',
+    'm2 restyleShape updates text color and fontSize',
+  )
+  const textBox = getShapeBounds(styledText)
+  assert(textBox.width >= 32 * 4 && textBox.height >= 32, 'm2 getShapeBounds accounts for CJK text width')
+
+  assert(editEngine.removeIds([rectId]) && editEngine.getById(rectId) === null, 'm2 delete selected removes shape')
+  assert(editEngine.undo() && editEngine.getById(rectId) !== null, 'm2 undo restores deleted shape')
+
+  // v0.2.0 M2: Shift constrained drawing (square / circle / 0-45-90deg snap)
+  const sqEnd = constrainPoint('rect', { x: 100, y: 100 }, { x: 180, y: 130 }, true)
+  assert(sqEnd.x === 180 && sqEnd.y === 180, 'm2 Shift rect forces exact square')
+  const negCircleEnd = constrainPoint('ellipse', { x: 100, y: 100 }, { x: 40, y: 80 }, true)
+  assert(negCircleEnd.x === 40 && negCircleEnd.y === 40, 'm2 Shift ellipse forces circle in negative quadrant')
+  const freeEnd = constrainPoint('rect', { x: 100, y: 100 }, { x: 180, y: 130 }, false)
+  assert(freeEnd.x === 180 && freeEnd.y === 130, 'm2 non-Shift leaves rect freeform')
+
+  const horizSnap = constrainPoint('line', { x: 0, y: 0 }, { x: 100, y: 12 }, true)
+  assert(Math.abs(horizSnap.y) < 1e-6 && horizSnap.x > 100, 'm2 Shift line snaps near-horizontal to 0deg')
+  const diagSnap = constrainPoint('arrow', { x: 0, y: 0 }, { x: 95, y: 105 }, true)
+  assert(Math.abs(diagSnap.x - diagSnap.y) < 1e-6, 'm2 Shift arrow snaps near-diagonal to 45deg')
+  const vertSnap = constrainPoint('line', { x: 0, y: 0 }, { x: 8, y: 90 }, true)
+  assert(Math.abs(vertSnap.x) < 1e-6 && vertSnap.y > 90, 'm2 Shift line snaps near-vertical to 90deg')
+
+  // v0.2.0 M2: Laser pointer trail decay & auto-expiry (0% idle CPU invariant)
+  const laser = new LaserTrailManager(LASER_LIFETIME_MS)
+  assert(laser.hasActive() === false, 'm2 laser starts idle')
+  const strokeId = laser.startStroke({ x: 10, y: 10 }, '#e81123', 5, 1000)
+  laser.appendPoint(strokeId, { x: 40, y: 25 }, 1100)
+  assert(laser.hasActive() === true && laser.getStrokes().length === 1, 'm2 laser activates on stroke')
+  const alphaStart = laser.pointAlpha({ x: 10, y: 10, time: 1000 }, 1000)
+  const alphaMid = laser.pointAlpha({ x: 10, y: 10, time: 1000 }, 1750)
+  const alphaExpired = laser.pointAlpha({ x: 10, y: 10, time: 1000 }, 2500)
+  assert(alphaStart === 1 && alphaMid > 0 && alphaMid < 1 && alphaExpired === 0, 'm2 laser alpha fades smoothly to 0')
+  assert(laser.prune(2200) === true, 'm2 laser remains active before lifetime expires')
+  assert(laser.prune(1100 + LASER_LIFETIME_MS + 10) === false && laser.hasActive() === false, 'm2 laser fully expires after lifetime')
+
+  // v0.2.0 M2: Beautify export dimension calculation
+  const rawSize = computeBeautifiedSize(400, 300, { ...DEFAULT_BEAUTIFY_OPTIONS, enabled: false })
+  assert(
+    rawSize.width === 400 && rawSize.height === 300 && rawSize.offsetX === 0 && rawSize.offsetY === 0 && rawSize.borderRadius === 0,
+    'm2 disabled beautify keeps exact dimensions',
+  )
+  const prettySize = computeBeautifiedSize(400, 300, { enabled: true, padding: 40, borderRadius: 12 })
+  assert(
+    prettySize.width === 480 && prettySize.height === 380 && prettySize.offsetX === 40 && prettySize.offsetY === 40 && prettySize.borderRadius === 12,
+    'm2 enabled beautify adds padding and preserves 12px border radius',
+  )
+  const tinyPretty = computeBeautifiedSize(16, 10, { enabled: true, padding: 20, borderRadius: 24 })
+  assert(
+    tinyPretty.width === 56 && tinyPretty.height === 50 && tinyPretty.borderRadius === 5,
+    'm2 beautify clamps borderRadius to half of shorter edge',
+  )
+  const roomExport = resolveBeautifyExportRegion(
+    { x: 100, y: 100, width: 400, height: 300 },
+    { x: 0, y: 0, width: 1920, height: 1080 },
+    { enabled: true, padding: 36, borderRadius: 12 },
+  )
+  assert(
+    roomExport.outputSize === null &&
+      roomExport.exportRegion.width === 472 &&
+      roomExport.exportRegion.height === 372 &&
+      roomExport.exportRegion.x === 64 &&
+      roomExport.exportRegion.y === 64,
+    'm2 beautify export expands selection region inside desktop bounds for 1:1 native clarity',
+  )
+  const fullExport = resolveBeautifyExportRegion(
+    { x: 0, y: 0, width: 800, height: 600 },
+    { x: 0, y: 0, width: 800, height: 600 },
+    { enabled: true, padding: 36, borderRadius: 12 },
+  )
+  assert(
+    fullExport.outputSize !== null &&
+      fullExport.exportRegion.width === fullExport.outputSize.width &&
+      fullExport.exportRegion.height === fullExport.outputSize.height &&
+      fullExport.exportRegion.width <= 800 &&
+      fullExport.exportRegion.height <= 600,
+    'm2 beautify export fits full-frame selections strictly inside backend frame bounds',
+  )
+
+  // v0.2.0 M2: Blur & Spotlight shape models
+  const fittedBlur = fitShape(
+    { id: 'b1', type: 'blur', x: 80, y: 60, w: -40, h: 30, radius: 2 },
+    { x: 0, y: 0, width: 200, height: 200 },
+  )
+  assert(
+    fittedBlur?.type === 'blur' && fittedBlur.x === 40 && fittedBlur.w === 40 && fittedBlur.h === 30 && fittedBlur.radius === 4,
+    'm2 blur normalizes negative span and clamps minimum radius',
+  )
+  const fittedSpot = fitShape(
+    { id: 'sp1', type: 'spotlight', x: 180, y: 180, w: 60, h: 60, opacity: 1.5 },
+    { x: 0, y: 0, width: 200, height: 200 },
+  )
+  assert(
+    fittedSpot?.type === 'spotlight' && fittedSpot.w === 20 && fittedSpot.h === 20 && fittedSpot.opacity === 0.9 && fittedSpot.cornerRadius === 8,
+    'm2 spotlight crops to bounds, clamps opacity, and defaults cornerRadius',
+  )
+  assert(hitTest([fittedBlur!, fittedSpot!], 50, 70)?.id === 'b1', 'm2 hitTest hits blur shape')
+  assert(hitTest([fittedBlur!, fittedSpot!], 190, 190)?.id === 'sp1', 'm2 hitTest hits spotlight shape')
+
+  // v0.2.0 M2: Annotation draw-mode 1~8 shortcuts & wheel width vs 100% passthrough isolation
+  const keyEngine = new AnnotationEngine()
+  keyEngine.bounds = { x: 0, y: 0, width: 1000, height: 800 }
+  keyEngine.add(rect('k-rect', 10, 10, 60, 40))
+  const passNum = handleAnnotationKey({ key: '3' }, 'passthrough', keyEngine, false, 'k-rect')
+  const passDel = handleAnnotationKey({ key: 'Delete' }, 'passthrough', keyEngine, false, 'k-rect')
+  assert(
+    passNum.handled === false && passDel.handled === false && keyEngine.items.length === 1,
+    'm2 passthrough mode ignores 1~8 and Delete keys 100%',
+  )
+  const drawLaserKey = handleAnnotationKey({ key: '3' }, 'draw', keyEngine, false)
+  assert(drawLaserKey.handled && drawLaserKey.kind === 'tool' && drawLaserKey.tool === 'laser', 'm2 draw mode key 3 switches to laser')
+  const drawSelectKey = handleAnnotationKey({ key: '1' }, 'draw', keyEngine, false)
+  assert(drawSelectKey.handled && drawSelectKey.kind === 'tool' && drawSelectKey.tool === 'select', 'm2 draw mode key 1 switches to select')
+  const drawDelKey = handleAnnotationKey({ key: 'Delete' }, 'draw', keyEngine, false, 'k-rect')
+  assert(drawDelKey.handled && drawDelKey.kind === 'deleteSelected' && drawDelKey.changed && keyEngine.items.length === 0, 'm2 draw mode Delete removes selected shape')
+  assert(stepStrokeWidth(4, -100) === 5 && stepStrokeWidth(1, 100) === 1 && stepStrokeWidth(24, -100) === 24, 'm2 wheel stroke width clamps cleanly')
+
+  // v0.2.0 M2 blind-review P1 fixes:
+  // 1) Laser post-expiry continuation (stationary > 1.5s then move restarts fresh stroke)
+  const laserCont = new LaserTrailManager(LASER_LIFETIME_MS)
+  const firstLaserId = laserCont.startStroke({ x: 20, y: 20 }, '#e81123', 5, 1000)
+  assert(laserCont.prune(1000 + LASER_LIFETIME_MS + 50) === false && !laserCont.hasActive(), 'm2 laser expires after stationary > 1.5s')
+  const restarted = laserCont.continueStroke(firstLaserId, { x: 80, y: 90 }, '#e81123', 5, 3000)
+  assert(
+    restarted.changed && restarted.strokeId !== firstLaserId && laserCont.hasActive() && laserCont.getStrokes().length === 1,
+    'm2 laser continueStroke recreates fresh stroke after expiry',
+  )
+  const continued = laserCont.continueStroke(restarted.strokeId, { x: 110, y: 120 }, '#e81123', 5, 3020)
+  assert(
+    continued.changed && continued.strokeId === restarted.strokeId && laserCont.getStrokes()[0]?.points.length === 2,
+    'm2 laser continueStroke appends to live restarted stroke',
+  )
+
+  // 2) Shift constraint preserves exact 1:1 square and 0/45/90deg ray under bounds clamping
+  const edgeBounds = { x: 0, y: 0, width: 100, height: 100 }
+  const edgeSquare = constrainPoint('rect', { x: 80, y: 20 }, { x: 160, y: 70 }, true, edgeBounds)
+  assert(
+    edgeSquare.x === 100 && edgeSquare.y === 40 && Math.abs((edgeSquare.x - 80) - (edgeSquare.y - 20)) < 1e-6,
+    'm2 Shift rect keeps exact 1:1 square when clamped at right edge',
+  )
+  const edgeCircle = constrainPoint('ellipse', { x: 15, y: 85 }, { x: -50, y: 120 }, true, edgeBounds)
+  assert(
+    edgeCircle.x === 0 && edgeCircle.y === 100 && Math.abs(Math.abs(edgeCircle.x - 15) - Math.abs(edgeCircle.y - 85)) < 1e-6,
+    'm2 Shift ellipse keeps exact 1:1 circle when clamped at left/bottom edge',
+  )
+  const edgeDiag = constrainPoint('line', { x: 80, y: 20 }, { x: 150, y: 90 }, true, edgeBounds)
+  assert(
+    Math.abs(edgeDiag.x - 100) < 1e-6 && Math.abs(edgeDiag.y - 40) < 1e-6,
+    'm2 Shift 45deg line clamps along exact 45deg ray at edge',
+  )
+  const edgeHoriz = constrainPoint('arrow', { x: 80, y: 20 }, { x: 150, y: 25 }, true, edgeBounds)
+  assert(
+    Math.abs(edgeHoriz.x - 100) < 1e-6 && Math.abs(edgeHoriz.y - 20) < 1e-6,
+    'm2 Shift 0deg arrow clamps along exact horizontal ray at edge',
+  )
+  const edgeResizedBox = resizeShape(rect('edge-r', 70, 20, 20, 20), 'se', 80, 40, edgeBounds, true)
+  assert(
+    edgeResizedBox.type === 'rect' && edgeResizedBox.w === 30 && edgeResizedBox.h === 30,
+    'm2 Shift corner resize stays exact 1:1 square when hitting edge',
+  )
+  const edgeResizedArrow = resizeShape(
+    { id: 'edge-a', type: 'arrow', x1: 80, y1: 20, x2: 90, y2: 30, style: { color: '#0078d4', width: 2 } },
+    'end',
+    80,
+    80,
+    edgeBounds,
+    true,
+  )
+  assert(
+    edgeResizedArrow.type === 'arrow' &&
+      Math.abs(edgeResizedArrow.x2 - 100) < 1e-6 &&
+      Math.abs(edgeResizedArrow.y2 - 40) < 1e-6,
+    'm2 Shift arrow endpoint resize stays on exact 45deg ray at edge',
+  )
+
+  // 3) Wire contract alignment: Target(id, zOrder, kind) & HistoryItem(createdAt: number, source: capture|scroll|pin|ink)
+  const targetFixture: Target = {
+    id: 'ctrl-1',
+    bounds: { x: 10, y: 20, width: 120, height: 36 },
+    title: '确定',
+    zOrder: 0,
+    kind: 'control',
+    isElement: true,
+  }
+  const histFixture: HistoryItem = normalizeHistoryItem({
+    id: 'h-uuid',
+    createdAt: 1735689600000,
+    width: 1280,
+    height: 720,
+    sizeBytes: 65536,
+    source: 'ink',
+  })
+  assert(
+    targetFixture.id === 'ctrl-1' &&
+      targetFixture.zOrder === 0 &&
+      targetFixture.kind === 'control' &&
+      typeof histFixture.createdAt === 'number' &&
+      histFixture.source === 'ink',
+    'm2 IPC Target and HistoryItem match backend wire contract',
   )
 }

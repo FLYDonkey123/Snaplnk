@@ -141,3 +141,12 @@
 
 .width-btn[aria-pressed="true"] { background: var(--accent-soft); }
 .width-btn[aria-pressed="true"] i { background: var(--accent); }
+
+.width-readout {
+  min-width: 18px;
+  text-align: center;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  user-select: none;
+}

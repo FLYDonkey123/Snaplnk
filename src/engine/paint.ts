@@ -1,4 +1,48 @@
-import { contrastColor, stepGlyph, type Shape } from './annotationEngine'
+import {
+  contrastColor,
+  getShapeBounds,
+  LASER_LIFETIME_MS,
+  stepGlyph,
+  type BlurShape,
+  type LaserStroke,
+  type Shape,
+  type SpotlightShape,
+} from './annotationEngine'
+
+export function traceRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radius: number,
+): void {
+  const r = Math.max(0, Math.min(radius, Math.abs(w) / 2, Math.abs(h) / 2))
+  ctx.moveTo(x + r, y)
+  ctx.lineTo(x + w - r, y)
+  if (r > 0) ctx.quadraticCurveTo(x + w, y, x + w, y + r)
+  ctx.lineTo(x + w, y + h - r)
+  if (r > 0) ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h)
+  ctx.lineTo(x + r, y + h)
+  if (r > 0) ctx.quadraticCurveTo(x, y + h, x, y + h - r)
+  ctx.lineTo(x, y + r)
+  if (r > 0) ctx.quadraticCurveTo(x, y, x + r, y)
+  ctx.closePath()
+}
+
+function sourceDimensions(base: CanvasImageSource): { width: number; height: number } {
+  if (typeof HTMLCanvasElement !== 'undefined' && base instanceof HTMLCanvasElement) {
+    return { width: base.width, height: base.height }
+  }
+  if (typeof HTMLImageElement !== 'undefined' && base instanceof HTMLImageElement) {
+    return { width: base.naturalWidth || base.width, height: base.naturalHeight || base.height }
+  }
+  if (typeof ImageBitmap !== 'undefined' && base instanceof ImageBitmap) {
+    return { width: base.width, height: base.height }
+  }
+  const maybe = base as { width?: number; height?: number }
+  return { width: Number(maybe.width) || 0, height: Number(maybe.height) || 0 }
+}
 
 function strokePolyline(ctx: CanvasRenderingContext2D, points: { x: number; y: number }[]): void {
   const first = points[0]
@@ -44,8 +88,87 @@ function drawMosaic(ctx: CanvasRenderingContext2D, shape: Extract<Shape, { type:
   ctx.restore()
 }
 
+function drawBlur(ctx: CanvasRenderingContext2D, shape: BlurShape, base: CanvasImageSource): void {
+  const radius = Math.max(4, Math.round(shape.radius))
+  const dims = sourceDimensions(base)
+  const pad = Math.ceil(radius * 2)
+
+  const sx = Math.max(0, Math.floor(shape.x - pad))
+  const sy = Math.max(0, Math.floor(shape.y - pad))
+  const right = dims.width > 0 ? Math.min(dims.width, Math.ceil(shape.x + shape.w + pad)) : Math.ceil(shape.x + shape.w + pad)
+  const bottom = dims.height > 0 ? Math.min(dims.height, Math.ceil(shape.y + shape.h + pad)) : Math.ceil(shape.y + shape.h + pad)
+  const sw = Math.max(1, right - sx)
+  const sh = Math.max(1, bottom - sy)
+
+  const off = document.createElement('canvas')
+  off.width = sw
+  off.height = sh
+  const offCtx = off.getContext('2d')
+  if (!offCtx) return
+
+  if (typeof (offCtx as { filter?: unknown }).filter === 'string') {
+    offCtx.filter = `blur(${radius}px)`
+    offCtx.drawImage(base, sx, sy, sw, sh, 0, 0, sw, sh)
+    offCtx.filter = 'none'
+  } else {
+    // Fallback smooth downscale/upscale blur when CanvasRenderingContext2D.filter is unavailable
+    const scale = Math.max(0.08, 1 / Math.max(2, radius * 0.6))
+    const small = document.createElement('canvas')
+    small.width = Math.max(1, Math.round(sw * scale))
+    small.height = Math.max(1, Math.round(sh * scale))
+    const sCtx = small.getContext('2d')
+    if (sCtx) {
+      sCtx.imageSmoothingEnabled = true
+      sCtx.drawImage(base, sx, sy, sw, sh, 0, 0, small.width, small.height)
+      offCtx.imageSmoothingEnabled = true
+      offCtx.drawImage(small, 0, 0, small.width, small.height, 0, 0, sw, sh)
+    }
+  }
+
+  ctx.save()
+  ctx.beginPath()
+  ctx.rect(shape.x, shape.y, shape.w, shape.h)
+  ctx.clip()
+  ctx.drawImage(off, sx, sy, sw, sh)
+  ctx.restore()
+}
+
+function drawSpotlights(ctx: CanvasRenderingContext2D, spotlights: readonly SpotlightShape[]): void {
+  if (spotlights.length === 0) return
+  const opacity = spotlights.reduce((acc, item) => Math.max(acc, item.opacity), 0.58)
+  ctx.save()
+  ctx.beginPath()
+  ctx.rect(-100_000, -100_000, 200_000, 200_000)
+  for (const spot of spotlights) {
+    traceRoundedRect(ctx, spot.x, spot.y, spot.w, spot.h, spot.cornerRadius ?? 8)
+  }
+  ctx.fillStyle = `rgba(0, 0, 0, ${opacity})`
+  ctx.fill('evenodd')
+
+  // Soft crisp highlight outline around each spotlight window
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)'
+  ctx.lineWidth = 1.5
+  for (const spot of spotlights) {
+    ctx.beginPath()
+    traceRoundedRect(ctx, spot.x, spot.y, spot.w, spot.h, spot.cornerRadius ?? 8)
+    ctx.stroke()
+  }
+  ctx.restore()
+}
+
 export function drawShapes(ctx: CanvasRenderingContext2D, shapes: readonly Shape[], base: CanvasImageSource | null): void {
+  const spotlights = shapes.filter((shape): shape is SpotlightShape => shape.type === 'spotlight')
+  let spotlightsDrawn = false
+
   for (const shape of shapes) {
+    if (shape.type === 'spotlight') {
+      if (!spotlightsDrawn) {
+        drawSpotlights(ctx, spotlights)
+        spotlightsDrawn = true
+      }
+      continue
+    }
+
     ctx.save()
     ctx.lineCap = 'round'
     ctx.lineJoin = 'round'
@@ -92,6 +215,8 @@ export function drawShapes(ctx: CanvasRenderingContext2D, shapes: readonly Shape
       })
     } else if (shape.type === 'mosaic') {
       if (base) drawMosaic(ctx, shape, base)
+    } else if (shape.type === 'blur') {
+      if (base) drawBlur(ctx, shape, base)
     } else if (shape.type === 'step') {
       ctx.beginPath()
       ctx.arc(shape.x, shape.y, 13, 0, Math.PI * 2)
@@ -102,6 +227,186 @@ export function drawShapes(ctx: CanvasRenderingContext2D, shapes: readonly Shape
       ctx.textAlign = 'center'
       ctx.textBaseline = 'middle'
       ctx.fillText(stepGlyph(shape.n), shape.x, shape.y + 0.5)
+    }
+    ctx.restore()
+  }
+}
+
+export interface SelectionHandlePoint {
+  id: 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w' | 'start' | 'end'
+  x: number
+  y: number
+  cursor: string
+}
+
+export function getSelectionHandles(shape: Shape): SelectionHandlePoint[] {
+  if (shape.type === 'line' || shape.type === 'arrow') {
+    return [
+      { id: 'start', x: shape.x1, y: shape.y1, cursor: 'grab' },
+      { id: 'end', x: shape.x2, y: shape.y2, cursor: 'grab' },
+    ]
+  }
+  if (shape.type === 'step') {
+    return []
+  }
+  const box = getShapeBounds(shape)
+  const cx = box.x + box.width / 2
+  const cy = box.y + box.height / 2
+  const right = box.x + box.width
+  const bottom = box.y + box.height
+  return [
+    { id: 'nw', x: box.x, y: box.y, cursor: 'nwse-resize' },
+    { id: 'n', x: cx, y: box.y, cursor: 'ns-resize' },
+    { id: 'ne', x: right, y: box.y, cursor: 'nesw-resize' },
+    { id: 'e', x: right, y: cy, cursor: 'ew-resize' },
+    { id: 'se', x: right, y: bottom, cursor: 'nwse-resize' },
+    { id: 's', x: cx, y: bottom, cursor: 'ns-resize' },
+    { id: 'sw', x: box.x, y: bottom, cursor: 'nesw-resize' },
+    { id: 'w', x: box.x, y: cy, cursor: 'ew-resize' },
+  ]
+}
+
+export function drawSelectionOverlay(
+  ctx: CanvasRenderingContext2D,
+  shape: Shape,
+  cssScale: number,
+): void {
+  const inv = 1 / Math.max(cssScale, 0.05)
+  const pad = 4 * inv
+  const box = getShapeBounds(shape)
+
+  ctx.save()
+  if (shape.type === 'line' || shape.type === 'arrow') {
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)'
+    ctx.lineWidth = 2 * inv
+    ctx.setLineDash([5 * inv, 4 * inv])
+    ctx.beginPath()
+    ctx.moveTo(shape.x1, shape.y1)
+    ctx.lineTo(shape.x2, shape.y2)
+    ctx.stroke()
+
+    ctx.strokeStyle = '#0078d4'
+    ctx.lineWidth = 1.25 * inv
+    ctx.beginPath()
+    ctx.moveTo(shape.x1, shape.y1)
+    ctx.lineTo(shape.x2, shape.y2)
+    ctx.stroke()
+  } else {
+    const rx = box.x - pad
+    const ry = box.y - pad
+    const rw = box.width + pad * 2
+    const rh = box.height + pad * 2
+
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.88)'
+    ctx.lineWidth = 2.4 * inv
+    ctx.setLineDash([6 * inv, 4 * inv])
+    ctx.strokeRect(rx, ry, rw, rh)
+
+    ctx.strokeStyle = '#0078d4'
+    ctx.lineWidth = 1.4 * inv
+    ctx.strokeRect(rx, ry, rw, rh)
+  }
+
+  ctx.setLineDash([])
+  const handles = getSelectionHandles(shape)
+  const handleSize = 8 * inv
+  for (const h of handles) {
+    ctx.fillStyle = '#ffffff'
+    ctx.strokeStyle = '#0078d4'
+    ctx.lineWidth = 1.6 * inv
+    if (h.id === 'start' || h.id === 'end') {
+      ctx.beginPath()
+      ctx.arc(h.x, h.y, handleSize * 0.58, 0, Math.PI * 2)
+      ctx.fill()
+      ctx.stroke()
+    } else {
+      ctx.fillRect(h.x - handleSize / 2, h.y - handleSize / 2, handleSize, handleSize)
+      ctx.strokeRect(h.x - handleSize / 2, h.y - handleSize / 2, handleSize, handleSize)
+    }
+  }
+  ctx.restore()
+}
+
+export function drawLaserTrails(
+  ctx: CanvasRenderingContext2D,
+  strokes: readonly LaserStroke[],
+  now: number,
+  lifetimeMs = LASER_LIFETIME_MS,
+): void {
+  if (strokes.length === 0) return
+  for (const stroke of strokes) {
+    const pts = stroke.points
+    if (pts.length === 0) continue
+
+    ctx.save()
+    ctx.lineCap = 'round'
+    ctx.lineJoin = 'round'
+
+    if (pts.length === 1) {
+      const p = pts[0]!
+      const linear = Math.max(0, Math.min(1, 1 - (now - p.time) / lifetimeMs))
+      const alpha = linear * linear
+      if (alpha > 0.01) {
+        ctx.globalAlpha = alpha * 0.5
+        ctx.shadowColor = stroke.color
+        ctx.shadowBlur = 16
+        ctx.fillStyle = stroke.color
+        ctx.beginPath()
+        ctx.arc(p.x, p.y, Math.max(4, stroke.width * 1.4), 0, Math.PI * 2)
+        ctx.fill()
+
+        ctx.globalAlpha = alpha * 0.95
+        ctx.fillStyle = '#ffffff'
+        ctx.beginPath()
+        ctx.arc(p.x, p.y, Math.max(2, stroke.width * 0.6), 0, Math.PI * 2)
+        ctx.fill()
+      }
+      ctx.restore()
+      continue
+    }
+
+    for (let i = 1; i < pts.length; i += 1) {
+      const prev = pts[i - 1]!
+      const curr = pts[i]!
+      const age = now - curr.time
+      const linear = Math.max(0, Math.min(1, 1 - age / lifetimeMs))
+      const alpha = linear * linear
+      if (alpha <= 0.01) continue
+
+      // Outer glowing aura
+      ctx.globalAlpha = alpha * 0.45
+      ctx.strokeStyle = stroke.color
+      ctx.shadowColor = stroke.color
+      ctx.shadowBlur = 14
+      ctx.lineWidth = Math.max(6, stroke.width * 2.2) * (0.45 + 0.55 * linear)
+      ctx.beginPath()
+      ctx.moveTo(prev.x, prev.y)
+      ctx.lineTo(curr.x, curr.y)
+      ctx.stroke()
+
+      // Inner bright core
+      ctx.globalAlpha = alpha * 0.92
+      ctx.strokeStyle = '#ffffff'
+      ctx.shadowColor = stroke.color
+      ctx.shadowBlur = 6
+      ctx.lineWidth = Math.max(2, stroke.width * 0.72) * (0.4 + 0.6 * linear)
+      ctx.beginPath()
+      ctx.moveTo(prev.x, prev.y)
+      ctx.lineTo(curr.x, curr.y)
+      ctx.stroke()
+    }
+
+    // Glowing tip dot on newest point
+    const tip = pts[pts.length - 1]!
+    const tipLinear = Math.max(0, Math.min(1, 1 - (now - tip.time) / lifetimeMs))
+    if (tipLinear > 0.15) {
+      ctx.globalAlpha = tipLinear * 0.95
+      ctx.shadowColor = stroke.color
+      ctx.shadowBlur = 18
+      ctx.fillStyle = '#ffffff'
+      ctx.beginPath()
+      ctx.arc(tip.x, tip.y, Math.max(3, stroke.width * 0.85), 0, Math.PI * 2)
+      ctx.fill()
     }
     ctx.restore()
   }

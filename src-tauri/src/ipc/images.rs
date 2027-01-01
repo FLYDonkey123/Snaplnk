@@ -1,6 +1,7 @@
 use super::{internal, types::*};
 use crate::{
     frames::FrameStore,
+    history::Source,
     platform::{byte_len, Pixels},
 };
 use image::{
@@ -19,6 +20,31 @@ use tauri::{AppHandle, Manager};
 use time::OffsetDateTime;
 
 pub type Reply<T> = Result<T, IpcError>;
+pub async fn blocking<T: Send + 'static>(
+    task: impl FnOnce() -> Reply<T> + Send + 'static,
+) -> Reply<T> {
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(failure)?
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameSize {
+    frame_id: String,
+    width: u32,
+    height: u32,
+}
+
+impl From<Frame> for FrameSize {
+    fn from(frame: Frame) -> Self {
+        Self {
+            frame_id: frame.frame_id,
+            width: frame.bounds.width,
+            height: frame.bounds.height,
+        }
+    }
+}
 pub fn invalid(message: &str) -> IpcError {
     IpcError {
         code: ErrorCode::InvalidInput,
@@ -75,31 +101,53 @@ fn absolute(frame: &Rect, r: &Rect) -> Reply<Rect> {
     })
 }
 
-fn decode(data: &[u8], bounds: &Rect) -> Reply<image::RgbaImage> {
-    byte_len(bounds).map_err(|e| invalid(&e))?;
+fn decode(data: &[u8], bounds: &mut Rect, allow_padding: bool) -> Reply<image::RgbaImage> {
     if data.len() > 128 * 1024 * 1024 {
         return Err(invalid("PNG too large"));
     }
     let decoder = PngDecoder::new(Cursor::new(data)).map_err(|_| invalid("invalid PNG"))?;
-    if decoder.dimensions() != (bounds.width, bounds.height) {
-        return Err(invalid("PNG dimensions do not match selection"));
+    let (width, height) = decoder.dimensions();
+    if (width, height) != (bounds.width, bounds.height) {
+        // The capture editor can export a uniform decorative border. Validate
+        // the source crop separately, then archive the actual PNG dimensions.
+        let extra = width
+            .checked_sub(bounds.width)
+            .filter(|&extra| {
+                allow_padding && extra % 2 == 0 && height.checked_sub(bounds.height) == Some(extra)
+            })
+            .ok_or_else(|| invalid("PNG dimensions do not match selection"))?;
+        bounds.x = bounds
+            .x
+            .checked_sub_unsigned(extra / 2)
+            .ok_or_else(|| invalid("invalid x"))?;
+        bounds.y = bounds
+            .y
+            .checked_sub_unsigned(extra / 2)
+            .ok_or_else(|| invalid("invalid y"))?;
+        bounds.width = width;
+        bounds.height = height;
     }
+    byte_len(bounds).map_err(|e| invalid(&e))?;
     Ok(image::DynamicImage::from_decoder(decoder)
         .map_err(|_| invalid("cannot decode PNG"))?
         .into_rgba8())
 }
 
 pub fn selected(store: &FrameStore, input: Selection, png: Option<Vec<u8>>) -> Reply<Pixels> {
-    let (frame, data) = store.get(&input.frame_id).ok_or_else(missing)?;
+    let (mut frame, data) = store.get(&input.frame_id).ok_or_else(missing)?;
     let r = input.region;
-    let bounds = absolute(&frame.bounds, &r)?;
+    let mut bounds = absolute(&frame.bounds, &r)?;
     let rgba = if let Some(png) = png {
-        decode(&png, &bounds)?.into_raw()
+        decode(&png, &mut bounds, true)?.into_raw()
     } else {
-        let source = decode(&data, &frame.bounds)?;
-        image::imageops::crop_imm(&source, r.x as u32, r.y as u32, r.width, r.height)
-            .to_image()
-            .into_raw()
+        let source = decode(&data, &mut frame.bounds, false)?;
+        if bounds == frame.bounds {
+            source.into_raw()
+        } else {
+            image::imageops::crop_imm(&source, r.x as u32, r.y as u32, r.width, r.height)
+                .to_image()
+                .into_raw()
+        }
     };
     Ok(Pixels { bounds, rgba })
 }
@@ -132,13 +180,23 @@ pub fn persist(
     ink: bool,
 ) -> Reply<String> {
     let data = encode(&pixels, &format)?;
-    save_encoded(
+    let png = format == FrameFormat::Png;
+    let path = save_encoded(
         app,
         &data,
         format,
         path,
         if ink { "SnapInk_Ink" } else { "SnapInk" },
-    )
+    )?;
+    if png {
+        super::history::archive(
+            app,
+            &pixels.bounds,
+            &data,
+            if ink { Source::Ink } else { Source::Capture },
+        );
+    }
+    Ok(path)
 }
 
 pub fn save_encoded(
@@ -215,6 +273,54 @@ pub fn save_encoded(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn padded_editor_exports_preserve_physical_origin_and_validate_dimensions() {
+        let store = FrameStore::default();
+        let source = Rect {
+            x: -10,
+            y: 9,
+            width: 8,
+            height: 6,
+        };
+        let frame = store
+            .live_png(source.clone(), b"\x89PNG\r\n\x1a\n".to_vec())
+            .unwrap();
+        let selection = Selection {
+            frame_id: frame.frame_id,
+            region: Rect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 6,
+            },
+        };
+        for (width, height) in [(12, 10), (11, 9), (12, 12), (6, 4)] {
+            let pixels = Pixels {
+                bounds: Rect {
+                    width,
+                    height,
+                    ..source.clone()
+                },
+                rgba: vec![255; (width * height * 4) as usize],
+            };
+            let png = encode(&pixels, &FrameFormat::Png).ok().unwrap();
+            let result = selected(&store, selection.clone(), Some(png));
+            if (width, height) == (12, 10) {
+                let output = result.ok().unwrap();
+                assert_eq!(
+                    (
+                        output.bounds.x,
+                        output.bounds.y,
+                        output.bounds.width,
+                        output.bounds.height
+                    ),
+                    (-12, 7, 12, 10)
+                );
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
     #[test]
     fn selected_png_is_independent_and_positioned_in_physical_space() {
         let store = FrameStore::default();

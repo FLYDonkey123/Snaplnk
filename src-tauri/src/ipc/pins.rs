@@ -219,14 +219,20 @@ pub async fn pin_create(
     input: Selected,
     png_bytes: Option<Vec<u8>>,
 ) -> Reply<PinRef> {
-    let pixels = selected(
-        &app.state::<FrameStore>(),
-        input.selection,
-        input.png_bytes.or(png_bytes),
-    )?;
-    let state = app.state::<Pins>();
-    let mut pins = state.0.lock().map_err(|_| busy())?;
-    create(&app, &mut pins, pixels)
+    blocking(move || {
+        let pixels = selected(
+            &app.state::<FrameStore>(),
+            input.selection,
+            input.png_bytes.or(png_bytes),
+        )?;
+        let state = app.state::<Pins>();
+        let mut pins = state.0.lock().map_err(|_| busy())?;
+        let pin = create(&app, &mut pins, pixels)?;
+        drop(pins);
+        super::history::archive_frame(&app, &pin.pin_id, crate::history::Source::Pin);
+        Ok(pin)
+    })
+    .await
 }
 #[tauri::command]
 pub async fn pin_set_opacity(app: AppHandle, input: Opacity) -> Reply<()> {

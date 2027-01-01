@@ -2,8 +2,9 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'reac
 import { AnnotationToolbarControls } from '../components/AnnotationToolbarControls'
 import { FloatingToolbar } from '../components/FloatingToolbar'
 import { VectorCanvas } from '../components/VectorCanvas'
-import { AnnotationEngine } from '../engine/annotationEngine'
+import { AnnotationEngine, stepStrokeWidth, type Shape } from '../engine/annotationEngine'
 import {
+  ANNOTATION_DRAW_TOOLS,
   applyAnnotationAction,
   applyAnnotationStatePatch,
   DEFAULT_ANNOTATION_STATE,
@@ -40,11 +41,14 @@ export function AnnotationView() {
 
   const [viewport, setViewport] = useState(viewportSize)
   const [state, setState] = useState<AnnotationState>(() => ({ ...DEFAULT_ANNOTATION_STATE }))
+  const [selectedShapeId, setSelectedShapeId] = useState<string | null>(null)
   const [toast, setToast] = useState<string | null>(null)
   const [capturing, setCapturing] = useState(false)
 
   const stateRef = useRef(state)
   stateRef.current = state
+  const selectedShapeIdRef = useRef(selectedShapeId)
+  selectedShapeIdRef.current = selectedShapeId
   const toastTimerRef = useRef<number | null>(null)
 
   function notify(message: string) {
@@ -103,6 +107,19 @@ export function AnnotationView() {
     }
     if (action.type === 'setMode' && action.mode === 'passthrough') {
       if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+      setSelectedShapeId(null)
+    }
+    if (action.type === 'setTool' && action.tool !== 'select') {
+      setSelectedShapeId(null)
+    }
+    if (action.type === 'clear') {
+      setSelectedShapeId(null)
+    }
+    if (action.type === 'setColor' && selectedShapeIdRef.current) {
+      engine.updateStyle(selectedShapeIdRef.current, { color: action.color })
+    }
+    if (action.type === 'setStrokeWidth' && selectedShapeIdRef.current) {
+      engine.updateStyle(selectedShapeIdRef.current, { width: action.strokeWidth })
     }
     const { state: next, toast: nextToast } = applyAnnotationAction(
       stateRef.current,
@@ -112,6 +129,16 @@ export function AnnotationView() {
     )
     commitState(next, true)
     if (nextToast) notify(nextToast)
+  }
+
+  function handleSelectShape(shape: Shape | null) {
+    setSelectedShapeId(shape?.id ?? null)
+    if (!shape || !('style' in shape)) return
+    const next = withEngineSnapshot(
+      { ...stateRef.current, color: shape.style.color, strokeWidth: shape.style.width },
+      engine,
+    )
+    commitState(next, true)
   }
 
   useEffect(() => {
@@ -130,18 +157,20 @@ export function AnnotationView() {
     const unsubscribe = subscribeAnnotationBus({
       onMode: (mode) => {
         if (!alive) return
-        if (mode === 'passthrough' && document.activeElement instanceof HTMLElement) {
-          document.activeElement.blur()
+        if (mode === 'passthrough') {
+          if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+          setSelectedShapeId(null)
         }
         const next = withEngineSnapshot({ ...stateRef.current, mode }, engine)
         commitState(next, false)
-        notify(mode === 'draw' ? '批注模式 · Esc 清屏 / Ctrl+Z 撤销' : '穿透模式 · 鼠标穿透桌面')
+        notify(mode === 'draw' ? '批注模式 · 1~8 切工具 / Esc 清屏 / Ctrl+Z 撤销' : '穿透模式 · 鼠标穿透桌面')
       },
       onState: (patch) => {
         if (!alive) return
         const prev = stateRef.current
         if (patch.active === false && prev.active) {
           engine.reset()
+          setSelectedShapeId(null)
         }
         const merged = withEngineSnapshot(applyAnnotationStatePatch(prev, patch), engine)
         commitState(merged, false)
@@ -171,25 +200,70 @@ export function AnnotationView() {
     }
   }, [engine])
 
-  // Hard rule: only listen for keyboard shortcuts in draw mode.
-  // In passthrough mode, never intercept Esc or Ctrl+Z.
+  // Hard rule: ONLY listen for keyboard shortcuts and wheel brush sizing in draw mode.
+  // In passthrough mode, NEVER intercept any key or wheel event (100% passthrough).
   useEffect(() => {
     if (state.mode !== 'draw') return
     const onKeyDown = (event: KeyboardEvent) => {
       const typing =
         document.activeElement instanceof HTMLTextAreaElement ||
         document.activeElement instanceof HTMLInputElement
-      const result = handleAnnotationKey(event, stateRef.current.mode, engine, typing)
+      const result = handleAnnotationKey(
+        event,
+        stateRef.current.mode,
+        engine,
+        typing,
+        selectedShapeIdRef.current,
+      )
       if (!result.handled) return
       event.preventDefault()
+
+      if (result.kind === 'tool' && result.tool) {
+        if (result.tool !== 'select') setSelectedShapeId(null)
+        const next = withEngineSnapshot({ ...stateRef.current, tool: result.tool }, engine)
+        commitState(next, true)
+        const meta = ANNOTATION_DRAW_TOOLS.find((item) => item.id === result.tool)
+        if (meta) notify(`已切换：${meta.label}`)
+        return
+      }
+
+      if (result.kind === 'deleteSelected') {
+        setSelectedShapeId(null)
+        const synced = withEngineSnapshot(stateRef.current, engine)
+        commitState(synced, true)
+        if (result.changed) notify('已删除选中图元 · Ctrl+Z 可撤销')
+        return
+      }
+
       const synced = withEngineSnapshot(stateRef.current, engine)
       commitState(synced, true)
       if (result.kind === 'clear') {
+        setSelectedShapeId(null)
         notify(result.changed ? '已清屏 · Ctrl+Z 可撤销' : '画布已为空')
       }
     }
+
+    const onWheel = (event: WheelEvent) => {
+      const target = event.target instanceof Element ? event.target : null
+      if (target?.closest('.float-bar, .vector-text')) return
+      event.preventDefault()
+      const prevWidth = stateRef.current.strokeWidth
+      const nextWidth = stepStrokeWidth(prevWidth, event.deltaY, 1, 24)
+      if (nextWidth === prevWidth) return
+      if (selectedShapeIdRef.current) {
+        engine.updateStyle(selectedShapeIdRef.current, { width: nextWidth })
+      }
+      const next = withEngineSnapshot({ ...stateRef.current, strokeWidth: nextWidth }, engine)
+      commitState(next, true)
+      notify(`笔刷粗细 ${nextWidth}px`)
+    }
+
     window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
+    window.addEventListener('wheel', onWheel, { passive: false })
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('wheel', onWheel)
+    }
   }, [state.mode, engine])
 
   async function handlePreviewToggleMode() {
@@ -244,9 +318,11 @@ export function AnnotationView() {
         {previewMode && (
           <div className="annotation-preview-bg" aria-hidden="true">
             <div className="annotation-preview-card glass">
-              <small>瞬墨 · SnapInk 实时批注预览</small>
+              <small>瞬墨 · SnapInk 实时批注 Pro 预览</small>
               <h2>Epic Pen 桌面批注画板</h2>
-              <p>当前模式：{isPassthrough ? '穿透模式（忽略 Esc，点击穿透）' : '批注模式（Esc 一键清屏，Ctrl+Z 恢复）'} · 背景：{SURFACE_LABELS[state.surface]}</p>
+              <p>
+                当前模式：{isPassthrough ? '穿透模式（100% 穿透，不拦截按键）' : '批注模式（1~8 盲切工具 · Shift 正形 · 滚轮调粗细 · Esc 清屏）'} · 背景：{SURFACE_LABELS[state.surface]}
+              </p>
             </div>
           </div>
         )}
@@ -261,6 +337,8 @@ export function AnnotationView() {
             strokeWidth={state.strokeWidth}
             region={region}
             base={null}
+            selectedId={selectedShapeId}
+            onSelectShape={handleSelectShape}
           />
         </div>
 

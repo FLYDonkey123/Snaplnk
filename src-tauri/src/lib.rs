@@ -1,6 +1,8 @@
 pub mod frames;
+mod history;
 pub mod ipc;
 pub mod platform;
+mod scroll_capture;
 mod translators;
 mod windows;
 
@@ -41,6 +43,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(dir) = app.path().app_log_dir() {
         install_panic_log(dir);
     }
+    app.manage(history::History::new(
+        app.path().app_local_data_dir()?.join("history"),
+    ));
     let history = tauri::menu::Submenu::with_id(app, "pin-history-menu", "贴图历史", true)?;
     let menu = MenuBuilder::new(app)
         .text("capture", "截屏")
@@ -78,12 +83,14 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let models = app.state::<std::sync::Arc<ocr::Models>>();
     let weak = std::sync::Arc::downgrade(&models);
     let frames = app.state::<frames::FrameStore>().inner().clone();
+    let scroll = app.state::<ipc::scroll::Sessions>().inner().clone();
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             let Some(models) = weak.upgrade() else { break };
             models.release_idle();
             frames.release_idle(std::time::Instant::now());
+            scroll.release_idle(std::time::Instant::now());
         }
     });
     Ok(())
@@ -103,6 +110,7 @@ pub fn run() {
         .manage(ipc::ocr::Current::default())
         .manage(ipc::translate::Streams::default())
         .manage(ipc::capture::Capture::default())
+        .manage(ipc::scroll::Sessions::default())
         .manage(ipc::annotation::Controller::default())
         .manage(ipc::pins::Pins::default())
         .register_uri_scheme_protocol("snapink", |ctx, req| {
@@ -127,9 +135,18 @@ pub fn run() {
             ipc::annotation::annotation_capture_with_ink,
             ipc::capture::capture_start,
             ipc::capture::capture_detect_windows,
+            ipc::capture::capture_detect_control_at,
             ipc::capture::capture_save_clipboard,
             ipc::capture::capture_save_file,
             ipc::capture::capture_close,
+            ipc::history::history_list,
+            ipc::history::history_load_frame,
+            ipc::history::history_delete,
+            ipc::history::history_clear,
+            ipc::scroll::scroll_capture_start,
+            ipc::scroll::scroll_capture_step,
+            ipc::scroll::scroll_capture_finish,
+            ipc::scroll::scroll_capture_cancel,
             ipc::pins::pin_create,
             ipc::pins::pin_set_opacity,
             ipc::pins::pin_set_click_through,

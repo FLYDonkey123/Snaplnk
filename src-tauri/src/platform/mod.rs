@@ -1,9 +1,9 @@
 use crate::ipc::types::{Monitor, Rect, Target};
 use tauri::WebviewWindow;
 
-#[cfg(windows)]
+#[cfg(target_os = "windows")]
 mod windows;
-#[cfg(windows)]
+#[cfg(target_os = "windows")]
 pub use windows::Native;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -51,6 +51,9 @@ pub trait ScreenCapturer {
     fn capture_monitor(&self, _id: &str) -> Result<Pixels> {
         Err("monitor capture unsupported".into())
     }
+    fn capture_scroll(&self, _bounds: &Rect, _wheel_delta: Option<i32>) -> Result<Pixels> {
+        Err("scroll capture unsupported".into())
+    }
     fn desktop_bounds(&self) -> Result<Rect> {
         let monitors = self.monitors()?;
         let mut iter = monitors.iter().map(|m| &m.bounds);
@@ -82,8 +85,8 @@ pub trait WindowDetector {
     fn visible_windows(&self) -> Result<Vec<Target>> {
         Err("window detection unsupported".into())
     }
-    fn elements(&self, _x: i32, _y: i32) -> Result<Vec<Target>> {
-        Err("UI element detection unsupported".into())
+    fn detect_control_at(&self, _x: i32, _y: i32) -> Option<Target> {
+        None
     }
 }
 

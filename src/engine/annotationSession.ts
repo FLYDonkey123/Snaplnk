@@ -4,7 +4,9 @@ import type { AnnotationMode } from '../types/ipc'
 export type AnnotationBoardSurface = 'transparent' | 'whiteboard' | 'blackboard'
 
 export type AnnotationDrawTool =
+  | 'select'
   | 'pen'
+  | 'laser'
   | 'highlighter'
   | 'rect'
   | 'ellipse'
@@ -49,16 +51,26 @@ export interface AnnotationKeyEventLike {
   key: string
   ctrlKey?: boolean
   metaKey?: boolean
+  altKey?: boolean
   shiftKey?: boolean
 }
 
-export const ANNOTATION_DRAW_TOOLS: { id: AnnotationDrawTool; label: string }[] = [
-  { id: 'pen', label: '画笔' },
-  { id: 'highlighter', label: '荧光笔' },
-  { id: 'rect', label: '矩形' },
-  { id: 'ellipse', label: '圆形' },
-  { id: 'line', label: '直线' },
-  { id: 'arrow', label: '箭头' },
+export interface AnnotationKeyResult {
+  handled: boolean
+  kind: 'clear' | 'undo' | 'redo' | 'tool' | 'deleteSelected' | null
+  changed: boolean
+  tool?: AnnotationDrawTool
+}
+
+export const ANNOTATION_DRAW_TOOLS: { id: AnnotationDrawTool; label: string; keyHint?: string }[] = [
+  { id: 'select', label: '选择编辑', keyHint: '1' },
+  { id: 'pen', label: '画笔', keyHint: '2' },
+  { id: 'laser', label: '激光笔', keyHint: '3' },
+  { id: 'highlighter', label: '荧光笔', keyHint: '4' },
+  { id: 'rect', label: '矩形', keyHint: '5' },
+  { id: 'ellipse', label: '圆形', keyHint: '6' },
+  { id: 'line', label: '直线', keyHint: '7' },
+  { id: 'arrow', label: '箭头', keyHint: '8' },
   { id: 'text', label: '文字' },
   { id: 'eraser', label: '橡皮擦' },
 ]
@@ -163,7 +175,7 @@ export function applyAnnotationAction(
     case 'setMode':
       return {
         state: withEngineSnapshot({ ...state, mode: action.mode }, engine),
-        toast: action.mode === 'draw' ? '批注模式 · Esc 清屏 / Ctrl+Z 撤销' : '穿透模式 · 鼠标穿透桌面',
+        toast: action.mode === 'draw' ? '批注模式 · 1~8 切工具 / Esc 清屏 / Ctrl+Z 撤销' : '穿透模式 · 鼠标穿透桌面',
       }
     case 'setTool':
       return { state: withEngineSnapshot({ ...state, tool: action.tool }, engine), toast: null }
@@ -223,21 +235,37 @@ export function isTargetWindowEvent(eventTargetLabel: string | null | undefined,
 
 /**
  * Keyboard handler strictly scoped to draw mode.
- * In passthrough mode, all keys (including Esc and Ctrl+Z) are ignored to prevent mis-triggering.
+ * In passthrough mode, ALL keys (1~8, Delete, Esc, Ctrl+Z, etc.) are ignored 100%.
  */
 export function handleAnnotationKey(
   event: AnnotationKeyEventLike,
   mode: AnnotationMode,
   engine: AnnotationEngine,
   typing = false,
-): { handled: boolean; kind: 'clear' | 'undo' | 'redo' | null; changed: boolean } {
+  selectedId: string | null = null,
+): AnnotationKeyResult {
   if (mode !== 'draw' || typing) {
     return { handled: false, kind: null, changed: false }
   }
+  const meta = Boolean(event.ctrlKey || event.metaKey)
+  const alt = Boolean(event.altKey)
+
   if (event.key === 'Escape') {
     return { handled: true, kind: 'clear', changed: engine.clearAll() }
   }
-  const meta = Boolean(event.ctrlKey || event.metaKey)
+
+  if (!meta && !alt && (event.key === 'Delete' || event.key === 'Backspace') && selectedId) {
+    return { handled: true, kind: 'deleteSelected', changed: engine.removeIds([selectedId]) }
+  }
+
+  if (!meta && !alt && event.key >= '1' && event.key <= '8') {
+    const idx = Number(event.key) - 1
+    const picked = ANNOTATION_DRAW_TOOLS[idx]
+    if (picked) {
+      return { handled: true, kind: 'tool', changed: true, tool: picked.id }
+    }
+  }
+
   if (!meta) return { handled: false, kind: null, changed: false }
   const lower = event.key.toLowerCase()
   if (lower === 'z' && !event.shiftKey) {

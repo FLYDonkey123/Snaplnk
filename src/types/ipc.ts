@@ -30,10 +30,65 @@ export interface Frame {
   format: FrameFormat
 }
 
+export type TargetKind = "window" | "control"
+export type HistorySource = "capture" | "scroll" | "pin" | "ink"
+
 export interface Target {
+  id: string
   bounds: Rect
   title: string
+  zOrder: number
+  kind: TargetKind
   isElement: boolean
+}
+
+export interface ControlProbe {
+  x: number
+  y: number
+}
+
+export interface HistoryItem {
+  id: string
+  createdAt: number
+  width: number
+  height: number
+  sizeBytes: number
+  source: HistorySource
+}
+
+export interface HistoryIdInput {
+  id: string
+}
+
+export interface LoadedFrameResult {
+  frameId: string
+  width: number
+  height: number
+}
+
+export interface ScrollCaptureStartInput {
+  rect: Rect
+}
+
+export interface ScrollCaptureSession {
+  sessionId: string
+}
+
+export interface ScrollCaptureStepInput {
+  sessionId: string
+  wheelDelta?: number
+}
+
+export interface ScrollCaptureStepResult {
+  sessionId: string
+  framesCount: number
+  totalHeight: number
+  finished: boolean
+  frameId?: string | null
+}
+
+export interface ScrollCaptureSessionInput {
+  sessionId: string
 }
 
 export interface CaptureStart {
@@ -273,9 +328,18 @@ export interface Commands {
   capture_start: { input: CaptureStart, result: Frame }
   capture_get_monitors: { input: void, result: Monitor[] }
   capture_detect_windows: { input: FrameRef, result: Target[] }
+  capture_detect_control_at: { input: ControlProbe, result: Target | null }
   capture_save_clipboard: { input: Selection, result: void }
   capture_save_file: { input: SaveFile, result: string }
   capture_close: { input: FrameRef, result: void }
+  history_list: { input: void, result: HistoryItem[] }
+  history_load_frame: { input: HistoryIdInput, result: LoadedFrameResult }
+  history_delete: { input: HistoryIdInput, result: void }
+  history_clear: { input: void, result: void }
+  scroll_capture_start: { input: ScrollCaptureStartInput, result: ScrollCaptureSession }
+  scroll_capture_step: { input: ScrollCaptureStepInput, result: ScrollCaptureStepResult }
+  scroll_capture_finish: { input: ScrollCaptureSessionInput, result: LoadedFrameResult }
+  scroll_capture_cancel: { input: ScrollCaptureSessionInput, result: void }
   pin_create: { input: Selection, result: PinRef }
   pin_set_opacity: { input: Opacity, result: void }
   pin_set_click_through: { input: ClickThrough, result: void }
