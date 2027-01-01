@@ -70,6 +70,7 @@ function normalizeConfig(raw: Partial<AppConfig> | null | undefined): AppConfig 
     systemPrompt: raw?.systemPrompt ?? '',
     engines,
     activeTranslator,
+    ocrProfile: raw?.ocrProfile === 'server' ? 'server' : 'mobile',
   }
 }
 
@@ -110,6 +111,7 @@ export async function saveConfig(config: AppConfig): Promise<void> {
     systemPrompt: config.systemPrompt ?? '',
     engines,
     activeTranslator,
+    ocrProfile: config.ocrProfile === 'server' ? 'server' : 'mobile',
   }
   if (!isTauri()) {
     writeJson(PREVIEW_CONFIG_KEY, payload)

@@ -32,6 +32,15 @@ pub enum Action {
     Annotation,
     Translate,
     Ocr,
+    SelectionTranslate,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OcrProfile {
+    #[default]
+    Mobile,
+    Server,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -165,6 +174,8 @@ pub struct Provider {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_profile: Option<OcrProfile>,
     pub providers: Vec<Provider>,
     pub active_id: Option<String>,
     pub target_language: String,

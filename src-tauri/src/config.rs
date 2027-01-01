@@ -1,4 +1,4 @@
-use crate::ipc::types::{Action, Provider, Settings, Shortcut};
+use crate::ipc::types::{Action, OcrProfile, Provider, Settings, Shortcut};
 use crate::translators::{presets, TranslatorEngineConfig};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,6 +21,8 @@ pub struct Model {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Models {
+    #[serde(default)]
+    pub ocr_profile: OcrProfile,
     #[serde(default = "presets")]
     pub engines: Vec<TranslatorEngineConfig>,
     #[serde(default)]
@@ -168,6 +170,7 @@ impl Default for Models {
             ("ollama", "http://127.0.0.1:11434/v1", "qwen2.5", None),
         ];
         Self {
+            ocr_profile: OcrProfile::default(),
             engines: crate::translators::presets(),
             active_translator: Some(ActiveTranslator::default()),
             providers: presets
@@ -204,6 +207,8 @@ pub struct General {
     #[serde(default)]
     pub theme: Theme,
 }
+const SELECTION_KEY: &str = "Alt+Q";
+
 impl Default for General {
     fn default() -> Self {
         let shortcuts = [
@@ -212,6 +217,7 @@ impl Default for General {
             (Action::Annotation, "Alt+D"),
             (Action::Translate, "Alt+T"),
             (Action::Ocr, "Alt+O"),
+            (Action::SelectionTranslate, SELECTION_KEY),
         ]
         .into_iter()
         .map(|(action, key)| Shortcut {
@@ -279,6 +285,17 @@ fn read(path: &Path) -> io::Result<Data> {
     if legacy {
         data.settings.settings.onboarding_completed = true;
     }
+    // Append last: a legacy owner of Alt+Q always gets first registration.
+    let shortcuts = &mut data.settings.settings.shortcuts;
+    if !shortcuts
+        .iter()
+        .any(|s| s.action == Action::SelectionTranslate)
+    {
+        shortcuts.push(Shortcut {
+            action: Action::SelectionTranslate,
+            accelerator: SELECTION_KEY.into(),
+        });
+    }
     data.config.validate().map_err(io::Error::other)?;
     Ok(data)
 }
@@ -286,6 +303,38 @@ fn read(path: &Path) -> io::Result<Data> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selection_shortcut_and_profile_migrate_without_resetting_existing_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        let mut data = Data::default();
+        assert_eq!(data.config.ocr_profile, OcrProfile::Mobile);
+        let keys = &mut data.settings.settings.shortcuts;
+        assert!(keys
+            .iter()
+            .any(|s| s.action == Action::SelectionTranslate && s.accelerator == "Alt+Q"));
+        keys.retain(|s| s.action != Action::SelectionTranslate);
+        keys[0].accelerator = "Alt+Q".into();
+        let mut old = serde_json::to_value(&data).unwrap();
+        old["config"].as_object_mut().unwrap().remove("ocrProfile");
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let mut migrated = read(&path).unwrap();
+        assert_eq!(migrated.config.ocr_profile, OcrProfile::Mobile);
+        let keys = &mut migrated.settings.settings.shortcuts;
+        assert_eq!(keys[0].accelerator, "Alt+Q");
+        assert!(keys[0].action == Action::Capture);
+        let last = keys.last_mut().unwrap();
+        assert_eq!(
+            serde_json::to_value(&last).unwrap(),
+            serde_json::json!({"action":"selectionTranslate","accelerator":"Alt+Q"})
+        );
+        last.accelerator = "Alt+W".into();
+        migrated.config.ocr_profile = OcrProfile::Server;
+        fs::write(&path, serde_json::to_vec(&migrated).unwrap()).unwrap();
+        let saved = read(&path).unwrap();
+        assert_eq!(saved.config.ocr_profile, OcrProfile::Server);
+        assert!(saved.settings.settings.shortcuts == migrated.settings.settings.shortcuts);
+    }
     #[test]
     fn onboarding_and_legacy_upgrade() {
         let dir = tempfile::tempdir().unwrap();

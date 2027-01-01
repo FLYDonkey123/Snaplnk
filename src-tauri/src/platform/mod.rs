@@ -26,6 +26,9 @@ pub fn byte_len(bounds: &Rect) -> Result<usize> {
     Ok(n as usize * 4)
 }
 pub trait Clipboard {
+    fn selected_text(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
     fn read_image(&self) -> Result<Option<Pixels>> {
         Err("image clipboard unsupported".into())
     }
@@ -90,7 +93,12 @@ pub trait WindowDetector {
     }
 }
 
+pub(crate) const BUBBLE_SIZE: (f64, f64) = (372., 390.);
+
 pub trait OverlayController {
+    fn place_bubble(&self, _window: &WebviewWindow) -> Result<Rect> {
+        Err("selection bubble unsupported".into())
+    }
     fn foreground(&self) -> usize {
         0
     }

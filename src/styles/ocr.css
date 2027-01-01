@@ -105,16 +105,31 @@
 
 .ocr-overlay-box {
   position: absolute;
-  border-radius: 3px;
-  padding: 1px 3px;
+  border-radius: 4px;
+  padding: 2px 4px;
   display: flex;
   flex-direction: column;
   justify-content: center;
+  align-items: flex-start;
+  text-align: left;
   overflow: hidden;
   cursor: pointer;
   font-weight: 500;
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.06);
   transition: box-shadow 110ms ease;
+}
+
+.ocr-overlay-box.is-paragraph {
+  padding: 3px 6px;
+  gap: 1px;
+}
+
+.ocr-overlay-box span {
+  display: block;
+  width: 100%;
+  white-space: pre;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ocr-overlay-box:hover,

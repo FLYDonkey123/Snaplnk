@@ -1,5 +1,5 @@
 use crate::ipc::{
-    annotation, capture, pins,
+    annotation, bubble, capture, pins,
     types::{CaptureMode, CaptureStart},
 };
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
@@ -161,9 +161,15 @@ fn obtain_page(app: &AppHandle, label: &str, query: &str) -> tauri::Result<Webvi
     }
     let overlay = matches!(
         label,
-        "capture" | "annotation" | "annotation-toolbar" | "pin"
+        "capture" | "annotation" | "annotation-toolbar" | "pin" | "bubble"
     );
     let ink = matches!(label, "annotation" | "annotation-toolbar");
+    let (width, height) = match label {
+        "settings" | "ocr" => (960., 720.),
+        "translate" => (640., 540.),
+        "bubble" => crate::platform::BUBBLE_SIZE,
+        _ => (640., 400.),
+    };
     let builder = WebviewWindowBuilder::new(
         app,
         label,
@@ -176,20 +182,7 @@ fn obtain_page(app: &AppHandle, label: &str, query: &str) -> tauri::Result<Webvi
     .focusable(label != "annotation-toolbar")
     .focused(false)
     .title("瞬墨 · SnapInk")
-    .inner_size(
-        if matches!(label, "settings" | "ocr") {
-            960.
-        } else {
-            640.
-        },
-        if matches!(label, "settings" | "ocr") {
-            720.
-        } else if label == "translate" {
-            540.
-        } else {
-            400.
-        },
-    )
+    .inner_size(width, height)
     .skip_taskbar(overlay)
     .always_on_top(overlay);
     #[cfg(windows)]
@@ -198,7 +191,7 @@ fn obtain_page(app: &AppHandle, label: &str, query: &str) -> tauri::Result<Webvi
             .transparent(true)
             .owner(&obtain(app, "annotation")?)?
     } else {
-        builder.transparent(ink)
+        builder.transparent(ink || label == "bubble")
     };
     let window = builder.build()?;
     let handle = app.clone();
@@ -233,15 +226,13 @@ fn obtain_page(app: &AppHandle, label: &str, query: &str) -> tauri::Result<Webvi
         {
             crate::ipc::ocr::release(&handle, generation)
         }
-        if id == "translate"
+        if matches!(id.as_str(), "bubble" | "translate")
             && matches!(
                 event,
                 WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
             )
         {
-            if let Some(streams) = handle.try_state::<crate::ipc::translate::Streams>() {
-                streams.cancel(&id, None);
-            }
+            bubble::release(&handle, &id, generation);
         }
         if ink && matches!(event, WindowEvent::CloseRequested { .. }) {
             if let WindowEvent::CloseRequested { api, .. } = event {
@@ -268,6 +259,7 @@ fn obtain_page(app: &AppHandle, label: &str, query: &str) -> tauri::Result<Webvi
                     match id.as_str() {
                         "ocr" => hidden(&handle, "ocr"),
                         "translate" => hidden(&handle, "translate"),
+                        "bubble" => hidden(&handle, "bubble"),
                         "settings" => hidden(&handle, "settings"),
                         _ => {}
                     }
@@ -284,6 +276,15 @@ pub fn prewarm(app: &AppHandle) -> tauri::Result<()> {
 }
 
 pub fn dispatch(app: &AppHandle, action: &str) {
+    if action == "selectionTranslate" {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = bubble::trigger(app).await {
+                eprintln!("selectionTranslate: {}", e.message);
+            }
+        });
+        return;
+    }
     if matches!(
         action,
         "capture" | "pin" | "translate" | "ocr" | "annotation"
@@ -360,7 +361,7 @@ fn activate(app: &AppHandle, action: &str) -> tauri::Result<()> {
 pub fn onboarding(app: &AppHandle) -> tauri::Result<()> {
     show(obtain_page(app, "settings", "?onboarding=1")?)
 }
-fn show(window: WebviewWindow) -> tauri::Result<()> {
+pub(crate) fn show(window: WebviewWindow) -> tauri::Result<()> {
     window.show()?;
     window.unminimize()?;
     window.set_focus()?;
@@ -370,6 +371,76 @@ fn show(window: WebviewWindow) -> tauri::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires Windows and WebView2, uses only hidden windows"]
+    fn hidden_bubble_lifecycle() {
+        use crate::platform::{Native, OverlayController};
+        use std::sync::mpsc;
+        let app = tauri::Builder::default()
+            .any_thread()
+            .manage(bubble::CurrentBubble::default())
+            .manage(std::sync::Arc::new(crate::ocr::Models::default()))
+            .setup(|app| {
+                prewarm(app.handle())?;
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    let (tx, rx) = mpsc::channel();
+                    let worker = handle.clone();
+                    let task = move || {
+                        let app = &worker;
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            assert_eq!(app.webview_windows().len(), 1);
+                            assert!(app.get_webview_window("capture").is_some());
+                            assert!(instance(app, "bubble").is_none());
+                            let window = obtain(app, "bubble").unwrap();
+                            let first = instance(app, "bubble").unwrap();
+                            let rect = Native(app.clone()).place_bubble(&window).unwrap();
+                            let size = window.inner_size().unwrap();
+                            let pos = window.outer_position().unwrap();
+                            assert_eq!((pos.x, pos.y), (rect.x, rect.y));
+                            assert_eq!((size.width, size.height), (rect.width, rect.height));
+                            assert!(!window.is_visible().unwrap());
+                            assert!(!window.is_decorated().unwrap());
+                            assert!(window.is_always_on_top().unwrap());
+                            assert!(bubble::bubble_close(app.clone()).is_ok());
+                            let ticket = || timers(app).0.lock().unwrap().pending["bubble"];
+                            let old = ticket();
+                            obtain(app, "bubble").unwrap();
+                            destroy_hidden(app, "bubble", old, &["bubble"]);
+                            assert_eq!(instance(app, "bubble"), Some(first));
+                            assert!(bubble::bubble_close(app.clone()).is_ok());
+                            destroy_hidden(app, "bubble", ticket(), &["bubble"]);
+                        }));
+                        let _ = tx.send(result.is_ok());
+                    };
+                    // Leave the capture-only state observable for a working set sample.
+                    println!("capture-only pid={}", std::process::id());
+                    std::thread::sleep(Duration::from_secs(2));
+                    let ok = handle.run_on_main_thread(task).is_ok()
+                        && rx.recv_timeout(Duration::from_secs(15)) == Ok(true)
+                        && before_open(&handle, "bubble")
+                        && instance(&handle, "bubble").is_none();
+                    handle.exit(i32::from(!ok));
+                });
+                Ok(())
+            })
+            .build(tauri::generate_context!())
+            .unwrap();
+        assert_eq!(app.run_return(|_, _| {}), 0);
+    }
+    #[test]
+    fn bubble_can_reopen_before_idle_destruction() {
+        let mut idle = Idle::default();
+        let owner = idle.created("bubble");
+        let first = idle.schedule("bubble");
+        idle.cancel("bubble");
+        assert!(!idle.begin("bubble", first, &[("bubble", true)]));
+        let second = idle.schedule("bubble");
+        assert!(idle.begin("bubble", second, &[("bubble", true)]));
+        assert!(idle.destroyed("bubble", owner));
+        assert!(!idle.live.contains_key("bubble"));
+    }
     #[test]
     fn retiring_instance_cannot_clear_replacement() {
         let mut idle = Idle::default();

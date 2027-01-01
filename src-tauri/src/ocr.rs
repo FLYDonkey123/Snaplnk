@@ -1,4 +1,4 @@
-use crate::ipc::types::Rect;
+use crate::ipc::types::{OcrProfile, Rect};
 use image::{
     imageops::{self, FilterType},
     RgbaImage,
@@ -15,6 +15,7 @@ use std::{
 };
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
+#[derive(Clone, Copy)]
 struct Asset {
     name: &'static str,
     url: &'static str,
@@ -22,9 +23,9 @@ struct Asset {
     size: u64,
     sha: &'static str,
 }
-// RapidAI RapidOCR v3.10.0 mobile exports of PaddleOCR (Apache-2.0).
+// RapidAI RapidOCR v3.10.0 ONNX exports of PaddleOCR (Apache-2.0).
 // Mirrors may change the URL but never the pinned content.
-const ASSETS: [Asset; 3] = [
+const MOBILE: [Asset; 3] = [
     Asset {
         name: "det.onnx",
         var: "SNAPINK_OCR_DET_URL",
@@ -47,31 +48,94 @@ const ASSETS: [Asset; 3] = [
         sha: "28b2362ad4ab2dc38769aa72feb535e3a9ddb3fd2a7585a05920e6393b1dc7f7",
     },
 ];
+const SERVER: [Asset; 3] = [
+    Asset {
+        name: "det.onnx",
+        var: "SNAPINK_OCR_SERVER_DET_URL",
+        url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv4/det/ch_PP-OCRv4_det_server.onnx",
+        size: 113352104,
+        sha: "cfa39a3f298f6d3fc71789834d15da36d11a6c59b489fc16ea4733728012f786",
+    },
+    Asset {
+        name: "rec.onnx",
+        var: "SNAPINK_OCR_SERVER_REC_URL",
+        url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv4/rec/ch_PP-OCRv4_rec_server.onnx",
+        size: 90530732,
+        sha: "6a2676219be9907c7fc9cf61ebaa843bf2898777def567925b78886fcd90c07a",
+    },
+    Asset { var: "SNAPINK_OCR_SERVER_DICT_URL", ..MOBILE[2] },
+];
+
+impl OcrProfile {
+    fn assets(self) -> &'static [Asset; 3] {
+        match self {
+            Self::Mobile => &MOBILE,
+            Self::Server => &SERVER,
+        }
+    }
+
+    fn dir(self, root: &Path) -> PathBuf {
+        match self {
+            Self::Mobile => root.to_path_buf(),
+            Self::Server => root.join("server"),
+        }
+    }
+}
 impl Asset {
+    fn download_url(&self, lookup: impl Fn(&str) -> Option<String>) -> String {
+        // Only the dictionary is byte-identical across profiles. The legacy
+        // detector and recognizer overrides always refer to mobile weights.
+        lookup(self.var)
+            .or_else(|| match self.var {
+                "SNAPINK_OCR_SERVER_DICT_URL" => lookup("SNAPINK_OCR_DICT_URL"),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.url.into())
+    }
+
     fn valid(&self, dir: &Path) -> bool {
-        let path = dir.join(self.name);
-        fs::metadata(&path).is_ok_and(|m| m.len() == self.size)
-            && fs::read(path).is_ok_and(|data| format!("{:x}", Sha256::digest(data)) == self.sha)
+        // Stream the digest. Even a status check for the server profile must
+        // not allocate the 113 MB detector file or instantiate an ONNX session.
+        let Ok(mut file) = fs::File::open(dir.join(self.name)) else {
+            return false;
+        };
+        let mut hash = Sha256::new();
+        file.metadata().is_ok_and(|m| m.len() == self.size)
+            && std::io::copy(&mut file, &mut hash).is_ok_and(|n| n == self.size)
+            && format!("{:x}", hash.finalize()) == self.sha
     }
 }
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
+    profile: OcrProfile,
+    available_profiles: [OcrProfile; 2],
     state: &'static str,
     version: &'static str,
     dir: PathBuf,
     model_dir: PathBuf,
     files: Vec<&'static str>,
+    #[serde(skip)]
+    valid: [bool; 3],
     downloaded_bytes: u64,
     total_bytes: u64,
     progress: f64,
     error: Option<String>,
 }
 impl Status {
-    fn scan(dir: &Path) -> Self {
-        let total_bytes = ASSETS.iter().map(|a| a.size).sum();
-        let downloaded_bytes = ASSETS.iter().filter(|a| a.valid(dir)).map(|a| a.size).sum();
+    fn scan(dir: &Path, profile: OcrProfile) -> Self {
+        let assets = profile.assets();
+        let total_bytes = assets.iter().map(|a| a.size).sum();
+        let valid = assets.map(|a| a.valid(dir));
+        let downloaded_bytes = assets
+            .iter()
+            .zip(valid)
+            .filter_map(|(a, ok)| ok.then_some(a.size))
+            .sum();
         Self {
+            valid,
+            profile,
+            available_profiles: [OcrProfile::Mobile, OcrProfile::Server],
             state: if total_bytes == downloaded_bytes {
                 "ready"
             } else {
@@ -80,16 +144,22 @@ impl Status {
             version: "PP-OCRv4",
             dir: dir.into(),
             model_dir: dir.into(),
-            files: ASSETS.iter().map(|a| a.name).collect(),
+            files: assets.iter().map(|a| a.name).collect(),
             downloaded_bytes,
             total_bytes,
             progress: downloaded_bytes as f64 / total_bytes as f64,
             error: None,
         }
     }
+    async fn scan_async(dir: &Path, profile: OcrProfile) -> Result<Self, String> {
+        let dir = dir.to_path_buf();
+        tokio::task::spawn_blocking(move || Self::scan(&dir, profile))
+            .await
+            .map_err(|e| e.to_string())
+    }
 }
-fn clean(dir: &Path, models: bool) -> std::io::Result<()> {
-    for asset in &ASSETS {
+fn clean(dir: &Path, profile: OcrProfile, models: bool) -> std::io::Result<()> {
+    for asset in profile.assets() {
         let file = dir.join(asset.name);
         for path in [Some(file.with_extension("part")), models.then_some(file)]
             .into_iter()
@@ -186,14 +256,14 @@ impl Drop for Stop<'_> {
     }
 }
 #[derive(Default)]
-pub struct Models {
+pub struct Downloads {
+    profile: OcrProfile,
     operation: Arc<AsyncMutex<()>>,
     control: Mutex<Control>,
     status: Mutex<Option<Status>>,
-    cache: Arc<Mutex<Option<Cached<Engine>>>>,
 }
-impl Models {
-    pub fn status(&self, dir: &Path) -> Status {
+impl Downloads {
+    pub fn status(&self, root: &Path) -> Status {
         let mut current = self.status.lock().unwrap();
         if current
             .as_ref()
@@ -203,7 +273,7 @@ impl Models {
         }
         current.take();
         drop(current);
-        Status::scan(dir)
+        Status::scan(&self.profile.dir(root), self.profile)
     }
     fn stop(&self) -> Stop<'_> {
         let mut control = self.control.lock().unwrap();
@@ -217,31 +287,15 @@ impl Models {
         let _stop = self.stop();
         let _wait = self.operation.lock().await;
     }
-    pub async fn delete(&self, dir: &Path) -> Result<Status, String> {
-        let _stop = self.stop();
-        let guard = self.operation.clone().lock_owned().await;
-        let cache = self.cache.clone();
-        let dir = dir.to_owned();
-        let (status, _guard) = tokio::task::spawn_blocking(move || {
-            let mut cache = cache.lock().map_err(|_| "OCR 引擎不可用")?;
-            cache.take();
-            clean(&dir, true).map_err(|e| e.to_string())?;
-            Ok::<_, String>((Status::scan(&dir), guard))
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        self.status.lock().unwrap().take();
-        Ok(status)
-    }
-    pub async fn download(&self, dir: &Path, notify: impl Fn(Status)) -> Result<(), String> {
-        self.download_with(dir, notify, |asset| {
-            std::env::var(asset.var).unwrap_or_else(|_| asset.url.into())
+    pub async fn download(&self, root: &Path, notify: impl Fn(Status)) -> Result<(), String> {
+        self.download_with(root, notify, |asset| {
+            asset.download_url(|var| std::env::var(var).ok())
         })
         .await
     }
     async fn download_with(
         &self,
-        dir: &Path,
+        root: &Path,
         notify: impl Fn(Status),
         url: impl Fn(&Asset) -> String,
     ) -> Result<(), String> {
@@ -263,15 +317,18 @@ impl Models {
             *self.status.lock().unwrap() = Some(s.clone());
             notify(s)
         };
-        let mut state = Status::scan(dir);
+        let profile = self.profile;
+        let dir = profile.dir(root);
+        let dir = dir.as_path();
+        let mut state = Status::scan_async(dir, profile).await?;
         state.state = "downloading";
         publish(state.clone());
         let transfer = async {
             fs::create_dir_all(dir)
-                .and_then(|_| clean(dir, false))
+                .and_then(|_| clean(dir, profile, false))
                 .map_err(|e| e.to_string())?;
-            for asset in &ASSETS {
-                if asset.valid(dir) {
+            for (asset, valid) in profile.assets().iter().zip(state.valid) {
+                if valid {
                     continue;
                 }
                 let url = url(asset);
@@ -295,8 +352,8 @@ impl Models {
             result = transfer => result,
         };
         self.control.lock().unwrap().cancel.take();
-        let result = result.and(clean(dir, false).map_err(|e| e.to_string()));
-        let mut status = Status::scan(dir);
+        let result = result.and(clean(dir, profile, false).map_err(|e| e.to_string()));
+        let mut status = Status::scan_async(dir, profile).await?;
         if let Err(e) = &result {
             status.state = "error";
             status.error = Some(e.clone())
@@ -304,23 +361,92 @@ impl Models {
         publish(status);
         result
     }
-    pub fn release_idle(&self) {
-        if let Ok(mut cache) = self.cache.try_lock() {
-            expire(&mut cache, Instant::now())
+}
+
+// Transfers (including errors and cancellation) are profile-local. Inference
+// has one shared slot: never allow both engines to remain resident.
+struct Runtime<T> {
+    profile: OcrProfile,
+    loaded: Option<Cached<T>>,
+}
+impl<T> Runtime<T> {
+    fn switch(&mut self, profile: OcrProfile) {
+        if self.profile != profile {
+            self.loaded.take();
+            self.profile = profile;
         }
     }
-    pub fn recognize(&self, dir: &Path, img: &RgbaImage) -> Result<Vec<Block>, String> {
+}
+pub struct Models {
+    mobile: Downloads,
+    server: Downloads,
+    cache: Arc<Mutex<Runtime<Engine>>>,
+}
+impl Default for Models {
+    fn default() -> Self {
+        Self {
+            mobile: Downloads::default(),
+            server: Downloads {
+                profile: OcrProfile::Server,
+                ..Downloads::default()
+            },
+            cache: Arc::new(Mutex::new(Runtime {
+                profile: OcrProfile::Mobile,
+                loaded: None,
+            })),
+        }
+    }
+}
+impl Models {
+    pub fn files(&self, profile: OcrProfile) -> &Downloads {
+        match profile {
+            OcrProfile::Mobile => &self.mobile,
+            OcrProfile::Server => &self.server,
+        }
+    }
+    pub fn switch(&self, profile: OcrProfile) {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .switch(profile);
+    }
+    pub async fn delete(&self, root: &Path, profile: OcrProfile) -> Result<Status, String> {
+        let files = self.files(profile);
+        let _stop = files.stop();
+        let guard = files.operation.clone().lock_owned().await;
+        let cache = self.cache.clone();
+        let dir = profile.dir(root);
+        let (status, _guard) = tokio::task::spawn_blocking(move || {
+            let mut cache = cache.lock().map_err(|_| "OCR 引擎不可用")?;
+            if cache.profile == profile {
+                cache.loaded.take();
+            }
+            clean(&dir, profile, true).map_err(|e| e.to_string())?;
+            Ok::<_, String>((Status::scan(&dir, profile), guard))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        files.status.lock().unwrap().take();
+        Ok(status)
+    }
+    pub fn release_idle(&self) {
+        if let Ok(mut cache) = self.cache.try_lock() {
+            expire(&mut cache.loaded, Instant::now())
+        }
+    }
+    pub fn recognize(&self, root: &Path, img: &RgbaImage) -> Result<Vec<OcrBlock>, String> {
         let mut cache = self.cache.lock().map_err(|_| "OCR 引擎不可用")?;
-        if cache.is_none() {
-            if Status::scan(dir).state != "ready" {
+        if cache.loaded.is_none() {
+            let dir = cache.profile.dir(root);
+            if Status::scan(&dir, cache.profile).state != "ready" {
                 return Err("MODEL_NOT_DOWNLOADED".into());
             }
-            *cache = Some(Cached {
-                engine: Engine::load(dir)?,
+            cache.loaded = Some(Cached {
+                engine: Engine::load(&dir)?,
                 last: Instant::now(),
             });
         }
-        let cached = cache.as_mut().unwrap();
+        let cached = cache.loaded.as_mut().unwrap();
         let result = cached.engine.run(img);
         cached.last = Instant::now();
         result
@@ -341,7 +467,7 @@ fn expire<T>(slot: &mut Option<Cached<T>>, now: Instant) {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Block {
+pub struct OcrBlock {
     pub id: String,
     pub text: String,
     pub confidence: f32,
@@ -351,6 +477,122 @@ pub struct Block {
     pub bg_color: String,
     pub fg_color: String,
 }
+
+fn cjk(c: char) -> bool {
+    matches!(c as u32, 0x3000..=0x30ff | 0x3400..=0x9fff | 0xac00..=0xd7af
+        | 0xf900..=0xfaff | 0xff00..=0xffef | 0x20000..=0x323af)
+}
+
+fn join_line(text: &mut String, line: &str) {
+    let line = line.trim();
+    let Some(first) = line.chars().next() else {
+        return;
+    };
+    let mut end = text.chars().rev();
+    if let Some(last) = end.next() {
+        if matches!(last, '-' | '\u{2010}' | '\u{ad}')
+            && first.is_alphabetic()
+            && !cjk(first)
+            && end.next().is_some_and(|c| c.is_alphabetic() && !cjk(c))
+        {
+            text.pop();
+        } else if !cjk(last)
+            && !cjk(first)
+            && !"([{-/".contains(last)
+            && !",.!?;:)]}/".contains(first)
+        {
+            text.push(' ');
+        }
+    }
+    text.push_str(line);
+}
+
+// Score only adjacent lines, never the growing paragraph's bounding box.
+// The latter could bridge columns or absorb a heading after a few merges.
+fn line_distance(prev: &Rect, next: &Rect) -> Option<f64> {
+    let (a, b) = (f64::from(prev.height), f64::from(next.height));
+    let h = (a + b) / 2.;
+    let gap = f64::from(next.y) - f64::from(prev.y) - a;
+    if a.max(b) > 1.5 * a.min(b) || gap < -0.4 * h || gap > 0.85 * h {
+        return None;
+    }
+    let (x, y) = (f64::from(prev.x), f64::from(next.x));
+    let (w, v) = (f64::from(prev.width), f64::from(next.width));
+    let overlap = (x + w).min(y + v) - x.max(y);
+    let left = (x - y).abs();
+    let center = (x + w / 2. - y - v / 2.).abs();
+    if overlap <= 0.
+        || (overlap < 0.4 * w.min(v) && left > h)
+        || (left > 1.5 * h && center > h && overlap < 0.65 * w.max(v))
+    {
+        return None;
+    }
+    Some(gap.abs() + left.min(center) + (a - b).abs())
+}
+
+pub fn cluster_paragraphs(lines: &[OcrBlock]) -> Vec<OcrBlock> {
+    let mut sorted: Vec<_> = lines
+        .iter()
+        .filter(|line| {
+            !line.text.trim().is_empty() && line.bounds.width > 0 && line.bounds.height > 0
+        })
+        .collect();
+    sorted.sort_by_key(|line| (line.bounds.y, line.bounds.x));
+    // Multiple paragraphs can be open on the same baseline in a multi-column page.
+    let mut groups: Vec<Vec<&OcrBlock>> = Vec::new();
+    for line in sorted {
+        let best = groups
+            .iter()
+            .enumerate()
+            .filter_map(|(i, group)| {
+                line_distance(&group.last()?.bounds, &line.bounds).map(|cost| (i, cost))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((i, _)) = best {
+            groups[i].push(line);
+        } else {
+            groups.push(vec![line]);
+        }
+    }
+    groups
+        .into_iter()
+        .enumerate()
+        .map(|(i, group)| {
+            let mut representative = group[0];
+            let mut bounds = representative.bounds.clone();
+            let mut text = String::new();
+            let mut confidence = 0.;
+            for &line in &group {
+                let r = &line.bounds;
+                let right = (i64::from(bounds.x) + i64::from(bounds.width))
+                    .max(i64::from(r.x) + i64::from(r.width));
+                let bottom = (i64::from(bounds.y) + i64::from(bounds.height))
+                    .max(i64::from(r.y) + i64::from(r.height));
+                bounds.x = bounds.x.min(r.x);
+                bounds.y = bounds.y.min(r.y);
+                bounds.width = (right - i64::from(bounds.x)).try_into().unwrap_or(u32::MAX);
+                bounds.height = (bottom - i64::from(bounds.y))
+                    .try_into()
+                    .unwrap_or(u32::MAX);
+                if r.width > representative.bounds.width {
+                    representative = line;
+                }
+                join_line(&mut text, &line.text);
+                confidence += line.confidence;
+            }
+            OcrBlock {
+                id: format!("para-{}", i + 1),
+                text,
+                confidence: confidence / group.len() as f32,
+                rect: bounds.clone(),
+                bounds,
+                bg_color: representative.bg_color.clone(),
+                fg_color: representative.fg_color.clone(),
+            }
+        })
+        .collect()
+}
+
 pub fn colors(img: &RgbaImage, r: &Rect) -> (String, String) {
     let mut bins = [[0u32; 4]; 4096];
     let step = ((r.width as f64 * r.height as f64 / 20000.).sqrt() as usize).max(1);
@@ -493,7 +735,7 @@ impl Engine {
             dict,
         })
     }
-    fn run(&mut self, img: &RgbaImage) -> Result<Vec<Block>, String> {
+    fn run(&mut self, img: &RgbaImage) -> Result<Vec<OcrBlock>, String> {
         let ratio = (1280. / img.width().max(img.height()) as f64).min(1.);
         let align = |n: u32| ((n as f64 * ratio / 32.).round() as usize).max(1) * 32;
         let (w, h) = (align(img.width()), align(img.height()));
@@ -536,7 +778,7 @@ impl Engine {
                 continue;
             }
             let (bg_color, fg_color) = colors(img, &rect);
-            blocks.push(Block {
+            blocks.push(OcrBlock {
                 id: format!("b-{}", blocks.len() + 1),
                 text,
                 confidence,
@@ -557,18 +799,27 @@ async fn real_model_fixture() {
     let image = image::open(fixture.join("test.png")).unwrap().into_rgba8();
     let tmp = tempfile::tempdir().unwrap();
     let models = Models::default();
-    models.download(tmp.path(), |_| {}).await.unwrap();
-    assert_eq!(models.status(tmp.path()).state, "ready");
-    assert!(models.cache.lock().unwrap().is_none());
+    let profile = match std::env::var("SNAPINK_OCR_TEST_PROFILE").as_deref() {
+        Ok("server") => OcrProfile::Server,
+        _ => OcrProfile::Mobile,
+    };
+    models.switch(profile);
+    models
+        .files(profile)
+        .download(tmp.path(), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(models.files(profile).status(tmp.path()).state, "ready");
+    assert!(models.cache.lock().unwrap().loaded.is_none());
     let blocks = models.recognize(tmp.path(), &image).unwrap();
-    assert!(models.cache.lock().unwrap().is_some());
+    assert!(models.cache.lock().unwrap().loaded.is_some());
     println!("{}", serde_json::to_string(&blocks).unwrap());
     assert!(blocks.iter().any(|b| b.text.contains("123")));
     assert_eq!(
-        models.delete(tmp.path()).await.unwrap().state,
+        models.delete(tmp.path(), profile).await.unwrap().state,
         "not_downloaded"
     );
-    assert!(models.cache.lock().unwrap().is_none());
+    assert!(models.cache.lock().unwrap().loaded.is_none());
 }
 
 #[cfg(test)]
@@ -602,7 +853,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let models = Models::default();
-        assert_eq!(models.status(dir).state, "not_downloaded");
+        let mobile = models.files(OcrProfile::Mobile);
+        assert_eq!(mobile.status(dir).state, "not_downloaded");
         let asset = Asset {
             name: "det.onnx",
             size: 3,
@@ -614,30 +866,47 @@ mod tests {
         assert!(asset.valid(dir));
         assert!(!dir.join("det.part").exists());
         let bad = serve(false);
-        assert!(models
+        assert!(mobile
             .download_with(dir, |_| {}, |_| bad.clone())
             .await
             .is_err());
-        assert_eq!(models.status(dir).state, "error");
+        assert_eq!(mobile.status(dir).state, "error");
+        assert_eq!(
+            models.files(OcrProfile::Server).status(dir).state,
+            "not_downloaded"
+        );
         assert!(!dir.join("det.part").exists());
         assert!(asset.valid(dir));
         let slow = serve(true);
-        let download = models.download_with(dir, |_| {}, |_| slow.clone());
+        let slow_server = serve(true);
+        let server = models.files(OcrProfile::Server);
+        let download = mobile.download_with(dir, |_| {}, |_| slow.clone());
+        let other = server.download_with(dir, |_| {}, |_| slow_server.clone());
         let cancel = async {
-            while !dir.join("det.part").exists() {
+            while !dir.join("det.part").exists() || !dir.join("server/det.part").exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            assert_eq!(models.status(dir).state, "downloading");
-            models.cancel().await;
+            assert_eq!(mobile.status(dir).state, "downloading");
+            assert_eq!(server.status(dir).state, "downloading");
+            server.cancel().await;
+            assert_eq!(server.status(dir).state, "not_downloaded");
+            assert!(!dir.join("server/det.part").exists());
+            assert_eq!(mobile.status(dir).state, "downloading");
+            assert!(dir.join("det.part").exists());
+            mobile.cancel().await;
         };
         tokio::time::timeout(Duration::from_secs(4), async {
-            let (result, ()) = tokio::join!(download, cancel);
+            let (result, other_result, ()) = tokio::join!(download, other, cancel);
             result.unwrap();
+            other_result.unwrap();
         })
         .await
         .unwrap();
         assert!(!dir.join("det.part").exists());
-        assert_eq!(models.delete(dir).await.unwrap().state, "not_downloaded");
+        assert_eq!(
+            models.delete(dir, OcrProfile::Mobile).await.unwrap().state,
+            "not_downloaded"
+        );
         assert!(!dir.join("det.onnx").exists());
     }
     #[test]
@@ -667,9 +936,79 @@ mod tests {
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
+    #[tokio::test]
+    async fn profile_paths_status_and_explicit_deletion_are_isolated() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let models = Models::default();
+        let mobile = models.files(OcrProfile::Mobile).status(path);
+        let server = models.files(OcrProfile::Server).status(path);
+        assert_eq!(mobile.dir, path);
+        assert_eq!(server.dir, path.join("server"));
+        assert!(server.total_bytes > mobile.total_bytes);
+        let wire = serde_json::to_value(&server).unwrap();
+        assert_eq!(wire["profile"], "server");
+        assert_eq!(
+            wire["availableProfiles"],
+            serde_json::json!(["mobile", "server"])
+        );
+        assert_eq!(serde_json::to_value(&mobile).unwrap()["profile"], "mobile");
+        assert!(models.cache.lock().unwrap().loaded.is_none());
+        fs::create_dir(&server.dir).unwrap();
+        for dir in [&server.dir, &mobile.dir] {
+            fs::write(dir.join("det.onnx"), b"test").unwrap();
+            fs::write(dir.join("rec.part"), b"partial").unwrap();
+        }
+        models.delete(path, OcrProfile::Mobile).await.unwrap();
+        assert!(!mobile.dir.join("det.onnx").exists() && !mobile.dir.join("rec.part").exists());
+        assert!(server.dir.join("det.onnx").exists() && server.dir.join("rec.part").exists());
+        models.delete(path, OcrProfile::Server).await.unwrap();
+        assert!(!server.dir.join("det.onnx").exists() && !server.dir.join("rec.part").exists());
+    }
+    #[test]
+    fn switching_profile_drops_engine_without_loading_another() {
+        let mut runtime = Runtime {
+            profile: OcrProfile::Mobile,
+            loaded: Some(Cached {
+                engine: (),
+                last: Instant::now(),
+            }),
+        };
+        runtime.switch(OcrProfile::Mobile);
+        assert!(runtime.loaded.is_some());
+        runtime.switch(OcrProfile::Server);
+        assert!(runtime.loaded.is_none());
+        assert_eq!(runtime.profile, OcrProfile::Server);
+        runtime.switch(OcrProfile::Mobile);
+        assert!(runtime.loaded.is_none());
+    }
+    #[test]
+    fn server_weights_never_use_mobile_mirrors() {
+        let mobile_only = |var: &str| match var {
+            "SNAPINK_OCR_DET_URL" => Some("mobile-det".into()),
+            "SNAPINK_OCR_REC_URL" => Some("mobile-rec".into()),
+            "SNAPINK_OCR_DICT_URL" => Some("shared-dict".into()),
+            _ => None,
+        };
+        assert_eq!(MOBILE[0].download_url(mobile_only), "mobile-det");
+        assert_eq!(MOBILE[1].download_url(mobile_only), "mobile-rec");
+        assert_eq!(SERVER[0].download_url(mobile_only), SERVER[0].url);
+        assert_eq!(SERVER[1].download_url(mobile_only), SERVER[1].url);
+        assert_eq!(SERVER[2].download_url(mobile_only), "shared-dict");
+        let both = |var: &str| match var {
+            "SNAPINK_OCR_SERVER_DET_URL" => Some("server-det".into()),
+            "SNAPINK_OCR_SERVER_REC_URL" => Some("server-rec".into()),
+            "SNAPINK_OCR_SERVER_DICT_URL" => Some("server-dict".into()),
+            _ => mobile_only(var),
+        };
+        assert_eq!(SERVER[0].download_url(both), "server-det");
+        assert_eq!(SERVER[1].download_url(both), "server-rec");
+        assert_eq!(SERVER[2].download_url(both), "server-dict");
+        assert_eq!(MOBILE[0].download_url(both), "mobile-det");
+    }
     #[test]
     fn mirror_policy() {
-        let a = &ASSETS[0];
+        let a = &MOBILE[0];
         assert_eq!(mirror(a, "  ").unwrap().as_str(), a.url);
         for url in [
             " https://example.org/a ",
@@ -692,8 +1031,9 @@ mod lifecycle_tests {
         let models = Models::default();
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let stop = models.stop();
-        assert!(models.download(dir, |_| {}).await.is_err());
+        let mobile = models.files(OcrProfile::Mobile);
+        let stop = mobile.stop();
+        assert!(mobile.download(dir, |_| {}).await.is_err());
         drop(stop);
         let cache = models.cache.clone();
         let (locked, ready) = oneshot::channel();
@@ -704,9 +1044,9 @@ mod lifecycle_tests {
             wait.recv_timeout(Duration::from_secs(3)).unwrap();
         });
         ready.await.unwrap();
-        let (result, ()) = tokio::join!(biased;models.delete(dir),async{
+        let (result, ()) = tokio::join!(biased;models.delete(dir, OcrProfile::Mobile),async{
         tokio::task::yield_now().await;
-        assert!(models.download(dir,|_|{}).await.is_err());
+        assert!(mobile.download(dir,|_|{}).await.is_err());
         release.send(()).unwrap();
         });
         thread.join().unwrap();

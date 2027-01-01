@@ -39,11 +39,16 @@ import {
 } from '../engine/configModel'
 import { TARGET_LANGUAGES, normalizeTargetLanguage } from '../engine/translateSession'
 import {
-  applyOcrDownloadProgress,
-  DEFAULT_OCR_MODEL_INFO,
+  applyProfileDownloadProgress,
+  createDefaultOcrModelInfo,
+  createDefaultOcrModelMap,
   formatBytes,
   isModelMissing,
+  normalizeOcrProfile,
+  OCR_PROFILE_META,
+  OCR_PROFILES,
   type OcrModelInfo,
+  type OcrProfile,
 } from '../engine/ocrSession'
 import {
   deleteSecret,
@@ -106,8 +111,9 @@ export function SettingsView() {
   const [shortcutConflict, setShortcutConflict] = useState<string | null>(null)
   const [conflictActions, setConflictActions] = useState<Set<Action>>(() => new Set())
   const [saveDirDraft, setSaveDirDraft] = useState('')
-  const [ocrModel, setOcrModel] = useState<OcrModelInfo>(DEFAULT_OCR_MODEL_INFO)
-  const [ocrBusy, setOcrBusy] = useState(false)
+  const [ocrModels, setOcrModels] = useState<Record<OcrProfile, OcrModelInfo>>(createDefaultOcrModelMap)
+  const [ocrBusyMap, setOcrBusyMap] = useState<Record<OcrProfile, boolean>>({ mobile: false, server: false })
+  const activeOcrProfileRef = useRef<OcrProfile>('mobile')
   const [toast, setToast] = useState<string | null>(null)
   const toastTimerRef = useRef<number | null>(null)
 
@@ -164,7 +170,9 @@ export function SettingsView() {
           systemPrompt: loadedConfig.systemPrompt ?? '',
           engines,
           activeTranslator: loadedConfig.activeTranslator ?? null,
+          ocrProfile: normalizeOcrProfile(loadedConfig.ocrProfile),
         }
+        activeOcrProfileRef.current = normalized.ocrProfile
         setConfig(normalized)
         setSavedUrls(snapshotUrls(providers))
         setSelectedId((prev) =>
@@ -191,8 +199,13 @@ export function SettingsView() {
       }
 
       try {
-        const modelStatus = await getOcrModelStatus()
-        if (alive) setOcrModel(modelStatus)
+        const [mobileStatus, serverStatus] = await Promise.all([
+          getOcrModelStatus('mobile').catch(() => createDefaultOcrModelInfo('mobile')),
+          getOcrModelStatus('server').catch(() => createDefaultOcrModelInfo('server')),
+        ])
+        if (alive) {
+          setOcrModels({ mobile: mobileStatus, server: serverStatus })
+        }
       } catch {
         // Keep default status
       }
@@ -222,16 +235,18 @@ export function SettingsView() {
 
     const unsubscribeOcr = subscribeOcrDownloadProgress((update) => {
       if (!alive) return
-      setOcrModel((prev) => {
-        const next = applyOcrDownloadProgress(prev, update)
-        if (next.state === 'ready' && prev.state !== 'ready') {
-          void getOcrModelStatus()
+      const targetProfile = update.profile ? normalizeOcrProfile(update.profile) : activeOcrProfileRef.current
+      setOcrModels((prev) => {
+        const prevSlot = prev[targetProfile]
+        const nextMap = applyProfileDownloadProgress(prev, update, targetProfile)
+        if (nextMap[targetProfile].state === 'ready' && prevSlot.state !== 'ready') {
+          void getOcrModelStatus(targetProfile)
             .then((fresh) => {
-              if (alive) setOcrModel(fresh)
+              if (alive) setOcrModels((curr) => ({ ...curr, [targetProfile]: fresh }))
             })
             .catch(() => {})
         }
-        return next
+        return nextMap
       })
     })
 
@@ -729,40 +744,63 @@ export function SettingsView() {
     }
   }
 
-  async function handleStartOcrDownload() {
-    setOcrBusy(true)
-    setOcrModel((prev) => ({ ...prev, state: 'downloading', progress: 0, error: null }))
+  async function handleSelectOcrProfile(profile: OcrProfile) {
+    if (config.ocrProfile === profile) return
+    const prevConfig = config
+    const nextConfig: AppConfig = { ...config, ocrProfile: profile }
+    activeOcrProfileRef.current = profile
+    setConfig(nextConfig)
     try {
-      await startOcrModelDownload()
+      await saveConfig(nextConfig)
+      notify(`已切换离线 OCR 档位：${OCR_PROFILE_META[profile].label}`)
     } catch (error) {
-      setOcrModel((prev) => ({ ...prev, state: 'failed', error: errorText(error) }))
-      notify(errorText(error))
-    } finally {
-      setOcrBusy(false)
-    }
-  }
-
-  async function handleCancelOcrDownload() {
-    try {
-      await cancelOcrModelDownload()
-      const fresh = await getOcrModelStatus().catch(() => DEFAULT_OCR_MODEL_INFO)
-      setOcrModel(fresh)
-      notify('已取消离线 OCR 模型下载')
-    } catch (error) {
+      activeOcrProfileRef.current = prevConfig.ocrProfile
+      setConfig(prevConfig)
       notify(errorText(error))
     }
   }
 
-  async function handleDeleteOcrModel() {
-    setOcrBusy(true)
+  async function handleStartOcrDownload(profile: OcrProfile) {
+    activeOcrProfileRef.current = profile
+    setOcrBusyMap((prev) => ({ ...prev, [profile]: true }))
+    setOcrModels((prev) => ({
+      ...prev,
+      [profile]: { ...prev[profile], profile, state: 'downloading', progress: 0, error: null },
+    }))
     try {
-      await deleteOcrModel()
-      setOcrModel({ ...DEFAULT_OCR_MODEL_INFO })
-      notify('已删除本地离线 OCR 模型并释放空间')
+      await startOcrModelDownload(profile)
+    } catch (error) {
+      setOcrModels((prev) => ({
+        ...prev,
+        [profile]: { ...prev[profile], profile, state: 'failed', error: errorText(error) },
+      }))
+      notify(errorText(error))
+    } finally {
+      setOcrBusyMap((prev) => ({ ...prev, [profile]: false }))
+    }
+  }
+
+  async function handleCancelOcrDownload(profile: OcrProfile) {
+    try {
+      await cancelOcrModelDownload(profile)
+      const fresh = await getOcrModelStatus(profile).catch(() => createDefaultOcrModelInfo(profile))
+      setOcrModels((prev) => ({ ...prev, [profile]: fresh }))
+      notify(`已取消 ${OCR_PROFILE_META[profile].shortLabel} 离线 OCR 模型下载`)
+    } catch (error) {
+      notify(errorText(error))
+    }
+  }
+
+  async function handleDeleteOcrModel(profile: OcrProfile) {
+    setOcrBusyMap((prev) => ({ ...prev, [profile]: true }))
+    try {
+      await deleteOcrModel(profile)
+      setOcrModels((prev) => ({ ...prev, [profile]: createDefaultOcrModelInfo(profile) }))
+      notify(`已删除 ${OCR_PROFILE_META[profile].shortLabel} 模型并释放空间`)
     } catch (error) {
       notify(errorText(error))
     } finally {
-      setOcrBusy(false)
+      setOcrBusyMap((prev) => ({ ...prev, [profile]: false }))
     }
   }
 
@@ -1587,105 +1625,147 @@ export function SettingsView() {
 
             <section className="settings-card glass">
               <div className="card-title-row">
-                <h3 className="card-title">离线 OCR 模型</h3>
-                <span
-                  className={`badge ${
-                    ocrModel.state === 'ready'
-                      ? 'ok'
-                      : ocrModel.state === 'downloading'
-                        ? 'accent'
-                        : ocrModel.state === 'failed'
-                          ? 'error'
-                          : 'warn'
-                  }`}
-                >
-                  {ocrModel.state === 'ready'
-                    ? '已下载 · 本地就绪'
-                    : ocrModel.state === 'downloading'
-                      ? `下载中 ${Math.round(ocrModel.progress * 100)}%`
-                      : ocrModel.state === 'failed'
-                        ? '下载失败'
-                        : '未下载'}
-                </span>
+                <h3 className="card-title">离线 OCR 模型（轻 / 精双档）</h3>
+                <div className="segmented" role="group" aria-label="离线 OCR 档位">
+                  {OCR_PROFILES.map((profile) => (
+                    <button
+                      key={profile}
+                      type="button"
+                      aria-pressed={config.ocrProfile === profile}
+                      onClick={() => void handleSelectOcrProfile(profile)}
+                    >
+                      <span>{OCR_PROFILE_META[profile].label}</span>
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <p className="card-desc">
-                完全离线运行的本地文字识别引擎，支持中英日韩多语种识别。空闲自动释放内存：识别完成并在空闲超时后自动卸载推理权重，不常驻占用系统内存。
+                完全离线运行的本地文字识别引擎，支持中英日韩多语种与段落聚合排版。可按需选择「极速版 (Mobile)」或「高精版 (Server)」，两套权重互不干扰，识别空闲后自动释放内存。
               </p>
 
-              {ocrModel.state === 'downloading' && (
-                <>
-                  <div className="progress-track">
+              <div className="ocr-profile-grid">
+                {OCR_PROFILES.map((profile) => {
+                  const preset = OCR_PROFILE_META[profile]
+                  const info = ocrModels[profile]
+                  const busy = ocrBusyMap[profile]
+                  const isActive = config.ocrProfile === profile
+                  return (
                     <div
-                      className="progress-fill"
-                      style={{ width: `${Math.round(ocrModel.progress * 100)}%` }}
-                    />
-                  </div>
-                  <div className="ocr-progress-meta">
-                    <span>正在下载模型文件… {Math.round(ocrModel.progress * 100)}%</span>
-                    <span>
-                      {ocrModel.downloadedBytes
-                        ? `${formatBytes(ocrModel.downloadedBytes)} / ${formatBytes(ocrModel.totalBytes)}`
-                        : ''}
-                    </span>
-                  </div>
-                </>
-              )}
+                      key={profile}
+                      className={`ocr-profile-card${isActive ? ' is-active' : ''}`}
+                    >
+                      <div className="ocr-profile-head">
+                        <div className="ocr-profile-title">
+                          <strong>{preset.label}</strong>
+                          <span className="badge muted">{preset.approxSize}</span>
+                          {isActive && <span className="badge accent">当前使用</span>}
+                        </div>
+                        <span
+                          className={`badge ${
+                            info.state === 'ready'
+                              ? 'ok'
+                              : info.state === 'downloading'
+                                ? 'accent'
+                                : info.state === 'failed'
+                                  ? 'error'
+                                  : 'warn'
+                          }`}
+                        >
+                          {info.state === 'ready'
+                            ? '已下载 · 就绪'
+                            : info.state === 'downloading'
+                              ? `下载中 ${Math.round(info.progress * 100)}%`
+                              : info.state === 'failed'
+                                ? '下载失败'
+                                : '未下载'}
+                        </span>
+                      </div>
 
-              {ocrModel.state === 'ready' && (
-                <div className="slot-grid">
-                  <div className="field">
-                    <label>模型版本与文件</label>
-                    <span className="field-hint">
-                      {ocrModel.version || 'PP-OCRv4'}
-                      {ocrModel.files && ocrModel.files.length > 0 ? ` (${ocrModel.files.join(' · ')})` : ''}
-                    </span>
-                  </div>
-                  <div className="field">
-                    <label>本地模型路径</label>
-                    <span className="field-hint">{ocrModel.modelDir || ocrModel.dir || '应用数据目录 / models / ocr'}</span>
-                  </div>
-                  <div className="field">
-                    <label>磁盘占用</label>
-                    <span className="field-hint">{formatBytes(ocrModel.sizeBytes ?? ocrModel.totalBytes)}</span>
-                  </div>
-                </div>
-              )}
+                      <p className="card-desc">{preset.description}</p>
 
-              {ocrModel.state === 'failed' && ocrModel.error && (
-                <div className="alert-banner" role="alert">
-                  <ToolIcon name="alert" />
-                  <span>{ocrModel.error}</span>
-                </div>
-              )}
+                      {info.state === 'downloading' && (
+                        <>
+                          <div className="progress-track">
+                            <div
+                              className="progress-fill"
+                              style={{ width: `${Math.round(info.progress * 100)}%` }}
+                            />
+                          </div>
+                          <div className="ocr-progress-meta">
+                            <span>正在下载 {preset.shortLabel} 模型… {Math.round(info.progress * 100)}%</span>
+                            <span>
+                              {info.downloadedBytes
+                                ? `${formatBytes(info.downloadedBytes)} / ${formatBytes(info.totalBytes)}`
+                                : ''}
+                            </span>
+                          </div>
+                        </>
+                      )}
 
-              <div className="action-row">
-                {ocrModel.state === 'downloading' ? (
-                  <button type="button" className="btn danger" onClick={() => void handleCancelOcrDownload()}>
-                    <ToolIcon name="stop" />
-                    <span>取消下载</span>
-                  </button>
-                ) : ocrModel.state === 'ready' ? (
-                  <button
-                    type="button"
-                    className="btn danger"
-                    disabled={ocrBusy}
-                    onClick={() => void handleDeleteOcrModel()}
-                  >
-                    <ToolIcon name="clear" />
-                    <span>删除本地模型释放空间</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="btn primary"
-                    disabled={ocrBusy}
-                    onClick={() => void handleStartOcrDownload()}
-                  >
-                    <ToolIcon name="download" />
-                    <span>{isModelMissing(ocrModel.state) ? '一键下载离线 OCR 模型' : '重新下载模型'}</span>
-                  </button>
-                )}
+                      {info.state === 'ready' && (
+                        <div className="ocr-profile-meta">
+                          <span>版本：{info.version || preset.version}</span>
+                          <span>占用：{formatBytes(info.sizeBytes ?? info.totalBytes)}</span>
+                          {info.modelDir || info.dir ? (
+                            <span className="ocr-profile-dir" title={info.modelDir || info.dir || undefined}>
+                              目录：{info.modelDir || info.dir}
+                            </span>
+                          ) : null}
+                        </div>
+                      )}
+
+                      {info.state === 'failed' && info.error && (
+                        <div className="alert-banner" role="alert">
+                          <ToolIcon name="alert" />
+                          <span>{info.error}</span>
+                        </div>
+                      )}
+
+                      <div className="action-row">
+                        {!isActive && (
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() => void handleSelectOcrProfile(profile)}
+                          >
+                            设为默认档位
+                          </button>
+                        )}
+                        {info.state === 'downloading' ? (
+                          <button
+                            type="button"
+                            className="btn danger"
+                            onClick={() => void handleCancelOcrDownload(profile)}
+                          >
+                            <ToolIcon name="stop" />
+                            <span>取消下载</span>
+                          </button>
+                        ) : info.state === 'ready' ? (
+                          <button
+                            type="button"
+                            className="btn danger"
+                            disabled={busy}
+                            onClick={() => void handleDeleteOcrModel(profile)}
+                          >
+                            <ToolIcon name="clear" />
+                            <span>删除模型</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn primary"
+                            disabled={busy}
+                            onClick={() => void handleStartOcrDownload(profile)}
+                          >
+                            <ToolIcon name="download" />
+                            <span>{isModelMissing(info.state) ? `下载${preset.shortLabel}` : '重新下载'}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )
+                })}
               </div>
             </section>
 

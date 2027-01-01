@@ -71,11 +71,22 @@ fn select_active(mut cfg: Models, has_key: impl FnOnce(&str) -> Reply<bool>) -> 
     Ok(cfg)
 }
 #[tauri::command]
-pub async fn config_save(store: State<'_, Store>, input: serde_json::Value) -> Reply<()> {
-    let mut data = lock(&store)?;
-    let mut next = data.clone();
-    next.config = merge_config(&data.config, input)?;
-    save(&store, &mut data, next)
+pub async fn config_save(app: AppHandle, input: serde_json::Value) -> Reply<()> {
+    super::images::blocking(move || {
+        let store = app.state::<Store>();
+        let mut data = lock(&store)?;
+        let mut next = data.clone();
+        next.config = merge_config(&data.config, input)?;
+        let changed = next.config.ocr_profile != data.config.ocr_profile;
+        save(&store, &mut data, next)?;
+        // Serialize profile changes with config writes, including rapid A/B/A switches.
+        if changed {
+            app.state::<std::sync::Arc<crate::ocr::Models>>()
+                .switch(data.config.ocr_profile);
+        }
+        Ok(())
+    })
+    .await
 }
 
 // v1 clients only know providers, activeId and targetLanguage. Explicit null
@@ -83,6 +94,9 @@ pub async fn config_save(store: State<'_, Store>, input: serde_json::Value) -> R
 fn merge_config(old: &Models, input: serde_json::Value) -> Reply<Models> {
     let mut next: Models =
         serde_json::from_value(input.clone()).map_err(|_| invalid("模型配置格式无效"))?;
+    if input.get("ocrProfile").is_none() {
+        next.ocr_profile = old.ocr_profile;
+    }
     if input.get("engines").is_none() {
         next.engines.clone_from(&old.engines);
     }
@@ -285,6 +299,7 @@ fn register(app: &AppHandle, action: &Action, key: Key) -> Reply<()> {
         Action::Translate => "translate",
         Action::Ocr => "ocr",
         Action::Annotation => "annotation",
+        Action::SelectionTranslate => "selectionTranslate",
     };
     app.global_shortcut()
         .on_shortcut(key, move |app, _, event| {
@@ -374,6 +389,8 @@ type ActiveBindings = std::sync::Mutex<Bindings>;
 
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     let store = Store::open(app.path().app_config_dir()?.join("config.json"));
+    app.state::<std::sync::Arc<crate::ocr::Models>>()
+        .switch(store.data.lock().unwrap().config.ocr_profile);
     let shortcuts = store
         .data
         .lock()
@@ -452,6 +469,57 @@ mod tests {
     use super::*;
     fn key(s: &str) -> Key {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn selection_translate_cannot_take_another_actions_registration() {
+        let mut bindings = Bindings(vec![(Action::Pin, key("Alt+Q"))]);
+        assert!(bindings
+            .replace(
+                &Action::SelectionTranslate,
+                key("Alt+Q"),
+                |_| panic!("duplicate OS registration"),
+                |_| panic!("foreign key"),
+                || Ok(())
+            )
+            .is_err());
+        assert!(bindings
+            .replace(
+                &Action::SelectionTranslate,
+                key("Alt+W"),
+                |_| Ok(()),
+                |_| panic!("foreign key"),
+                || Ok(())
+            )
+            .is_ok());
+        assert_eq!(bindings.owned(&Action::Pin), [key("Alt+Q")]);
+        assert_eq!(bindings.owned(&Action::SelectionTranslate), [key("Alt+W")]);
+        assert!(reserved(
+            &General::default().settings.shortcuts,
+            &Action::Pin,
+            key("Alt+Q")
+        ));
+    }
+
+    #[test]
+    fn legacy_save_preserves_active_ocr_profile() {
+        let old = Models {
+            ocr_profile: OcrProfile::Server,
+            ..Models::default()
+        };
+        let mut raw = serde_json::to_value(&old).unwrap();
+        raw.as_object_mut().unwrap().remove("ocrProfile");
+        assert_eq!(
+            merge_config(&old, raw.clone()).ok().unwrap().ocr_profile,
+            OcrProfile::Server
+        );
+        raw["ocrProfile"] = "mobile".into();
+        assert_eq!(
+            merge_config(&old, raw.clone()).ok().unwrap().ocr_profile,
+            OcrProfile::Mobile
+        );
+        raw["ocrProfile"] = "invalid".into();
+        assert!(merge_config(&old, raw).is_err());
     }
 
     #[test]

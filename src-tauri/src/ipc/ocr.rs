@@ -7,7 +7,7 @@ use super::{
 use crate::{
     frames::FrameStore,
     llm::vision_content,
-    ocr::{colors, Models, Status},
+    ocr::{cluster_paragraphs, colors, Models, OcrBlock, Status},
     platform::{byte_len, Pixels},
     windows,
 };
@@ -34,27 +34,60 @@ fn progress(app: &AppHandle, status: Status) {
     let _ = app.emit("ocr:download-progress", &status);
     let _ = app.emit("ocr:status", &status);
 }
+#[derive(Deserialize)]
+pub struct ProfileInput {
+    profile: Option<OcrProfile>,
+}
+fn profile(app: &AppHandle, input: Option<ProfileInput>) -> Reply<OcrProfile> {
+    if let Some(profile) = input.and_then(|i| i.profile) {
+        return Ok(profile);
+    }
+    Ok(super::config::lock(&app.state::<crate::config::Store>())?
+        .config
+        .ocr_profile)
+}
+
 #[tauri::command]
-pub async fn ocr_model_status(app: AppHandle) -> Reply<Status> {
-    Ok(app.state::<std::sync::Arc<Models>>().status(&dir(&app)?))
+pub async fn ocr_model_status(app: AppHandle, input: Option<ProfileInput>) -> Reply<Status> {
+    images::blocking(move || {
+        let profile = profile(&app, input)?;
+        Ok(app
+            .state::<std::sync::Arc<Models>>()
+            .files(profile)
+            .status(&dir(&app)?))
+    })
+    .await
 }
 #[tauri::command]
-pub async fn ocr_model_download(app: AppHandle) -> Reply<()> {
+pub async fn ocr_model_download(app: AppHandle, input: Option<ProfileInput>) -> Reply<()> {
+    let profile = profile(&app, input)?;
     app.state::<std::sync::Arc<Models>>()
+        .files(profile)
         .download(&dir(&app)?, |s| progress(&app, s))
         .await
         .map_err(internal)
 }
 #[tauri::command]
-pub async fn ocr_model_cancel_download(app: AppHandle) -> Reply<()> {
-    app.state::<std::sync::Arc<Models>>().cancel().await;
+pub async fn ocr_model_cancel_download(app: AppHandle, input: Option<ProfileInput>) -> Reply<()> {
+    let models = app.state::<std::sync::Arc<Models>>();
+    if let Some(profile) = input.and_then(|i| i.profile) {
+        models.files(profile).cancel().await;
+        return Ok(());
+    }
+    // The legacy cancel command has no profile. A switch during download
+    // should not leave the previous profile's transfer running.
+    tokio::join!(
+        models.files(OcrProfile::Mobile).cancel(),
+        models.files(OcrProfile::Server).cancel()
+    );
     Ok(())
 }
 #[tauri::command]
-pub async fn ocr_model_delete(app: AppHandle) -> Reply<()> {
+pub async fn ocr_model_delete(app: AppHandle, input: Option<ProfileInput>) -> Reply<()> {
+    let profile = profile(&app, input)?;
     let status = app
         .state::<std::sync::Arc<Models>>()
-        .delete(&dir(&app)?)
+        .delete(&dir(&app)?, profile)
         .await
         .map_err(internal)?;
     progress(&app, status);
@@ -158,18 +191,21 @@ fn recognize(app: &AppHandle, input: Source) -> Result<Value, Value> {
             json!(internal(message))
         }
     })?;
+    Ok(recognition_result(&blocks, legacy, start))
+}
+
+fn recognition_result(blocks: &[OcrBlock], legacy: bool, start: Instant) -> Value {
     // The original Selection IPC uses region and returns the array directly.
     if legacy {
-        return Ok(json!(blocks));
+        return json!(blocks);
     }
+    let paragraphs = cluster_paragraphs(blocks);
     let full = blocks
         .iter()
         .map(|b| b.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    Ok(
-        json!({"blocks":blocks,"fullText":full,"engine":"offline_onnx","elapsedMs":start.elapsed().as_millis()}),
-    )
+    json!({"blocks":blocks,"paragraphs":paragraphs,"fullText":full,"engine":"offline_onnx","elapsedMs":start.elapsed().as_millis()})
 }
 
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -521,6 +557,89 @@ pub async fn llm_translate_blocks(app: AppHandle, input: Batch) -> Reply<Vec<Val
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn line(x: i32, y: i32, width: u32, height: u32, text: &str) -> OcrBlock {
+        let bounds = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        OcrBlock {
+            id: format!("b-{x}-{y}"),
+            text: text.into(),
+            confidence: 0.9,
+            rect: bounds.clone(),
+            bounds,
+            bg_color: "#202020".into(),
+            fg_color: "#ffffff".into(),
+        }
+    }
+    #[test]
+    fn paragraph_wire_format_preserves_lines_and_legacy_selection() {
+        let blocks = [
+            line(20, 10, 100, 20, "瞬墨支持"),
+            line(10, 35, 120, 21, " 离线识别 "),
+            line(30, 63, 80, 20, "与翻译。"),
+        ];
+        let output = recognition_result(&blocks, false, Instant::now());
+        assert_eq!(output["blocks"].as_array().unwrap().len(), 3);
+        assert_eq!(output["fullText"], "瞬墨支持\n 离线识别 \n与翻译。");
+        assert_eq!(output["paragraphs"].as_array().unwrap().len(), 1);
+        let p = &output["paragraphs"][0];
+        assert_eq!(p["text"], "瞬墨支持离线识别与翻译。");
+        assert_eq!(p["bounds"], json!({"x":10,"y":10,"width":120,"height":73}));
+        assert_eq!(p["box"], p["bounds"]);
+        assert_eq!(p["bgColor"], "#202020");
+        assert_eq!(p["fgColor"], "#ffffff");
+        assert_eq!(
+            recognition_result(&blocks, true, Instant::now()),
+            output["blocks"]
+        );
+        assert!(cluster_paragraphs(&[]).is_empty());
+    }
+    #[test]
+    fn interleaved_columns_large_gaps_and_distinct_font_sizes_are_separate() {
+        let blocks = [
+            line(125, 25, 95, 20, "two"),
+            line(5, 0, 94, 20, "左上"),
+            line(125, 0, 90, 20, "one"),
+            line(5, 25, 94, 20, "左下"),
+            line(5, 70, 94, 20, "下一段"),
+            line(5, 95, 94, 40, "标题"),
+        ];
+        let merged = cluster_paragraphs(&blocks);
+        let texts: Vec<_> = merged.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(texts, ["左上左下", "one two", "下一段", "标题"]);
+    }
+    #[test]
+    fn mixed_text_spaces_and_hyphens() {
+        let blocks: Vec<_> = [
+            "跨平台",
+            "应用Snap-",
+            "Ink ",
+            "version",
+            "2",
+            "beta",
+            "支持",
+            "中文",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, text)| line(5, i as i32 * 24, 100, 20, text))
+        .collect();
+        let merged = cluster_paragraphs(&blocks);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].text, "跨平台应用SnapInk version 2 beta支持中文");
+    }
+    #[test]
+    fn optional_profile_input_defaults_to_config() {
+        let empty: ProfileInput = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(empty.profile, None);
+        let server: ProfileInput = serde_json::from_value(json!({"profile":"server"})).unwrap();
+        assert_eq!(server.profile, Some(OcrProfile::Server));
+        assert!(serde_json::from_value::<ProfileInput>(json!({"profile":"unknown"})).is_err());
+    }
+
     #[test]
     fn stale_destroy_preserves_current_session() {
         let mut slot = Some((2, "new-frame"));

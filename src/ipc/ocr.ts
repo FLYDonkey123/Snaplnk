@@ -3,11 +3,14 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import { getTraditionalPreset, isTraditionalEngineId } from '../engine/configModel'
 import {
-  DEFAULT_OCR_MODEL_INFO,
+  createDefaultOcrModelInfo,
   normalizeModelState,
+  normalizeOcrProfile,
   normalizeProgress,
+  OCR_PROFILE_META,
   type OcrDownloadProgress,
   type OcrModelInfo,
+  type OcrProfile,
   type OcrSessionPayload,
   type OcrTab,
 } from '../engine/ocrSession'
@@ -34,31 +37,37 @@ export type {
   BlockTranslationRequest,
   BlockTranslationResult,
   OcrOpenResultInput,
+  OcrProfile,
   OcrRecognizeInput,
   OcrRecognizeResult,
   VlmImageRequest,
 }
 
-const PREVIEW_MODEL_KEY = 'snapink.preview.ocr.model'
+const PREVIEW_MODEL_KEY_PREFIX = 'snapink.preview.ocr.model.'
 const PREVIEW_SESSION_KEY = 'snapink.preview.ocr.session'
 const PREVIEW_OCR_CHANNEL = 'snapink-ocr-preview'
 
-let previewDownloadAbort: AbortController | null = null
+const previewDownloadAborts = new Map<OcrProfile, AbortController>()
 const previewProgressListeners = new Set<(progress: OcrDownloadProgress) => void>()
 
-function readPreviewModel(): OcrModelInfo {
+function previewModelKey(profile: OcrProfile): string {
+  return `${PREVIEW_MODEL_KEY_PREFIX}${profile}`
+}
+
+function readPreviewModel(profile: OcrProfile = 'mobile'): OcrModelInfo {
+  const fallback = createDefaultOcrModelInfo(profile)
   try {
-    const raw = localStorage.getItem(PREVIEW_MODEL_KEY)
-    if (!raw) return { ...DEFAULT_OCR_MODEL_INFO }
-    return { ...DEFAULT_OCR_MODEL_INFO, ...(JSON.parse(raw) as Partial<OcrModelInfo>) }
+    const raw = localStorage.getItem(previewModelKey(profile))
+    if (!raw) return fallback
+    return { ...fallback, ...(JSON.parse(raw) as Partial<OcrModelInfo>), profile }
   } catch {
-    return { ...DEFAULT_OCR_MODEL_INFO }
+    return fallback
   }
 }
 
 function writePreviewModel(info: OcrModelInfo): void {
   try {
-    localStorage.setItem(PREVIEW_MODEL_KEY, JSON.stringify(info))
+    localStorage.setItem(previewModelKey(info.profile), JSON.stringify(info))
   } catch {
     // Ignore storage errors
   }
@@ -68,13 +77,20 @@ function emitPreviewProgress(update: OcrDownloadProgress): void {
   for (const listener of previewProgressListeners) listener(update)
 }
 
-function normalizeModelInfo(raw: Partial<OcrModelInfo> | null | undefined): OcrModelInfo {
-  if (!raw || typeof raw !== 'object') return { ...DEFAULT_OCR_MODEL_INFO }
+function normalizeModelInfo(
+  raw: Partial<OcrModelInfo> | null | undefined,
+  requestedProfile: OcrProfile = 'mobile',
+): OcrModelInfo {
+  const profile = raw?.profile ? normalizeOcrProfile(raw.profile) : requestedProfile
+  const fallback = createDefaultOcrModelInfo(profile)
+  if (!raw || typeof raw !== 'object') return fallback
   const state = normalizeModelState(raw.state)
   const totalBytes = typeof raw.totalBytes === 'number' ? raw.totalBytes : undefined
   return {
+    profile,
+    availableProfiles: Array.isArray(raw.availableProfiles) ? raw.availableProfiles : ['mobile', 'server'],
     state,
-    version: raw.version ?? 'PP-OCRv4',
+    version: raw.version ?? fallback.version,
     dir: raw.dir ?? raw.modelDir ?? null,
     modelDir: raw.modelDir ?? raw.dir ?? null,
     files: Array.isArray(raw.files) ? raw.files : [],
@@ -99,8 +115,10 @@ function normalizeOcrResponse(
     }
   }
   const blocks = Array.isArray(raw.blocks) ? raw.blocks : []
+  const paragraphs = Array.isArray(raw.paragraphs) && raw.paragraphs.length > 0 ? raw.paragraphs : undefined
   return {
     blocks,
+    ...(paragraphs ? { paragraphs } : {}),
     fullText: typeof raw.fullText === 'string' ? raw.fullText : blocks.map((b) => b.text).join('\n'),
     translatedFullText: typeof raw.translatedFullText === 'string' ? raw.translatedFullText : undefined,
     engine: raw.engine || fallbackEngine,
@@ -108,23 +126,30 @@ function normalizeOcrResponse(
   }
 }
 
-export async function getOcrModelStatus(): Promise<OcrModelInfo> {
-  if (!isTauri()) return readPreviewModel()
-  const result = await invoke<Partial<OcrModelInfo>>('ocr_model_status')
-  return normalizeModelInfo(result)
+export async function getOcrModelStatus(profile?: OcrProfile): Promise<OcrModelInfo> {
+  const target = profile ?? 'mobile'
+  if (!isTauri()) return readPreviewModel(target)
+  const result = profile
+    ? await invoke<Partial<OcrModelInfo>>('ocr_model_status', { input: { profile } })
+    : await invoke<Partial<OcrModelInfo>>('ocr_model_status')
+  return normalizeModelInfo(result, target)
 }
 
-export async function startOcrModelDownload(): Promise<void> {
+export async function startOcrModelDownload(profile?: OcrProfile): Promise<void> {
+  const target = profile ?? 'mobile'
   if (!isTauri()) {
-    previewDownloadAbort?.abort()
+    previewDownloadAborts.get(target)?.abort()
     const controller = new AbortController()
-    previewDownloadAbort = controller
-    const total = 15629724
-    const files = ['det.onnx', 'rec.onnx', 'dict.txt']
-    const modelDir = 'PreviewCache/SnapInk/models/ocr'
+    previewDownloadAborts.set(target, controller)
+    const preset = OCR_PROFILE_META[target]
+    const total = preset.approxBytes
+    const files = target === 'server' ? ['det_server.onnx', 'rec_server.onnx', 'dict.txt'] : ['det.onnx', 'rec.onnx', 'dict.txt']
+    const modelDir = `PreviewCache/SnapInk/models/ocr/${target}`
     writePreviewModel({
+      profile: target,
+      availableProfiles: ['mobile', 'server'],
       state: 'downloading',
-      version: 'PP-OCRv4',
+      version: preset.version,
       dir: modelDir,
       modelDir,
       files,
@@ -135,8 +160,9 @@ export async function startOcrModelDownload(): Promise<void> {
       error: null,
     })
     emitPreviewProgress({
+      profile: target,
       state: 'downloading',
-      version: 'PP-OCRv4',
+      version: preset.version,
       dir: modelDir,
       modelDir,
       files,
@@ -147,14 +173,16 @@ export async function startOcrModelDownload(): Promise<void> {
     void (async () => {
       for (let step = 1; step <= 20; step += 1) {
         if (controller.signal.aborted) return
-        await new Promise((resolve) => window.setTimeout(resolve, 110))
+        await new Promise((resolve) => window.setTimeout(resolve, 90))
         if (controller.signal.aborted) return
         const progress = step / 20
         const downloadedBytes = Math.round(total * progress)
         if (step === 20) {
           const ready: OcrModelInfo = {
+            profile: target,
+            availableProfiles: ['mobile', 'server'],
             state: 'ready',
-            version: 'PP-OCRv4',
+            version: preset.version,
             dir: modelDir,
             modelDir,
             files,
@@ -166,8 +194,9 @@ export async function startOcrModelDownload(): Promise<void> {
           }
           writePreviewModel(ready)
           emitPreviewProgress({
+            profile: target,
             state: 'ready',
-            version: 'PP-OCRv4',
+            version: preset.version,
             dir: modelDir,
             modelDir,
             files,
@@ -177,8 +206,9 @@ export async function startOcrModelDownload(): Promise<void> {
           })
         } else {
           emitPreviewProgress({
+            profile: target,
             state: 'downloading',
-            version: 'PP-OCRv4',
+            version: preset.version,
             dir: modelDir,
             modelDir,
             files,
@@ -191,44 +221,64 @@ export async function startOcrModelDownload(): Promise<void> {
     })()
     return
   }
-  await invoke<void>('ocr_model_download')
+  if (profile) {
+    await invoke<void>('ocr_model_download', { input: { profile } })
+  } else {
+    await invoke<void>('ocr_model_download')
+  }
 }
 
-export async function cancelOcrModelDownload(): Promise<void> {
+export async function cancelOcrModelDownload(profile?: OcrProfile): Promise<void> {
   if (!isTauri()) {
-    previewDownloadAbort?.abort()
-    previewDownloadAbort = null
-    writePreviewModel({ ...DEFAULT_OCR_MODEL_INFO })
-    emitPreviewProgress({ state: 'not_downloaded', progress: 0, downloadedBytes: 0 })
+    const targets: OcrProfile[] = profile ? [profile] : ['mobile', 'server']
+    for (const p of targets) {
+      previewDownloadAborts.get(p)?.abort()
+      previewDownloadAborts.delete(p)
+      const current = readPreviewModel(p)
+      if (current.state === 'downloading') {
+        writePreviewModel(createDefaultOcrModelInfo(p))
+        emitPreviewProgress({ profile: p, state: 'not_downloaded', progress: 0, downloadedBytes: 0 })
+      }
+    }
     return
   }
-  await invoke<void>('ocr_model_cancel_download')
+  if (profile) {
+    await invoke<void>('ocr_model_cancel_download', { input: { profile } })
+  } else {
+    await invoke<void>('ocr_model_cancel_download')
+  }
 }
 
-export async function deleteOcrModel(): Promise<void> {
+export async function deleteOcrModel(profile?: OcrProfile): Promise<void> {
+  const target = profile ?? 'mobile'
   if (!isTauri()) {
-    previewDownloadAbort?.abort()
-    previewDownloadAbort = null
-    writePreviewModel({ ...DEFAULT_OCR_MODEL_INFO })
-    emitPreviewProgress({ state: 'not_downloaded', progress: 0, downloadedBytes: 0 })
+    previewDownloadAborts.get(target)?.abort()
+    previewDownloadAborts.delete(target)
+    writePreviewModel(createDefaultOcrModelInfo(target))
+    emitPreviewProgress({ profile: target, state: 'not_downloaded', progress: 0, downloadedBytes: 0 })
     return
   }
-  await invoke<void>('ocr_model_delete')
+  if (profile) {
+    await invoke<void>('ocr_model_delete', { input: { profile } })
+  } else {
+    await invoke<void>('ocr_model_delete')
+  }
 }
 
 export async function recognizeOcr(input: OcrRecognizeInput): Promise<OcrRecognizeResult> {
   if (!isTauri()) {
-    const model = readPreviewModel()
-    if (model.state !== 'ready') {
+    const mobileModel = readPreviewModel('mobile')
+    const serverModel = readPreviewModel('server')
+    if (mobileModel.state !== 'ready' && serverModel.state !== 'ready') {
       throw { code: 'MODEL_NOT_DOWNLOADED', message: 'MODEL_NOT_DOWNLOADED: 离线 OCR 模型尚未下载或校验失败' }
     }
-    await new Promise((resolve) => window.setTimeout(resolve, 260))
+    await new Promise((resolve) => window.setTimeout(resolve, 220))
     const blocks: TextBlock[] = [
       {
         id: 'b-1',
         text: 'SnapInk Desktop Capture & Translation',
-        box: { x: 42, y: 38, width: 410, height: 36 },
-        bounds: { x: 42, y: 38, width: 410, height: 36 },
+        box: { x: 42, y: 38, width: 410, height: 34 },
+        bounds: { x: 42, y: 38, width: 410, height: 34 },
         confidence: 0.98,
         bgColor: '#e8f3ff',
         fgColor: '#1a1a1a',
@@ -236,8 +286,8 @@ export async function recognizeOcr(input: OcrRecognizeInput): Promise<OcrRecogni
       {
         id: 'b-2',
         text: 'Instant offline OCR paired with streaming LLM',
-        box: { x: 42, y: 92, width: 430, height: 30 },
-        bounds: { x: 42, y: 92, width: 430, height: 30 },
+        box: { x: 42, y: 92, width: 430, height: 28 },
+        bounds: { x: 42, y: 92, width: 430, height: 28 },
         confidence: 0.96,
         bgColor: '#edf4ff',
         fgColor: '#1a1a1a',
@@ -245,15 +295,36 @@ export async function recognizeOcr(input: OcrRecognizeInput): Promise<OcrRecogni
       {
         id: 'b-3',
         text: 'Supports in-place overlay and side-by-side comparison.',
-        box: { x: 42, y: 132, width: 460, height: 30 },
-        bounds: { x: 42, y: 132, width: 460, height: 30 },
+        box: { x: 42, y: 126, width: 460, height: 28 },
+        bounds: { x: 42, y: 126, width: 460, height: 28 },
         confidence: 0.95,
         bgColor: '#f1f3ff',
         fgColor: '#1a1a1a',
       },
     ]
+    const paragraphs: TextBlock[] = [
+      {
+        id: 'p-1',
+        text: 'SnapInk Desktop Capture & Translation',
+        box: { x: 42, y: 38, width: 410, height: 34 },
+        bounds: { x: 42, y: 38, width: 410, height: 34 },
+        confidence: 0.98,
+        bgColor: '#e8f3ff',
+        fgColor: '#1a1a1a',
+      },
+      {
+        id: 'p-2',
+        text: 'Instant offline OCR paired with streaming LLM Supports in-place overlay and side-by-side comparison.',
+        box: { x: 42, y: 92, width: 460, height: 62 },
+        bounds: { x: 42, y: 92, width: 460, height: 62 },
+        confidence: 0.96,
+        bgColor: '#eff4ff',
+        fgColor: '#1a1a1a',
+      },
+    ]
     return {
       blocks,
+      paragraphs,
       fullText: blocks.map((b) => b.text).join('\n'),
       engine: 'offline_onnx',
       elapsedMs: 148,
@@ -267,11 +338,13 @@ export async function translateBlocks(input: BlockTranslationRequest): Promise<B
   const targetId = input.engineId || input.providerId || ''
   if (!isTauri()) {
     const isTraditional = isTraditionalEngineId(targetId)
-    await new Promise((resolve) => window.setTimeout(resolve, isTraditional ? 120 : 300))
+    await new Promise((resolve) => window.setTimeout(resolve, isTraditional ? 110 : 280))
     const dict: Record<string, string> = {
       'SnapInk Desktop Capture & Translation': '瞬墨桌面截屏与翻译',
       'Instant offline OCR paired with streaming LLM': '极速离线 OCR 与双轨翻译协同',
       'Supports in-place overlay and side-by-side comparison.': '支持原图覆写与原文译文双向对照。',
+      'Instant offline OCR paired with streaming LLM Supports in-place overlay and side-by-side comparison.':
+        '极速离线 OCR 与双轨翻译协同工作，完整支持段落级原图覆写与原文译文双向对照。',
     }
     const tag = isTraditional
       ? getTraditionalPreset(targetId)?.shortLabel ?? targetId
@@ -293,7 +366,7 @@ export async function translateBlocks(input: BlockTranslationRequest): Promise<B
 
 export async function translateImageWithVlm(input: VlmImageRequest): Promise<OcrRecognizeResult> {
   if (!isTauri()) {
-    await new Promise((resolve) => window.setTimeout(resolve, 340))
+    await new Promise((resolve) => window.setTimeout(resolve, 320))
     const blocks: TextBlock[] = [
       {
         id: 'vlm-1',
@@ -314,6 +387,7 @@ export async function translateImageWithVlm(input: VlmImageRequest): Promise<Ocr
     ]
     return {
       blocks,
+      paragraphs: blocks,
       fullText: blocks.map((b) => b.text).join('\n'),
       translatedFullText: blocks.map((b) => b.translatedText ?? '').join('\n'),
       engine: 'vlm',

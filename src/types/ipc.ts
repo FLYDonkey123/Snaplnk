@@ -2,8 +2,9 @@
 export type FrameFormat = "rgba" | "png" | "bmp"
 export type CaptureMode = "capture" | "translate" | "ocr"
 export type AnnotationMode = "draw" | "passthrough"
-export type Action = "capture" | "pin" | "annotation" | "translate" | "ocr"
+export type Action = "capture" | "pin" | "annotation" | "translate" | "ocr" | "selectionTranslate"
 export type ModelState = "missing" | "not_downloaded" | "downloading" | "ready" | "failed" | "error"
+export type OcrProfile = "mobile" | "server"
 export type ThemeMode = "system" | "light" | "dark"
 export type TranslatorKind = "llm" | "traditional"
 export type TraditionalEngineId = "bing" | "google" | "tencent" | "baidu" | "youdao" | "deepl"
@@ -157,6 +158,7 @@ export interface Config {
   systemPrompt?: string
   engines?: TraditionalEngineConfig[]
   activeTranslator?: ActiveTranslator | null
+  ocrProfile?: OcrProfile
 }
 
 export interface ProviderRef {
@@ -206,9 +208,25 @@ export interface StreamChunk {
   error: IpcError | null
 }
 
+export interface OcrProfileInput {
+  profile?: OcrProfile
+}
+
+export interface OcrProfileSummary {
+  profile: OcrProfile
+  label?: string
+  version?: string
+  state?: ModelState
+  sizeBytes?: number
+  totalBytes?: number
+  downloadedBytes?: number
+}
+
 export interface OcrStatus {
   state: ModelState
   progress: number
+  profile?: OcrProfile
+  availableProfiles?: Array<OcrProfile | OcrProfileSummary>
   version?: string
   dir?: string
   modelDir?: string
@@ -238,10 +256,22 @@ export interface OcrRecognizeInput {
 
 export interface OcrRecognizeResult {
   blocks: TextBlock[]
+  paragraphs?: TextBlock[]
   fullText: string
   translatedFullText?: string
   engine: "offline_onnx" | "vlm" | string
   elapsedMs: number
+}
+
+export interface BubbleSession {
+  sessionId: string
+  text: string
+  x: number
+  y: number
+}
+
+export interface TranslatePrefill {
+  text: string
 }
 
 export interface VlmImageRequest {
@@ -356,15 +386,19 @@ export interface Commands {
   llm_test_connection: { input: ConnectionProbe, result: number }
   llm_translate_stream: { input: TextTranslation, result: void }
   llm_cancel_stream: { input: StreamCancel, result: void }
-  ocr_model_status: { input: void, result: OcrStatus }
-  ocr_model_download: { input: void, result: void }
-  ocr_model_cancel_download: { input: void, result: void }
-  ocr_model_delete: { input: void, result: void }
+  ocr_model_status: { input: OcrProfileInput | void, result: OcrStatus }
+  ocr_model_download: { input: OcrProfileInput | void, result: void }
+  ocr_model_cancel_download: { input: OcrProfileInput | void, result: void }
+  ocr_model_delete: { input: OcrProfileInput | void, result: void }
   ocr_recognize: { input: OcrRecognizeInput, result: OcrRecognizeResult | TextBlock[] }
   llm_translate_blocks: { input: BlockTranslationRequest, result: BlockTranslationResult[] }
   vlm_translate_image: { input: VlmImageRequest, result: OcrRecognizeResult }
   ocr_open_result: { input: OcrOpenResultInput, result: void }
   ocr_get_session: { input: void, result: OcrSession | null }
+  bubble_get_session: { input: void, result: BubbleSession | null }
+  bubble_close: { input: void, result: void }
+  bubble_expand_to_translate: { input: TranslatePrefill, result: void }
+  translate_get_prefill: { input: void, result: TranslatePrefill | null }
   settings_get: { input: void, result: Settings }
   settings_update: { input: Preferences, result: Settings }
   shortcut_update: { input: Shortcut, result: void }
@@ -381,6 +415,8 @@ export interface Events {
   "ocr:status": OcrStatus
   "ocr:session": OcrSession
   "ocr:download-progress": OcrStatus
+  "bubble:session": BubbleSession
+  "translate:prefill": TranslatePrefill
   "settings:changed": Settings
   "shortcut:conflict": Shortcut
 }

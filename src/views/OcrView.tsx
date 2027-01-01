@@ -17,18 +17,25 @@ import {
   type ExtendedConfigMeta,
 } from '../engine/configModel'
 import {
-  applyOcrDownloadProgress,
+  aggregateBlocksIntoParagraphs,
+  applyProfileDownloadProgress,
   computeOverlayFontSize,
-  DEFAULT_OCR_MODEL_INFO,
+  createDefaultOcrModelInfo,
+  createDefaultOcrModelMap,
   exportOverlayPng,
   formatBytes,
   hasRenderableOverlayBoxes,
   isModelMissing,
   isModelNotDownloadedError,
   mergeBlockLines,
+  normalizeOcrProfile,
+  OCR_PROFILE_META,
+  resolveBlocksForGranularity,
   sampleBlockColors,
+  type OcrDisplayGranularity,
   type OcrEngineTrack,
   type OcrModelInfo,
+  type OcrProfile,
   type OcrSessionPayload,
   type OcrTab,
   type OcrTextBlock,
@@ -146,34 +153,47 @@ function parseVlmStructuredBlocks(raw: unknown, imgWidth: number, imgHeight: num
   list.forEach((entry, idx) => {
     if (!entry || typeof entry !== 'object') return
     const item = entry as Record<string, unknown>
-    const explicitBox = isValidRectObj(item.box) ? item.box : null
+    const text = typeof item.text === 'string' ? item.text : ''
+    const translatedText =
+      typeof item.translatedText === 'string'
+        ? item.translatedText
+        : typeof item.translation === 'string'
+          ? item.translation
+          : ''
+    const explicitBox = isValidRectObj(item.box)
+      ? item.box
+      : isValidRectObj(item.rect)
+        ? item.rect
+        : null
     const fallbackBounds = isValidRectObj(item.bounds) ? item.bounds : null
     const chosen = explicitBox ?? fallbackBounds
-    if (!chosen) return
-    const coversWholeImage =
+    if (!chosen && !text.trim() && !translatedText.trim()) return
+
+    const syntheticFullImage =
+      !explicitBox &&
+      Boolean(fallbackBounds) &&
       list.length === 1 &&
       imgWidth > 0 &&
       imgHeight > 0 &&
-      Number(chosen.x ?? 0) <= 1 &&
-      Number(chosen.y ?? 0) <= 1 &&
-      chosen.width >= imgWidth - 1 &&
-      chosen.height >= imgHeight - 1
+      Number(fallbackBounds!.x ?? 0) <= 1 &&
+      Number(fallbackBounds!.y ?? 0) <= 1 &&
+      fallbackBounds!.width >= imgWidth - 1 &&
+      fallbackBounds!.height >= imgHeight - 1
+
+    const hasBox = Boolean(chosen) && !syntheticFullImage
     out.push({
       id: typeof item.id === 'string' && item.id ? item.id : `vlm-${idx + 1}`,
-      text: typeof item.text === 'string' ? item.text : '',
-      translatedText:
-        typeof item.translatedText === 'string'
-          ? item.translatedText
-          : typeof item.translation === 'string'
-            ? item.translation
-            : '',
-      bounds: {
-        x: Number(chosen.x ?? 0),
-        y: Number(chosen.y ?? 0),
-        width: chosen.width,
-        height: chosen.height,
-      },
-      hasBox: Boolean(explicitBox) && !coversWholeImage,
+      text,
+      translatedText,
+      bounds: chosen
+        ? {
+            x: Number(chosen.x ?? 0),
+            y: Number(chosen.y ?? 0),
+            width: chosen.width,
+            height: chosen.height,
+          }
+        : { x: 0, y: 0, width: 0, height: 0 },
+      hasBox,
       confidence: typeof item.confidence === 'number' ? item.confidence : 0.95,
       bgColor: typeof item.bgColor === 'string' ? item.bgColor : '#ffffff',
       fgColor: typeof item.fgColor === 'string' ? item.fgColor : '#1a1a1a',
@@ -191,6 +211,7 @@ export function OcrView() {
   const [session, setSession] = useState<OcrSessionPayload | null>(() => parseInitialSessionFromUrl())
   const [tab, setTab] = useState<OcrTab>(() => parseInitialSessionFromUrl()?.initialTab ?? 'translate')
   const [viewMode, setViewMode] = useState<TranslateViewMode>('overlay')
+  const [granularity, setGranularity] = useState<OcrDisplayGranularity>('paragraph')
   const [engineTrack, setEngineTrack] = useState<OcrEngineTrack>('ocr_llm')
   const [targetLang, setTargetLang] = useState<TargetLanguageCode>('zh-CN')
   const [smartMerge, setSmartMerge] = useState(true)
@@ -198,8 +219,9 @@ export function OcrView() {
   const [imageUrl, setImageUrl] = useState<string | null>(null)
   const [imageSize, setImageSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 })
   const [displaySize, setDisplaySize] = useState<{ width: number; height: number }>({ width: 0, height: 0 })
-  const [modelInfo, setModelInfo] = useState<OcrModelInfo>(DEFAULT_OCR_MODEL_INFO)
-  const [blocks, setBlocks] = useState<OcrTextBlock[]>([])
+  const [ocrModels, setOcrModels] = useState<Record<OcrProfile, OcrModelInfo>>(createDefaultOcrModelMap)
+  const [lineBlocks, setLineBlocks] = useState<OcrTextBlock[]>([])
+  const [paragraphBlocks, setParagraphBlocks] = useState<OcrTextBlock[]>([])
   const [ocrEditableText, setOcrEditableText] = useState('')
   const [vlmStream, setVlmStream] = useState<StreamState>(createInitialStreamState)
 
@@ -225,6 +247,21 @@ export function OcrView() {
   const autoRunAfterDownloadRef = useRef(false)
   const configRef = useRef(config)
   configRef.current = config
+  const granularityRef = useRef<OcrDisplayGranularity>(granularity)
+  granularityRef.current = granularity
+  const lineBlocksRef = useRef<OcrTextBlock[]>(lineBlocks)
+  lineBlocksRef.current = lineBlocks
+  const paragraphBlocksRef = useRef<OcrTextBlock[]>(paragraphBlocks)
+  paragraphBlocksRef.current = paragraphBlocks
+  const activeOcrProfile: OcrProfile = normalizeOcrProfile(config.ocrProfile)
+  const activeOcrProfileRef = useRef<OcrProfile>(activeOcrProfile)
+  activeOcrProfileRef.current = activeOcrProfile
+  const modelInfo = ocrModels[activeOcrProfile]
+  const modelOpSeqRef = useRef<Record<OcrProfile, number>>({ mobile: 0, server: 0 })
+  const blocks = useMemo(
+    () => resolveBlocksForGranularity(lineBlocks, paragraphBlocks, granularity),
+    [lineBlocks, paragraphBlocks, granularity],
+  )
   const configLoadedRef = useRef(false)
   const translatorRef = useRef<ActiveTranslator | null>(null)
   const lastDiskActiveKeyRef = useRef<string | null>(null)
@@ -281,6 +318,17 @@ export function OcrView() {
       setMeta(nextMeta)
       setSecretStatus(secrets)
       setTargetLang(normalizeTargetLanguage(loaded.targetLanguage))
+      const nextProfile = normalizeOcrProfile(loaded.ocrProfile)
+      const profileChanged = activeOcrProfileRef.current !== nextProfile
+      activeOcrProfileRef.current = nextProfile
+      if (profileChanged) setModelMissingError(false)
+      void getOcrModelStatus(nextProfile)
+        .then((info) => {
+          if (aliveRef.current) {
+            setOcrModels((prev) => ({ ...prev, [nextProfile]: info }))
+          }
+        })
+        .catch(() => {})
 
       const diskChanged = lastDiskActiveKeyRef.current !== null && diskKey !== lastDiskActiveKeyRef.current
       lastDiskActiveKeyRef.current = diskKey
@@ -324,11 +372,12 @@ export function OcrView() {
     aliveRef.current = true
 
     void refreshConfigAndSecrets({ blockPipelineUntilReady: true })
-    void getOcrModelStatus()
-      .then((info) => {
-        if (alive) setModelInfo(info)
-      })
-      .catch(() => {})
+    void Promise.all([
+      getOcrModelStatus('mobile').catch(() => createDefaultOcrModelInfo('mobile')),
+      getOcrModelStatus('server').catch(() => createDefaultOcrModelInfo('server')),
+    ]).then(([mobile, server]) => {
+      if (alive) setOcrModels({ mobile, server })
+    })
 
     const onFocus = () => {
       void refreshConfigAndSecrets()
@@ -352,7 +401,8 @@ export function OcrView() {
       setDisplaySize({ width: 0, height: 0 })
       setSession(incoming)
       setTab(incoming.initialTab ?? 'translate')
-      setBlocks([])
+      setLineBlocks([])
+      setParagraphBlocks([])
       setOcrEditableText('')
       setLastRunMeta(null)
       setErrorMessage(null)
@@ -379,20 +429,24 @@ export function OcrView() {
 
     const offProgress = subscribeOcrDownloadProgress((update) => {
       if (!alive) return
-      setModelInfo((prev) => {
-        const next = applyOcrDownloadProgress(prev, update)
-        if (next.state === 'ready' && prev.state !== 'ready') {
-          setModelMissingError(false)
-          if (autoRunAfterDownloadRef.current) {
+      const targetProfile = update.profile ? normalizeOcrProfile(update.profile) : activeOcrProfileRef.current
+      setOcrModels((prev) => {
+        const prevSlot = prev[targetProfile]
+        const nextMap = applyProfileDownloadProgress(prev, update, targetProfile)
+        if (nextMap[targetProfile].state === 'ready' && prevSlot.state !== 'ready') {
+          if (targetProfile === activeOcrProfileRef.current) {
+            setModelMissingError(false)
+          }
+          if (autoRunAfterDownloadRef.current && targetProfile === activeOcrProfileRef.current) {
             autoRunAfterDownloadRef.current = false
-            void getOcrModelStatus()
+            void getOcrModelStatus(targetProfile)
               .then((fresh) => {
-                if (alive) setModelInfo(fresh)
+                if (alive) setOcrModels((curr) => ({ ...curr, [targetProfile]: fresh }))
               })
               .catch(() => {})
           }
         }
-        return next
+        return nextMap
       })
     })
 
@@ -543,11 +597,49 @@ export function OcrView() {
     [config],
   )
 
+  async function translateGranularityBlocks(
+    targetGranularity: OcrDisplayGranularity,
+    sourceBlocks: readonly OcrTextBlock[],
+    options?: { lang?: TargetLanguageCode; translator?: ActiveTranslator; seq?: number },
+  ): Promise<void> {
+    if (sourceBlocks.length === 0) return
+    const runLang = options?.lang ?? targetLang
+    const runTranslator = options?.translator ?? translatorRef.current
+    const currentConfig = configRef.current
+    if (!runTranslator) {
+      throw { code: 'notFound', message: '尚未选择可用的翻译引擎，请重试加载配置或前往设置中心检查' }
+    }
+    const seq = options?.seq ?? ++runSeqRef.current
+    const translated = await translateBlocks({
+      providerId: runTranslator.id,
+      blocks: sourceBlocks.map((b) => ({ id: b.id, text: b.text })),
+      targetLanguage: runLang,
+      ...(runTranslator.kind === 'llm' ? { systemPrompt: currentConfig.systemPrompt } : {}),
+    })
+    if (seq !== runSeqRef.current) return
+    const byId = new Map(translated.map((item) => [item.id, item.translatedText ?? item.text]))
+    const applyTranslations = (prev: OcrTextBlock[]) =>
+      prev.map((block, idx) => ({
+        ...block,
+        translatedText:
+          byId.get(block.id) ??
+          translated[idx]?.translatedText ??
+          translated[idx]?.text ??
+          block.translatedText,
+      }))
+    if (targetGranularity === 'paragraph') {
+      setParagraphBlocks(applyTranslations)
+    } else {
+      setLineBlocks(applyTranslations)
+    }
+  }
+
   async function executePipeline(override?: {
     tab?: OcrTab
     track?: OcrEngineTrack
     lang?: TargetLanguageCode
     translator?: ActiveTranslator
+    granularity?: OcrDisplayGranularity
   }) {
     const currentSession = session
     if (!currentSession || imageSize.width <= 0 || imageSize.height <= 0) return
@@ -556,7 +648,6 @@ export function OcrView() {
     const runTrack = override?.track ?? engineTrack
     const runLang = override?.lang ?? targetLang
     const runTranslator = override?.translator ?? translatorRef.current
-    const currentConfig = configRef.current
     const seq = ++runSeqRef.current
 
     if (runTab === 'translate' && !configLoadedRef.current) {
@@ -588,7 +679,8 @@ export function OcrView() {
         const started = beginStream(requestId)
         vlmStreamRef.current = started
         setVlmStream(started)
-        setBlocks([])
+        setLineBlocks([])
+        setParagraphBlocks([])
 
         const response = await translateImageWithVlm({
           frameId: currentSession.frameId,
@@ -613,7 +705,8 @@ export function OcrView() {
                     : { bgColor: block.bgColor, fgColor: block.fgColor }
             return { ...block, bgColor: colors.bgColor, fgColor: colors.fgColor }
           })
-          setBlocks(sampled)
+          setLineBlocks(sampled)
+          setParagraphBlocks(aggregateBlocksIntoParagraphs(sampled))
           if (!hasRenderableOverlayBoxes(sampled, imageSize.width, imageSize.height)) {
             setViewMode('split')
             notify('当前视觉模型未返回文字坐标，已自动切换为「原文·译文对比」视图')
@@ -647,8 +740,12 @@ export function OcrView() {
       } catch (error) {
         if (seq !== runSeqRef.current) return
         if (isModelNotDownloadedError(error)) {
+          const profile = activeOcrProfileRef.current
           setModelMissingError(true)
-          setModelInfo((prev) => ({ ...prev, state: 'not_downloaded' }))
+          setOcrModels((prev) => ({
+            ...prev,
+            [profile]: { ...prev[profile], profile, state: 'not_downloaded' },
+          }))
           setLoading(false)
           return
         }
@@ -657,55 +754,55 @@ export function OcrView() {
       if (seq !== runSeqRef.current) return
       setLastRunMeta({ engine: ocrResult.engine || 'offline_onnx', elapsedMs: ocrResult.elapsedMs })
 
-      const enriched: OcrTextBlock[] = ocrResult.blocks.map((raw, idx) => {
-        const box = raw.box ?? raw.bounds
-        const colors =
-          raw.bgColor && raw.fgColor
-            ? { bgColor: raw.bgColor, fgColor: raw.fgColor }
-            : baseCanvasRef.current
-              ? sampleBlockColors(baseCanvasRef.current, box)
-              : { bgColor: '#ffffff', fgColor: '#1a1a1a' }
-        return {
-          id: raw.id || `ocr-${idx + 1}`,
-          text: raw.text,
-          translatedText: raw.translatedText ?? '',
-          bounds: box,
-          confidence: raw.confidence,
-          bgColor: colors.bgColor,
-          fgColor: colors.fgColor,
-        }
-      })
-      setBlocks(enriched)
+      const enrichRaw = (rawList: readonly import('../types/ipc').TextBlock[], prefix: string): OcrTextBlock[] =>
+        rawList.map((raw, idx) => {
+          const box = raw.box ?? raw.bounds
+          const colors =
+            raw.bgColor && raw.fgColor
+              ? { bgColor: raw.bgColor, fgColor: raw.fgColor }
+              : baseCanvasRef.current
+                ? sampleBlockColors(baseCanvasRef.current, box)
+                : { bgColor: '#ffffff', fgColor: '#1a1a1a' }
+          return {
+            id: raw.id || `${prefix}-${idx + 1}`,
+            text: raw.text,
+            translatedText: raw.translatedText ?? '',
+            bounds: box,
+            confidence: raw.confidence,
+            bgColor: colors.bgColor,
+            fgColor: colors.fgColor,
+          }
+        })
 
-      if (runTab === 'ocr' || enriched.length === 0) {
+      const enrichedLines = enrichRaw(ocrResult.blocks, 'ocr')
+      const enrichedParagraphs: OcrTextBlock[] =
+        ocrResult.paragraphs && ocrResult.paragraphs.length > 0
+          ? enrichRaw(ocrResult.paragraphs, 'para')
+          : aggregateBlocksIntoParagraphs(enrichedLines).map((para) => {
+              if (!baseCanvasRef.current || para.hasBox === false) return para
+              const sampled = sampleBlockColors(baseCanvasRef.current, para.bounds)
+              return { ...para, bgColor: sampled.bgColor, fgColor: sampled.fgColor }
+            })
+
+      lineBlocksRef.current = enrichedLines
+      paragraphBlocksRef.current = enrichedParagraphs
+      setLineBlocks(enrichedLines)
+      setParagraphBlocks(enrichedParagraphs)
+
+      // Read the latest granularity ref AFTER OCR resolves so mid-OCR toggles translate the active view
+      const effectiveGranularity = override?.granularity ?? granularityRef.current
+      const activeList = resolveBlocksForGranularity(enrichedLines, enrichedParagraphs, effectiveGranularity)
+      if (runTab === 'ocr' || activeList.length === 0) {
         setLoading(false)
         return
       }
 
-      if (!runTranslator) {
-        throw { code: 'notFound', message: '尚未选择可用的翻译引擎，请重试加载配置或前往设置中心检查' }
-      }
-
-      const translated = await translateBlocks({
-        providerId: runTranslator.id,
-        blocks: enriched.map((b) => ({ id: b.id, text: b.text })),
-        targetLanguage: runLang,
-        ...(runTranslator.kind === 'llm' ? { systemPrompt: currentConfig.systemPrompt } : {}),
+      await translateGranularityBlocks(effectiveGranularity, activeList, {
+        lang: runLang,
+        translator: runTranslator ?? undefined,
+        seq,
       })
-      if (seq !== runSeqRef.current) return
-
-      const byId = new Map(translated.map((item) => [item.id, item.translatedText ?? item.text]))
-      setBlocks((prev) =>
-        prev.map((block, idx) => ({
-          ...block,
-          translatedText:
-            byId.get(block.id) ??
-            translated[idx]?.translatedText ??
-            translated[idx]?.text ??
-            block.translatedText,
-        })),
-      )
-      setLoading(false)
+      if (seq === runSeqRef.current) setLoading(false)
     } catch (error) {
       if (seq !== runSeqRef.current) return
       if (vlmStreamRef.current.activeRequestId) {
@@ -723,34 +820,75 @@ export function OcrView() {
     }
   }
 
-  // Trigger pipeline only after config_get succeeded (or on pure OCR tab) and the current frame canvas has decoded
+  // Trigger pipeline only after config_get succeeded (or on pure OCR tab) and the current frame canvas has decoded.
+  // Include activeOcrProfile so switching between two already-ready profiles triggers fresh recognition.
   useEffect(() => {
     if (!imageUrl || imageSize.width <= 0 || imageSize.height <= 0) return
     if (!session || canvasFrameIdRef.current !== session.frameId) return
     if (tab === 'translate' && configState !== 'ready') return
     void executePipeline()
-  }, [configState, tab, imageUrl, imageSize.width, imageSize.height, session?.frameId, modelInfo.state === 'ready'])
+  }, [configState, tab, imageUrl, imageSize.width, imageSize.height, session?.frameId, activeOcrProfile, modelInfo.state === 'ready'])
 
   async function handleDownloadModel() {
+    const profile = activeOcrProfileRef.current
+    const opSeq = ++modelOpSeqRef.current[profile]
     autoRunAfterDownloadRef.current = true
-    setModelInfo((prev) => ({ ...prev, state: 'downloading', progress: 0, error: null }))
+    setOcrModels((prev) => ({
+      ...prev,
+      [profile]: { ...prev[profile], profile, state: 'downloading', progress: 0, error: null },
+    }))
     try {
-      await startOcrModelDownload()
+      await startOcrModelDownload(profile)
     } catch (error) {
+      if (modelOpSeqRef.current[profile] !== opSeq) return
       autoRunAfterDownloadRef.current = false
-      setModelInfo((prev) => ({ ...prev, state: 'failed', error: errorText(error) }))
+      setOcrModels((prev) => ({
+        ...prev,
+        [profile]: { ...prev[profile], profile, state: 'failed', error: errorText(error) },
+      }))
       notify(errorText(error))
     }
   }
 
   async function handleCancelDownload() {
+    const profile = activeOcrProfileRef.current
+    const opSeq = ++modelOpSeqRef.current[profile]
     autoRunAfterDownloadRef.current = false
     try {
-      await cancelOcrModelDownload()
-      setModelInfo((prev) => ({ ...prev, state: 'missing', progress: 0, error: null }))
+      await cancelOcrModelDownload(profile)
+      if (modelOpSeqRef.current[profile] !== opSeq) return
+      setOcrModels((prev) => ({
+        ...prev,
+        [profile]: { ...prev[profile], profile, state: 'not_downloaded', progress: 0, error: null },
+      }))
       notify('已取消下载')
     } catch (error) {
+      if (modelOpSeqRef.current[profile] !== opSeq) return
       notify(errorText(error))
+    }
+  }
+
+  async function handleGranularityChange(next: OcrDisplayGranularity) {
+    if (next === granularityRef.current) return
+    granularityRef.current = next
+    setGranularity(next)
+    setActiveBlockId(null)
+    setHoverTip(null)
+    if (tab !== 'translate' || engineTrack !== 'ocr_llm' || !configLoadedRef.current) return
+    const targetList = resolveBlocksForGranularity(lineBlocksRef.current, paragraphBlocksRef.current, next)
+    if (targetList.length === 0) return
+    const needsTranslation = targetList.some((b) => !b.translatedText.trim())
+    if (!needsTranslation) return
+    const seq = ++runSeqRef.current
+    setLoading(true)
+    setErrorMessage(null)
+    try {
+      await translateGranularityBlocks(next, targetList, { seq })
+      if (seq === runSeqRef.current) setLoading(false)
+    } catch (error) {
+      if (seq !== runSeqRef.current) return
+      setErrorMessage(errorText(error))
+      setLoading(false)
     }
   }
 
@@ -778,6 +916,8 @@ export function OcrView() {
 
   function handleTargetLangChange(nextLang: TargetLanguageCode) {
     setTargetLang(nextLang)
+    setLineBlocks((prev) => prev.map((b) => ({ ...b, translatedText: '' })))
+    setParagraphBlocks((prev) => prev.map((b) => ({ ...b, translatedText: '' })))
     if (tab === 'translate') {
       void executePipeline({ lang: nextLang })
     }
@@ -816,6 +956,8 @@ export function OcrView() {
       saveConfigPromiseRef.current = saveTask
     }
     if (rerun && tab === 'translate' && engineTrack === 'ocr_llm' && configLoadedRef.current) {
+      setLineBlocks((prev) => prev.map((b) => ({ ...b, translatedText: '' })))
+      setParagraphBlocks((prev) => prev.map((b) => ({ ...b, translatedText: '' })))
       void executePipeline({ translator: next })
     }
   }
@@ -849,8 +991,19 @@ export function OcrView() {
     }
   }
 
+  function isExportTranslationIncomplete(): boolean {
+    if (loading) return true
+    if (tab !== 'translate') return false
+    const boxed = blocks.filter((b) => b.hasBox !== false && b.bounds.width > 0 && b.bounds.height > 0)
+    return boxed.length > 0 && boxed.some((b) => !b.translatedText.trim())
+  }
+
   async function handlePinOverlay() {
     if (!session || !baseCanvasRef.current || busyAction) return
+    if (isExportTranslationIncomplete()) {
+      notify('译文尚未生成完成，请等待翻译完成后再贴图')
+      return
+    }
     const targetFrameId = session.frameId
     if (canvasFrameIdRef.current !== targetFrameId || imageSize.width <= 0 || imageSize.height <= 0) {
       notify('画面正在更新，请稍后再试')
@@ -882,6 +1035,10 @@ export function OcrView() {
 
   async function handleSaveOverlay() {
     if (!session || !baseCanvasRef.current || busyAction) return
+    if (isExportTranslationIncomplete()) {
+      notify('译文尚未生成完成，请等待翻译完成后再保存')
+      return
+    }
     const targetFrameId = session.frameId
     if (canvasFrameIdRef.current !== targetFrameId || imageSize.width <= 0 || imageSize.height <= 0) {
       notify('画面正在更新，请稍后再试')
@@ -968,7 +1125,7 @@ export function OcrView() {
                     return (
                       <div
                         key={block.id}
-                        className={`ocr-overlay-box${isActive ? ' is-active' : ''}`}
+                        className={`ocr-overlay-box${granularity === 'paragraph' ? ' is-paragraph' : ''}${isActive ? ' is-active' : ''}`}
                         style={{
                           left,
                           top,
@@ -1043,6 +1200,25 @@ export function OcrView() {
             >
               <ToolIcon name="ocr" />
               <span>截屏识字</span>
+            </button>
+          </div>
+
+          <div className="segmented" role="group" aria-label="排版粒度">
+            <button
+              type="button"
+              aria-pressed={granularity === 'paragraph'}
+              title="按段落智能合并矩形，整段多行自动折行并统一自适应字号"
+              onClick={() => void handleGranularityChange('paragraph')}
+            >
+              <span>段落聚合</span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={granularity === 'line'}
+              title="按识别到的原始单行逐行展示与覆写"
+              onClick={() => void handleGranularityChange('line')}
+            >
+              <span>逐行</span>
             </button>
           </div>
 
@@ -1129,7 +1305,7 @@ export function OcrView() {
         <div className="ocr-bar-group">
           {lastRunMeta && (
             <span className="badge muted">
-              {lastRunMeta.engine === 'vlm' ? 'VLM' : 'PP-OCRv4'} · {lastRunMeta.elapsedMs} ms
+              {lastRunMeta.engine === 'vlm' ? 'VLM' : OCR_PROFILE_META[activeOcrProfile].version} · {lastRunMeta.elapsedMs} ms
             </span>
           )}
           <button
@@ -1144,7 +1320,7 @@ export function OcrView() {
           <button
             type="button"
             className="btn"
-            disabled={busyAction || !imageUrl}
+            disabled={busyAction || loading || !imageUrl}
             onClick={() => void handlePinOverlay()}
           >
             <ToolIcon name="pin" />
@@ -1161,7 +1337,7 @@ export function OcrView() {
           <button
             type="button"
             className="btn primary"
-            disabled={busyAction || !imageUrl}
+            disabled={busyAction || loading || !imageUrl}
             onClick={() => void handleSaveOverlay()}
           >
             <ToolIcon name="save" />
@@ -1240,10 +1416,12 @@ export function OcrView() {
             {renderImageStage('boxes')}
             <section className="ocr-panel glass">
               <div className="ocr-guide-card">
-                <span className="badge accent">离线 OCR 引擎按需下载</span>
-                <h3>本地离线 OCR 模型尚未下载</h3>
+                <span className="badge accent">
+                  离线 OCR · {OCR_PROFILE_META[activeOcrProfile].label}
+                </span>
+                <h3>当前档位离线 OCR 模型尚未下载</h3>
                 <p>
-                  首次使用离线识字或「离线 OCR + 翻译」双轨翻译前，需下载约 15–20 MB 的本地模型权重。识别完全离线运行，且空闲后自动释放内存。
+                  {OCR_PROFILE_META[activeOcrProfile].description} 首次使用需下载{OCR_PROFILE_META[activeOcrProfile].approxSize}权重文件，完全离线运行且空闲后自动释放内存。
                 </p>
 
                 {modelInfo.state === 'downloading' ? (
@@ -1375,11 +1553,12 @@ export function OcrView() {
                           placeholder={loading ? '翻译中…' : '译文可在此直接编辑'}
                           onChange={(event) => {
                             const val = event.target.value
-                            setBlocks((prev) =>
+                            const updater = (prev: OcrTextBlock[]) =>
                               prev.map((item) =>
                                 item.id === block.id ? { ...item, translatedText: val } : item,
-                              ),
-                            )
+                              )
+                            if (granularity === 'paragraph') setParagraphBlocks(updater)
+                            else setLineBlocks(updater)
                           }}
                         />
                       </div>

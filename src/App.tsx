@@ -7,6 +7,7 @@ import { AnnotationView } from './views/AnnotationView'
 import { CaptureView } from './views/CaptureView'
 import { OcrView } from './views/OcrView'
 import { PinView } from './views/PinView'
+import { SelectionBubbleView } from './views/SelectionBubbleView'
 import { SettingsView } from './views/SettingsView'
 import { TranslateView } from './views/TranslateView'
 
@@ -17,6 +18,7 @@ export type AppRoute =
   | 'annotation-toolbar'
   | 'translate'
   | 'ocr'
+  | 'bubble'
   | 'settings'
 
 const VALID_ROUTES = new Set<AppRoute>([
@@ -26,6 +28,7 @@ const VALID_ROUTES = new Set<AppRoute>([
   'annotation-toolbar',
   'translate',
   'ocr',
+  'bubble',
   'settings',
 ])
 
@@ -73,5 +76,6 @@ export function App() {
   if (route === 'annotation-toolbar') return <AnnotationToolbarView />
   if (route === 'translate') return <TranslateView />
   if (route === 'ocr') return <OcrView />
+  if (route === 'bubble') return <SelectionBubbleView />
   return <SettingsView />
 }

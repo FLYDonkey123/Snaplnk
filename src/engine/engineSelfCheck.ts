@@ -41,6 +41,7 @@ import {
   type AnnotationAction,
 } from './annotationSession'
 import {
+  ACTION_META,
   buildUnifiedTranslatorOptions,
   createProviderFromPreset,
   decodeTranslatorValue,
@@ -73,14 +74,28 @@ import {
   type TranslationHistoryItem,
 } from './translateSession'
 import {
+  acceptBubbleSession,
+  createInitialBubbleState,
+  invalidateBubbleSession,
+  isCurrentBubbleSession,
+  mergeBubbleTranslatorConfig,
+} from './bubbleSession'
+import {
+  aggregateBlocksIntoParagraphs,
   applyOcrDownloadProgress,
+  applyProfileDownloadProgress,
   computeOverlayFontSize,
+  createDefaultOcrModelMap,
   DEFAULT_OCR_MODEL_INFO,
   findBlockAtPoint,
   hasRenderableOverlayBoxes,
   isModelNotDownloadedError,
   mergeBlockLines,
   normalizeModelState,
+  normalizeOcrProfile,
+  OCR_PROFILE_META,
+  resolveBlocksForGranularity,
+  type OcrTextBlock,
 } from './ocrSession'
 
 function assert(condition: boolean, message: string): void {
@@ -439,8 +454,8 @@ export function runEngineSelfCheck(): void {
     'coordinate-less VLM block does not trigger full-image overlay paint',
   )
   assert(
-    hasRenderableOverlayBoxes([{ bounds: { x: 0, y: 0, width: 800, height: 600 }, hasBox: true }], 800, 600) === false,
-    'single full-image synthetic block is rejected from overlay paint',
+    hasRenderableOverlayBoxes([{ bounds: { x: 0, y: 0, width: 800, height: 600 }, hasBox: true }], 800, 600) === true,
+    'genuine full-crop paragraph block with hasBox:true is preserved for overlay paint',
   )
   assert(
     hasRenderableOverlayBoxes([{ bounds: { x: 20, y: 30, width: 200, height: 36 }, hasBox: true }], 800, 600) === true,
@@ -912,5 +927,215 @@ export function runEngineSelfCheck(): void {
       typeof histFixture.createdAt === 'number' &&
       histFixture.source === 'ink',
     'm2 IPC Target and HistoryItem match backend wire contract',
+  )
+
+  // v0.2.0 M3: Multi-line paragraph overlay wrapping & adaptive font size
+  const paraOverlay = computeOverlayFontSize(
+    '瞬墨支持离线文字识别后的段落智能聚合排版，在合并后的大矩形内按多行自动折行并统一自适应字号，彻底避免逐行覆写时字号忽大忽小。',
+    320,
+    120,
+  )
+  assert(
+    paraOverlay.lines.length >= 2 &&
+      paraOverlay.fontSize >= 10 &&
+      paraOverlay.fontSize <= 28 &&
+      paraOverlay.lines.length * paraOverlay.lineHeight <= 122,
+    'm3 multi-line paragraph overlay wraps cleanly and fits inside aggregated box',
+  )
+  const latinWrap = computeOverlayFontSize('Instant offline OCR paired with streaming translation', 180, 72)
+  assert(
+    latinWrap.lines.length >= 2 &&
+      latinWrap.lines.every((line) => !line.startsWith(' ')) &&
+      latinWrap.lines.length * latinWrap.lineHeight <= 74,
+    'm3 Latin overlay wrapping preserves clean word boundaries within height',
+  )
+
+  // v0.2.0 M3: Paragraph aggregation & paragraph/line granularity switch
+  const rawLineBlocks: OcrTextBlock[] = [
+    {
+      id: 'l-1',
+      text: '瞬墨支持离线文字',
+      translatedText: 'SnapInk supports offline OCR',
+      bounds: { x: 20, y: 10, width: 220, height: 24 },
+      confidence: 0.98,
+      bgColor: '#ffffff',
+      fgColor: '#1a1a1a',
+    },
+    {
+      id: 'l-2',
+      text: '识别与段落聚合覆写',
+      translatedText: 'and paragraph overlay rendering',
+      bounds: { x: 20, y: 38, width: 240, height: 24 },
+      confidence: 0.94,
+      bgColor: '#ffffff',
+      fgColor: '#1a1a1a',
+    },
+    {
+      id: 'l-3',
+      text: '第二段独立说明',
+      translatedText: 'Second independent paragraph',
+      bounds: { x: 20, y: 108, width: 200, height: 24 },
+      confidence: 0.96,
+      bgColor: '#ffffff',
+      fgColor: '#1a1a1a',
+    },
+  ]
+  const clustered = aggregateBlocksIntoParagraphs(rawLineBlocks)
+  assert(clustered.length === 2, 'm3 aggregates 3 lines into 2 paragraphs')
+  assert(
+    clustered[0]?.text === '瞬墨支持离线文字识别与段落聚合覆写' &&
+      clustered[0]?.bounds.x === 20 &&
+      clustered[0]?.bounds.y === 10 &&
+      clustered[0]?.bounds.width === 240 &&
+      clustered[0]?.bounds.height === 52,
+    'm3 first paragraph unions geometry and joins CJK text without extra spaces',
+  )
+  assert(
+    resolveBlocksForGranularity(rawLineBlocks, clustered, 'paragraph').length === 2 &&
+      resolveBlocksForGranularity(rawLineBlocks, clustered, 'line').length === 3,
+    'm3 granularity toggle switches seamlessly between paragraph and line blocks',
+  )
+
+  // v0.2.0 M3: Dual-profile OCR status routing & Alt+Q selectionTranslate shortcut
+  assert(normalizeOcrProfile('server') === 'server' && normalizeOcrProfile('unknown') === 'mobile', 'm3 normalizes OCR profiles')
+  let profileMap = createDefaultOcrModelMap()
+  profileMap = applyProfileDownloadProgress(profileMap, {
+    profile: 'server',
+    progress: 60,
+    downloadedBytes: 88_000_000,
+    totalBytes: 146_800_640,
+  })
+  assert(
+    profileMap.server.state === 'downloading' &&
+      Math.abs(profileMap.server.progress - 0.6) < 1e-6 &&
+      profileMap.mobile.state === 'not_downloaded' &&
+      profileMap.mobile.progress === 0,
+    'm3 server download progress does not clobber mobile profile state',
+  )
+  profileMap = applyProfileDownloadProgress(profileMap, { profile: 'mobile', state: 'ready', progress: 1 })
+  assert(
+    profileMap.mobile.state === 'ready' && profileMap.server.state === 'downloading',
+    'm3 mobile ready state remains isolated from server profile',
+  )
+  const selShortcut = ACTION_META.find((item) => item.action === 'selectionTranslate')
+  assert(selShortcut?.defaultAccelerator === 'Alt+Q', 'm3 selectionTranslate shortcut registered with default Alt+Q')
+
+  // v0.2.0 M3: Selection bubble sessionId deduplication & race guard
+  let bubbleState = createInitialBubbleState()
+  const firstAccept = acceptBubbleSession(bubbleState, { sessionId: 'b-1', text: 'Hello', x: 100, y: 120 })
+  assert(
+    firstAccept.accepted &&
+      firstAccept.state.sessionId === 'b-1' &&
+      firstAccept.state.sessionSeq === 1 &&
+      firstAccept.cancelledRequestId === null,
+    'm3 bubble accepts initial session',
+  )
+  bubbleState = { ...firstAccept.state, stream: beginStream('req-b1') }
+  const dupPull = acceptBubbleSession(
+    bubbleState,
+    { sessionId: 'b-1', text: 'Hello', x: 100, y: 120 },
+    { source: 'pull', pullStartPushSeq: 0 },
+  )
+  assert(
+    dupPull.accepted === false && dupPull.state === bubbleState,
+    'm3 bubble deduplicates identical cold-start push/pull sessionId',
+  )
+  const secondAccept = acceptBubbleSession(bubbleState, { sessionId: 'b-2', text: 'World', x: 200, y: 240 })
+  assert(
+    secondAccept.accepted &&
+      secondAccept.cancelledRequestId === 'req-b1' &&
+      secondAccept.state.sessionSeq === 2 &&
+      !isCurrentBubbleSession(secondAccept.state, 'b-1', 1) &&
+      isCurrentBubbleSession(secondAccept.state, 'b-2', 2),
+    'm3 bubble rotates sessionSeq, cancels prior stream, and rejects stale sessionId checks',
+  )
+
+  // v0.2.0 M3 blind-review P1 fixes:
+  // 1) Bubble pushSeq rejects late stale pull; invalidateBubbleSession aborts pending config/translation;
+  //    mergeBubbleTranslatorConfig never rolls back ocrProfile
+  const raceBase = createInitialBubbleState()
+  const pullStartPushSeq = raceBase.pushSeq
+  const pushedFresh = acceptBubbleSession(
+    raceBase,
+    { sessionId: 'b-fresh', text: 'Fresh text', x: 10, y: 20 },
+    { source: 'push' },
+  )
+  assert(pushedFresh.accepted && pushedFresh.state.pushSeq === 1, 'm3 bubble push bumps pushSeq')
+  const stalePull = acceptBubbleSession(
+    pushedFresh.state,
+    { sessionId: 'b-stale', text: 'Old text', x: 0, y: 0 },
+    { source: 'pull', pullStartPushSeq },
+  )
+  assert(
+    stalePull.accepted === false && stalePull.state.sessionId === 'b-fresh',
+    'm3 late bubble_get_session pull cannot overwrite newer push',
+  )
+  const armed = { ...pushedFresh.state, stream: beginStream('req-fresh') }
+  const closed = invalidateBubbleSession(armed)
+  assert(
+    closed.cancelledRequestId === 'req-fresh' &&
+      closed.state.sessionId === null &&
+      !isCurrentBubbleSession(closed.state, 'b-fresh', pushedFresh.state.sessionSeq),
+    'm3 invalidateBubbleSession immediately invalidates session on close/Esc/expand',
+  )
+  const mergedCfg = mergeBubbleTranslatorConfig(
+    { ...DEFAULT_CONFIG, ocrProfile: 'server' },
+    { kind: 'traditional', id: 'google' },
+  )
+  assert(
+    mergedCfg.ocrProfile === 'server' &&
+      mergedCfg.activeTranslator?.kind === 'traditional' &&
+      mergedCfg.activeTranslator.id === 'google',
+    'm3 bubble engine switch preserves latest ocrProfile without rollback',
+  )
+
+  // 2) Long translation auto-scales down to 7px floor and ellipsizes cleanly without clipping
+  const overflowLayout = computeOverlayFontSize(
+    '这是一段非常非常长的中文翻译文本，用于验证在较小的原图覆写矩形框内，先自动缩小字号至更小下限并在依然溢出时追加省略号而不会静默裁切丢失。',
+    120,
+    32,
+  )
+  assert(
+    overflowLayout.fontSize === 7 &&
+      overflowLayout.truncated === true &&
+      overflowLayout.lines.length * overflowLayout.lineHeight <= 32 &&
+      (overflowLayout.lines[overflowLayout.lines.length - 1] ?? '').endsWith('…'),
+    'm3 long translation scales to 7px floor and appends ellipsis within box height',
+  )
+
+  // 3) Server OCR profile size matches backend manifest (~194 MB / 203909085 bytes)
+  assert(
+    OCR_PROFILE_META.server.approxBytes === 203_909_085 && OCR_PROFILE_META.server.approxSize === '约 194 MB',
+    'm3 server OCR profile size matches backend 203909085 bytes (~194 MB)',
+  )
+
+  // 4) Mixed VLM blocks with missing boxes preserve comparison text in paragraph aggregation
+  const mixedVlm: OcrTextBlock[] = [
+    {
+      id: 'v-1',
+      text: 'Title',
+      translatedText: '标题',
+      bounds: { x: 10, y: 10, width: 120, height: 26 },
+      hasBox: true,
+      confidence: 0.99,
+      bgColor: '#ffffff',
+      fgColor: '#1a1a1a',
+    },
+    {
+      id: 'v-2',
+      text: 'Footnote without coordinates',
+      translatedText: '无坐标脚注文本',
+      bounds: { x: 0, y: 0, width: 0, height: 0 },
+      hasBox: false,
+      confidence: 0.95,
+      bgColor: '#ffffff',
+      fgColor: '#1a1a1a',
+    },
+  ]
+  const mixedAgg = aggregateBlocksIntoParagraphs(mixedVlm)
+  assert(
+    mixedAgg.length === 2 &&
+      mixedAgg.some((b) => b.hasBox === false && b.translatedText === '无坐标脚注文本'),
+    'm3 mixed VLM aggregation preserves box-less comparison text blocks',
   )
 }

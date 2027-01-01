@@ -63,5 +63,6 @@ export function ToolIcon({ name }: { name: string }) {
   if (name === 'shield') return <Glyph><path d="M8 2.2 13 4.2v3.6c0 3-2.1 5-5 6-2.9-1-5-3-5-6V4.2z" /><path d="M5.8 8.2 7.3 9.7 10.4 6.5" /></Glyph>
   if (name === 'chevron-right') return <Glyph><path d="M6 3.5 10.5 8 6 12.5" /></Glyph>
   if (name === 'chevron-left') return <Glyph><path d="M10 3.5 5.5 8 10 12.5" /></Glyph>
+  if (name === 'expand') return <Glyph><path d="M9.5 2.5h4v4M13.5 2.5 8.8 7.2M6.5 13.5h-4v-4M2.5 13.5l4.7-4.7" /></Glyph>
   return null
 }

@@ -1,12 +1,53 @@
 import { contrastColor, rgbToHex } from './annotationEngine'
-import type { Rect } from '../types/ipc'
+import type { OcrProfile, OcrProfileSummary, Rect } from '../types/ipc'
 
 export type OcrTab = 'translate' | 'ocr'
 export type TranslateViewMode = 'overlay' | 'split'
 export type OcrEngineTrack = 'ocr_llm' | 'vlm'
+export type OcrDisplayGranularity = 'paragraph' | 'line'
 export type OcrModelStateValue = 'missing' | 'not_downloaded' | 'downloading' | 'ready' | 'failed' | 'error'
 
+export type { OcrProfile, OcrProfileSummary }
+
+export interface OcrProfilePreset {
+  profile: OcrProfile
+  label: string
+  shortLabel: string
+  approxSize: string
+  approxBytes: number
+  version: string
+  badge: string
+  description: string
+}
+
+export const OCR_PROFILES: readonly OcrProfile[] = ['mobile', 'server'] as const
+
+export const OCR_PROFILE_META: Record<OcrProfile, OcrProfilePreset> = {
+  mobile: {
+    profile: 'mobile',
+    label: '极速版 (Mobile)',
+    shortLabel: '极速版',
+    approxSize: '约 15 MB',
+    approxBytes: 15_629_724,
+    version: 'PP-OCRv4 Mobile',
+    badge: '轻量极速',
+    description: 'PP-OCRv4 Mobile 轻量模型，毫秒级响应、极低内存占用，适合日常截屏与文档识字。',
+  },
+  server: {
+    profile: 'server',
+    label: '高精版 (Server)',
+    shortLabel: '高精版',
+    approxSize: '约 194 MB',
+    approxBytes: 203_909_085,
+    version: 'PP-OCRv4 Server',
+    badge: '高精度',
+    description: 'PP-OCRv4 Server 高精度模型，对复杂背景、艺术字、小字号与密集排版识别率显著提升。',
+  },
+}
+
 export interface OcrModelInfo {
+  profile: OcrProfile
+  availableProfiles?: Array<OcrProfile | OcrProfileSummary>
   state: OcrModelStateValue
   version?: string | null
   dir?: string | null
@@ -20,6 +61,8 @@ export interface OcrModelInfo {
 }
 
 export interface OcrDownloadProgress {
+  profile?: OcrProfile
+  availableProfiles?: Array<OcrProfile | OcrProfileSummary>
   state?: OcrModelStateValue
   version?: string | null
   dir?: string | null
@@ -54,18 +97,36 @@ export interface OcrSessionPayload {
   region?: Rect | null
 }
 
-export const DEFAULT_OCR_MODEL_INFO: OcrModelInfo = {
-  state: 'not_downloaded',
-  version: 'PP-OCRv4',
-  dir: null,
-  modelDir: null,
-  files: [],
-  downloadedBytes: 0,
-  totalBytes: 0,
-  progress: 0,
-  sizeBytes: null,
-  error: null,
+export function normalizeOcrProfile(raw: unknown): OcrProfile {
+  return raw === 'server' ? 'server' : 'mobile'
 }
+
+export function createDefaultOcrModelInfo(profile: OcrProfile = 'mobile'): OcrModelInfo {
+  const meta = OCR_PROFILE_META[profile]
+  return {
+    profile,
+    availableProfiles: ['mobile', 'server'],
+    state: 'not_downloaded',
+    version: meta.version,
+    dir: null,
+    modelDir: null,
+    files: [],
+    downloadedBytes: 0,
+    totalBytes: 0,
+    progress: 0,
+    sizeBytes: null,
+    error: null,
+  }
+}
+
+export function createDefaultOcrModelMap(): Record<OcrProfile, OcrModelInfo> {
+  return {
+    mobile: createDefaultOcrModelInfo('mobile'),
+    server: createDefaultOcrModelInfo('server'),
+  }
+}
+
+export const DEFAULT_OCR_MODEL_INFO: OcrModelInfo = createDefaultOcrModelInfo('mobile')
 
 export function normalizeModelState(raw: string | null | undefined): OcrModelStateValue {
   if (raw === 'error' || raw === 'failed') return 'failed'
@@ -110,8 +171,11 @@ export function applyOcrDownloadProgress(
   } else if (!update.state) {
     nextState = progress >= 1 ? 'ready' : 'downloading'
   }
+  const profile = update.profile ? normalizeOcrProfile(update.profile) : current.profile
   return {
     ...current,
+    profile,
+    availableProfiles: update.availableProfiles ?? current.availableProfiles,
     state: nextState,
     version: update.version ?? current.version ?? null,
     dir: update.dir ?? current.dir ?? null,
@@ -126,29 +190,33 @@ export function applyOcrDownloadProgress(
 }
 
 /**
- * Returns true if at least one block has genuine bounding-box geometry suitable
- * for in-place overlay rendering without painting over the entire image.
+ * Route an OCR status/download-progress update into the matching profile slot
+ * (mobile or server) without clobbering the sibling profile.
+ */
+export function applyProfileDownloadProgress(
+  map: Record<OcrProfile, OcrModelInfo>,
+  update: OcrDownloadProgress,
+  fallbackProfile: OcrProfile = 'mobile',
+): Record<OcrProfile, OcrModelInfo> {
+  const target: OcrProfile = update.profile ? normalizeOcrProfile(update.profile) : fallbackProfile
+  const nextInfo = applyOcrDownloadProgress(map[target], { ...update, profile: target })
+  return {
+    ...map,
+    [target]: nextInfo,
+  }
+}
+
+/**
+ * Returns true if at least one block carries genuine bounding-box coordinates (`hasBox !== false`)
+ * suitable for in-place overlay rendering. Full-crop real paragraphs with `hasBox: true` are preserved.
  */
 export function hasRenderableOverlayBoxes(
   blocks: readonly Pick<OcrTextBlock, 'bounds' | 'hasBox'>[],
-  imgWidth: number,
-  imgHeight: number,
+  _imgWidth?: number,
+  _imgHeight?: number,
 ): boolean {
   if (blocks.length === 0) return false
-  const withBox = blocks.filter((b) => b.hasBox !== false && b.bounds.width > 0 && b.bounds.height > 0)
-  if (withBox.length === 0) return false
-  if (
-    withBox.length === 1 &&
-    imgWidth > 0 &&
-    imgHeight > 0 &&
-    withBox[0]!.bounds.x <= 1 &&
-    withBox[0]!.bounds.y <= 1 &&
-    withBox[0]!.bounds.width >= imgWidth - 1 &&
-    withBox[0]!.bounds.height >= imgHeight - 1
-  ) {
-    return false
-  }
-  return true
+  return blocks.some((b) => b.hasBox !== false && b.bounds.width > 0 && b.bounds.height > 0)
 }
 
 export function formatBytes(bytes: number | null | undefined): string {
@@ -171,6 +239,21 @@ function isCjkChar(char: string): boolean {
 }
 
 const SENTENCE_END_RE = /[。！？!?.：:；;]$/
+
+function joinTwoLines(acc: string, nextText: string): string {
+  const trimmedNext = nextText.trim()
+  if (!acc) return trimmedNext
+  if (!trimmedNext) return acc
+  const lastChar = acc.slice(-1)
+  const firstChar = trimmedNext.slice(0, 1)
+  if (lastChar === '-' && /[a-zA-Z]/.test(firstChar)) {
+    return acc.slice(0, -1) + trimmedNext
+  }
+  if (isCjkChar(lastChar) || isCjkChar(firstChar)) {
+    return acc + trimmedNext
+  }
+  return `${acc} ${trimmedNext}`
+}
 
 /**
  * Join OCR blocks either line-by-line or with smart paragraph/line merging.
@@ -203,17 +286,123 @@ export function mergeBlockLines(
       continue
     }
 
-    const lastChar = result.slice(-1)
-    const firstChar = currText.slice(0, 1)
-    if (lastChar === '-' && /[a-zA-Z]/.test(firstChar)) {
-      result = result.slice(0, -1) + currText
-    } else if (isCjkChar(lastChar) || isCjkChar(firstChar)) {
-      result += currText
-    } else {
-      result += ` ${currText}`
-    }
+    result = joinTwoLines(result, currText)
   }
   return result
+}
+
+function horizontalOverlapRatio(a: Rect, b: Rect): number {
+  const left = Math.max(a.x, b.x)
+  const right = Math.min(a.x + a.width, b.x + b.width)
+  const overlap = Math.max(0, right - left)
+  const minW = Math.max(1, Math.min(a.width, b.width))
+  return overlap / minW
+}
+
+/**
+ * Frontend isomorphic fallback that clusters line-level OCR blocks into
+ * cohesive paragraph blocks when backend `paragraphs` is unavailable.
+ */
+export function aggregateBlocksIntoParagraphs(
+  blocks: readonly OcrTextBlock[],
+): OcrTextBlock[] {
+  const valid = blocks.filter((b) => b.text.trim().length > 0 || b.translatedText.trim().length > 0)
+  const boxed = valid.filter((b) => b.hasBox !== false && b.bounds.width > 0 && b.bounds.height > 0)
+  const unboxed = valid.filter((b) => b.hasBox === false || b.bounds.width <= 0 || b.bounds.height <= 0)
+  if (boxed.length <= 1) {
+    return [
+      ...boxed.map((b, idx) => ({ ...b, id: b.id || `para-${idx + 1}` })),
+      ...unboxed.map((b, idx) => ({ ...b, id: b.id || `para-text-${idx + 1}`, hasBox: false })),
+    ]
+  }
+
+  const sorted = [...boxed].sort((a, b) => {
+    const dy = a.bounds.y - b.bounds.y
+    if (Math.abs(dy) > Math.min(a.bounds.height, b.bounds.height) * 0.5) return dy
+    return a.bounds.x - b.bounds.x
+  })
+
+  const clusters: OcrTextBlock[][] = [[sorted[0]!]]
+
+  for (let i = 1; i < sorted.length; i += 1) {
+    const curr = sorted[i]!
+    const currentCluster = clusters[clusters.length - 1]!
+    const prev = currentCluster[currentCluster.length - 1]!
+    const baseHeight = Math.max(10, Math.min(prev.bounds.height, curr.bounds.height))
+    const heightRatio = Math.max(prev.bounds.height, curr.bounds.height) / baseHeight
+    const verticalGap = curr.bounds.y - (prev.bounds.y + prev.bounds.height)
+    const overlap = horizontalOverlapRatio(prev.bounds, curr.bounds)
+    const leftDiff = Math.abs(curr.bounds.x - prev.bounds.x)
+    const indentStart = curr.bounds.x - prev.bounds.x > baseHeight * 1.4
+
+    const sameColumn = overlap >= 0.35 || leftDiff <= baseHeight * 1.35
+    const closeVertically = verticalGap >= -baseHeight * 0.45 && verticalGap <= baseHeight * 0.9
+    const similarFont = heightRatio <= 1.65
+    const shouldMerge = sameColumn && closeVertically && similarFont && !indentStart
+
+    if (shouldMerge) {
+      currentCluster.push(curr)
+    } else {
+      clusters.push([curr])
+    }
+  }
+
+  const aggregated = clusters.map((group, index) => {
+    const first = group[0]!
+    let minX = first.bounds.x
+    let minY = first.bounds.y
+    let maxR = first.bounds.x + first.bounds.width
+    let maxB = first.bounds.y + first.bounds.height
+    let text = first.text.trim()
+    let translatedText = first.translatedText.trim()
+    let confSum = first.confidence
+    let hasBox = first.hasBox !== false
+
+    for (let i = 1; i < group.length; i += 1) {
+      const item = group[i]!
+      minX = Math.min(minX, item.bounds.x)
+      minY = Math.min(minY, item.bounds.y)
+      maxR = Math.max(maxR, item.bounds.x + item.bounds.width)
+      maxB = Math.max(maxB, item.bounds.y + item.bounds.height)
+      text = joinTwoLines(text, item.text)
+      if (item.translatedText.trim()) {
+        translatedText = joinTwoLines(translatedText, item.translatedText)
+      }
+      confSum += item.confidence
+      hasBox = hasBox && item.hasBox !== false
+    }
+
+    return {
+      id: `para-${index + 1}`,
+      text,
+      translatedText,
+      bounds: {
+        x: minX,
+        y: minY,
+        width: Math.max(1, maxR - minX),
+        height: Math.max(1, maxB - minY),
+      },
+      hasBox,
+      confidence: confSum / group.length,
+      bgColor: first.bgColor,
+      fgColor: first.fgColor,
+    }
+  })
+
+  if (unboxed.length === 0) return aggregated
+  return [
+    ...aggregated,
+    ...unboxed.map((b, idx) => ({ ...b, id: b.id || `para-text-${idx + 1}`, hasBox: false })),
+  ]
+}
+
+export function resolveBlocksForGranularity(
+  lineBlocks: readonly OcrTextBlock[],
+  paragraphBlocks: readonly OcrTextBlock[],
+  granularity: OcrDisplayGranularity,
+): readonly OcrTextBlock[] {
+  if (granularity === 'line') return lineBlocks
+  return paragraphBlocks.length > 0 ? paragraphBlocks : lineBlocks
 }
 
 function charVisualUnits(char: string): number {
@@ -222,30 +411,77 @@ function charVisualUnits(char: string): number {
   return 0.56
 }
 
+function measureUnits(segment: string): number {
+  let sum = 0
+  for (const ch of Array.from(segment)) sum += charVisualUnits(ch)
+  return sum
+}
+
+/**
+ * Word-aware multi-line wrapper: keeps Latin words intact when they fit on a line,
+ * and breaks cleanly at CJK characters or oversized tokens.
+ */
 function wrapTextByUnits(text: string, maxUnits: number): string[] {
   const limit = Math.max(1, maxUnits)
   const paragraphs = text.split('\n')
   const lines: string[] = []
+
   for (const paragraph of paragraphs) {
     if (!paragraph) {
       lines.push('')
       continue
     }
+    const tokens = paragraph.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af\u3000-\u303f\uff00-\uffef]|\s+|[^\s\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af\u3000-\u303f\uff00-\uffef]+/g) ?? [paragraph]
     let current = ''
     let units = 0
-    for (const char of Array.from(paragraph)) {
-      const w = charVisualUnits(char)
-      if (current && units + w > limit) {
+
+    for (const token of tokens) {
+      const isSpace = /^\s+$/.test(token)
+      if (isSpace && !current) continue
+      const tokenUnits = measureUnits(token)
+
+      if (current && units + tokenUnits <= limit) {
+        current += token
+        units += tokenUnits
+        continue
+      }
+
+      if (!current && tokenUnits <= limit) {
+        current = token
+        units = tokenUnits
+        continue
+      }
+
+      if (current) {
         lines.push(current.trimEnd())
-        current = char === ' ' ? '' : char
-        units = char === ' ' ? 0 : w
+        current = ''
+        units = 0
+      }
+
+      if (isSpace) continue
+
+      if (tokenUnits <= limit) {
+        current = token
+        units = tokenUnits
       } else {
-        current += char
-        units += w
+        // Hard-break a single token wider than the box
+        for (const ch of Array.from(token)) {
+          const w = charVisualUnits(ch)
+          if (current && units + w > limit) {
+            lines.push(current.trimEnd())
+            current = ch
+            units = w
+          } else {
+            current += ch
+            units += w
+          }
+        }
       }
     }
+
     if (current) lines.push(current.trimEnd())
   }
+
   return lines.length > 0 ? lines : [text]
 }
 
@@ -253,10 +489,29 @@ export interface OverlayTextLayout {
   fontSize: number
   lineHeight: number
   lines: string[]
+  truncated?: boolean
+}
+
+function clampLineWithEllipsis(line: string, maxUnits: number): string {
+  const ellipsis = '…'
+  const ellipsisUnits = 0.85
+  const budget = Math.max(0.5, maxUnits - ellipsisUnits)
+  let out = ''
+  let used = 0
+  for (const ch of Array.from(line.trimEnd())) {
+    const w = charVisualUnits(ch)
+    if (used + w > budget) break
+    out += ch
+    used += w
+  }
+  return `${out.trimEnd()}${ellipsis}`
 }
 
 /**
- * Compute adaptive font size and wrapped lines so translated text fits cleanly inside bounds.
+ * Compute adaptive font size and multi-line wrapped layout so translated text
+ * fits cleanly inside either a single-line box or an aggregated paragraph box.
+ * Scales down to a smaller floor (7px) for long translations and adds an ellipsis
+ * if text still exceeds the box height to prevent silent clipping.
  */
 export function computeOverlayFontSize(
   text: string,
@@ -264,25 +519,38 @@ export function computeOverlayFontSize(
   boxHeight: number,
 ): OverlayTextLayout {
   const clean = text.trim()
-  const safeW = Math.max(16, boxWidth - 6)
-  const safeH = Math.max(14, boxHeight - 4)
-  if (!clean) return { fontSize: 12, lineHeight: 15, lines: [] }
+  const safeW = Math.max(16, boxWidth - 8)
+  const safeH = Math.max(12, boxHeight - 6)
+  if (!clean) return { fontSize: 12, lineHeight: 15, lines: [], truncated: false }
 
-  const maxFont = Math.min(48, Math.max(10, Math.floor(safeH * 0.8)))
-  const minFont = 10
+  // Prevent short translations in tall merged paragraph boxes from inflating to giant headline size
+  const totalUnits = Math.max(1, measureUnits(clean))
+  const areaHeuristic = Math.sqrt((safeW * safeH) / (totalUnits * 1.38))
+  const heightCap = Math.floor(safeH * 0.8)
+  const multiLineCap = boxHeight >= 56 ? Math.max(14, Math.min(28, Math.ceil(areaHeuristic * 1.15))) : heightCap
+  const minFont = 7
+  const maxFont = Math.min(48, Math.max(minFont, Math.min(heightCap, multiLineCap)))
 
   for (let size = maxFont; size >= minFont; size -= 1) {
-    const lineHeight = Math.round(size * 1.22)
+    const lineHeight = Math.max(size + 1, Math.round(size * (size <= 9 ? 1.16 : 1.24)))
     const maxUnits = safeW / size
     const lines = wrapTextByUnits(clean, maxUnits)
     if (lines.length * lineHeight <= safeH + 1) {
-      return { fontSize: size, lineHeight, lines }
+      return { fontSize: size, lineHeight, lines, truncated: false }
     }
   }
 
-  const lineHeight = Math.round(minFont * 1.2)
-  const lines = wrapTextByUnits(clean, safeW / minFont)
-  return { fontSize: minFont, lineHeight, lines }
+  const lineHeight = Math.max(minFont + 1, Math.round(minFont * 1.15))
+  const maxUnits = safeW / minFont
+  const allLines = wrapTextByUnits(clean, maxUnits)
+  const maxVisibleLines = Math.max(1, Math.floor((safeH + 1) / lineHeight))
+  if (allLines.length <= maxVisibleLines) {
+    return { fontSize: minFont, lineHeight, lines: allLines, truncated: false }
+  }
+  const visible = allLines.slice(0, maxVisibleLines)
+  const lastIdx = visible.length - 1
+  visible[lastIdx] = clampLineWithEllipsis(visible[lastIdx] ?? '', maxUnits)
+  return { fontSize: minFont, lineHeight, lines: visible, truncated: true }
 }
 
 /**
@@ -355,7 +623,8 @@ export function sampleBlockColors(
 }
 
 /**
- * Render an image with translated text blocks smoothly overlaid in-place and export as PNG bytes.
+ * Render an image with translated text blocks (paragraph or line) smoothly overlaid
+ * with multi-line wrapping & adaptive font size, and export as PNG bytes.
  */
 export async function exportOverlayPng(
   baseImage: CanvasImageSource,
@@ -379,15 +648,6 @@ export async function exportOverlayPng(
     if (!text) continue
     const { x, y, width: bw, height: bh } = block.bounds
     if (bw <= 0 || bh <= 0) continue
-    if (
-      blocks.length === 1 &&
-      x <= 1 &&
-      y <= 1 &&
-      bw >= safeW - 1 &&
-      bh >= safeH - 1
-    ) {
-      continue
-    }
 
     ctx.save()
     const pad = 2
@@ -398,20 +658,21 @@ export async function exportOverlayPng(
     ctx.fillStyle = block.bgColor || '#ffffff'
     ctx.beginPath()
     if (typeof ctx.roundRect === 'function') {
-      ctx.roundRect(rx, ry, rw, rh, 3)
+      ctx.roundRect(rx, ry, rw, rh, 4)
     } else {
       ctx.rect(rx, ry, rw, rh)
     }
     ctx.fill()
+    ctx.clip()
 
     const layout = computeOverlayFontSize(text, bw, bh)
     ctx.fillStyle = block.fgColor || contrastColor(block.bgColor || '#ffffff')
     ctx.font = `500 ${layout.fontSize}px "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif`
     ctx.textBaseline = 'top'
     const totalH = layout.lines.length * layout.lineHeight
-    const startY = y + Math.max(0, (bh - totalH) / 2)
+    const startY = y + Math.max(2, (bh - totalH) / 2)
     layout.lines.forEach((line, idx) => {
-      ctx.fillText(line, x + 3, startY + idx * layout.lineHeight, Math.max(10, bw - 6))
+      ctx.fillText(line, x + 4, startY + idx * layout.lineHeight, Math.max(10, bw - 8))
     })
     ctx.restore()
   }

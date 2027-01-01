@@ -38,6 +38,7 @@ import {
   type TranslationHistoryItem,
 } from '../engine/translateSession'
 import { getConfig, hasSecret, saveConfig } from '../ipc/config'
+import { getTranslatePrefill, subscribeTranslatePrefill } from '../ipc/bubble'
 import { errorText, isTauri } from '../ipc/client'
 import {
   cancelTranslateStream,
@@ -69,10 +70,23 @@ export function TranslateView() {
   streamRef.current = stream
   const configRef = useRef(config)
   configRef.current = config
+  const translatorRef = useRef<ActiveTranslator>(translator)
+  translatorRef.current = translator
+  const targetLangRef = useRef<TargetLanguageCode>(targetLang)
+  targetLangRef.current = targetLang
+  const sourceLangRef = useRef<SourceLanguageCode>(sourceLang)
+  sourceLangRef.current = sourceLang
   const configLoadedRef = useRef(false)
+  const prefillGenRef = useRef(0)
+  const pendingPrefillRef = useRef<{ text: string; gen: number } | null>(null)
+  const prefillPushedRef = useRef(false)
+  const configLoadSeqRef = useRef(0)
   const opSeqRef = useRef(0)
   const userOverrodeTranslatorRef = useRef(false)
   const saveConfigPromiseRef = useRef<Promise<void> | null>(null)
+  const translateFnRef = useRef<
+    (overrideTranslator?: ActiveTranslator, overrideText?: string, fromPrefill?: boolean) => Promise<void>
+  >(async () => {})
   const pendingMetaRef = useRef<{
     requestId: string
     sourceLang: SourceLanguageCode
@@ -105,7 +119,8 @@ export function TranslateView() {
 
   useEffect(() => {
     let alive = true
-    const loadConfig = async () => {
+    const loadConfig = async (): Promise<void> => {
+      const loadSeq = ++configLoadSeqRef.current
       const seqAtStart = opSeqRef.current
       if (saveConfigPromiseRef.current) {
         try {
@@ -116,7 +131,7 @@ export function TranslateView() {
       }
       try {
         const loaded = await getConfig()
-        if (!alive) return
+        if (!alive || loadSeq !== configLoadSeqRef.current) return
         const nextMeta = readExtendedMeta()
         const traditionalSecretIds = TRADITIONAL_ENGINE_PRESETS
           .map((preset) => preset.secretProviderId)
@@ -131,16 +146,28 @@ export function TranslateView() {
             }
           }),
         )
-        if (!alive) return
+        if (!alive || loadSeq !== configLoadSeqRef.current) return
         const secrets = Object.fromEntries(secretEntries)
         configLoadedRef.current = true
         configRef.current = loaded
         setConfig(loaded)
         setMeta(nextMeta)
         setSecretStatus(secrets)
-        setTargetLang(normalizeTargetLanguage(loaded.targetLanguage))
+        const resolvedLang = normalizeTargetLanguage(loaded.targetLanguage)
+        targetLangRef.current = resolvedLang
+        setTargetLang(resolvedLang)
+        let resolvedTranslator = translatorRef.current
         if (!userOverrodeTranslatorRef.current && opSeqRef.current === seqAtStart) {
-          setTranslator(resolveActiveTranslator(loaded, secrets, nextMeta.providerMeta))
+          resolvedTranslator = resolveActiveTranslator(loaded, secrets, nextMeta.providerMeta)
+          translatorRef.current = resolvedTranslator
+          setTranslator(resolvedTranslator)
+        }
+        const pending = pendingPrefillRef.current
+        if (pending && pending.gen === prefillGenRef.current) {
+          // Consume once so window focus / reuse never double-triggers this prefill
+          pendingPrefillRef.current = null
+          setInputText(pending.text)
+          void translateFnRef.current(resolvedTranslator, pending.text, true)
         }
       } catch {
         // Keep configLoadedRef false on initial failure so we never overwrite disk config with defaults
@@ -153,6 +180,28 @@ export function TranslateView() {
       void loadConfig()
     }
     window.addEventListener('focus', onFocus)
+
+    const applyPrefill = (text: string) => {
+      const cleaned = text.trim()
+      if (!cleaned) return
+      const gen = ++prefillGenRef.current
+      pendingPrefillRef.current = { text: cleaned, gen }
+      setInputText(cleaned)
+      // Always refresh latest config before running prefill so reused windows use current engine/language once
+      userOverrodeTranslatorRef.current = false
+      void loadConfig()
+    }
+
+    const offPrefill = subscribeTranslatePrefill((prefill) => {
+      if (!alive || !prefill.text?.trim()) return
+      prefillPushedRef.current = true
+      applyPrefill(prefill.text)
+    })
+
+    void getTranslatePrefill().then((pulled) => {
+      if (!alive || !pulled || prefillPushedRef.current) return
+      applyPrefill(pulled.text)
+    })
 
     const unsubscribe = subscribeTranslationChunks((chunk) => {
       if (!alive) return
@@ -187,6 +236,7 @@ export function TranslateView() {
     return () => {
       alive = false
       window.removeEventListener('focus', onFocus)
+      offPrefill()
       unsubscribe()
       if (streamRef.current.activeRequestId) {
         void cancelTranslateStream(streamRef.current.activeRequestId)
@@ -265,14 +315,24 @@ export function TranslateView() {
     setTargetLang(swapped.target)
   }
 
-  async function handleTranslate(overrideTranslator?: ActiveTranslator) {
-    const text = inputText.trim()
+  async function handleTranslate(
+    overrideTranslator?: ActiveTranslator,
+    overrideText?: string,
+    fromPrefill = false,
+  ) {
+    if (!fromPrefill) {
+      prefillGenRef.current += 1
+      pendingPrefillRef.current = null
+    }
+    const text = (overrideText ?? inputText).trim()
     if (!text) {
       notify('请输入需要翻译的文本')
       return
     }
     opSeqRef.current += 1
     const targetTranslator = overrideTranslator ?? activeTranslator
+    const activeTargetLang = targetLangRef.current
+    const activeSourceLang = sourceLangRef.current
     const currentConfig = configRef.current
     const display = getTranslatorDisplayName(targetTranslator, currentConfig, meta.providerMeta)
 
@@ -285,8 +345,8 @@ export function TranslateView() {
     setStream(nextState)
     pendingMetaRef.current = {
       requestId,
-      sourceLang,
-      targetLang,
+      sourceLang: activeSourceLang,
+      targetLang: activeTargetLang,
       sourceText: text,
       providerId: targetTranslator.id,
       modelLabel: `${display.label}（${display.kindTag}）`,
@@ -300,8 +360,9 @@ export function TranslateView() {
       await startTranslateStream({
         requestId,
         providerId: targetTranslator.id,
+        ...(targetTranslator.kind === 'traditional' ? { engineId: targetTranslator.id } : {}),
         text,
-        targetLanguage: targetLang,
+        targetLanguage: activeTargetLang,
         ...(targetTranslator.kind === 'llm' ? { systemPrompt: currentConfig.systemPrompt } : {}),
       })
     } catch (error) {
@@ -319,6 +380,7 @@ export function TranslateView() {
       }
     }
   }
+  translateFnRef.current = handleTranslate
 
   async function handleCancel() {
     opSeqRef.current += 1
@@ -344,6 +406,8 @@ export function TranslateView() {
   }
 
   function handleClearInput() {
+    prefillGenRef.current += 1
+    pendingPrefillRef.current = null
     if (streamRef.current.streaming) {
       void handleCancel()
     }
@@ -372,6 +436,8 @@ export function TranslateView() {
   }
 
   function applyHistoryItem(item: TranslationHistoryItem) {
+    prefillGenRef.current += 1
+    pendingPrefillRef.current = null
     if (streamRef.current.streaming) void handleCancel()
     setSourceLang(item.sourceLang)
     setTargetLang(item.targetLang)
@@ -484,7 +550,12 @@ export function TranslateView() {
               className="translate-input"
               value={inputText}
               placeholder="输入或粘贴待翻译文本，按 Ctrl+Enter 立即翻译…"
-              onChange={(event) => setInputText(event.target.value)}
+              onChange={(event) => {
+                // Any manual user edit immediately cancels pending auto-prefill
+                prefillGenRef.current += 1
+                pendingPrefillRef.current = null
+                setInputText(event.target.value)
+              }}
               onKeyDown={(event) => {
                 if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
                   event.preventDefault()

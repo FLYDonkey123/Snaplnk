@@ -1,4 +1,5 @@
 pub mod annotation;
+pub mod bubble;
 pub mod capture;
 pub mod config;
 pub mod history;

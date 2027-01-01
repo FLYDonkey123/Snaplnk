@@ -167,7 +167,10 @@ html[data-route="annotation"] body,
 html[data-route="annotation"] #root,
 html[data-route="annotation-toolbar"],
 html[data-route="annotation-toolbar"] body,
-html[data-route="annotation-toolbar"] #root {
+html[data-route="annotation-toolbar"] #root,
+html[data-route="bubble"],
+html[data-route="bubble"] body,
+html[data-route="bubble"] #root {
   background: transparent;
   overflow: hidden;
 }

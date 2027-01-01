@@ -108,6 +108,7 @@ pub fn run() {
         .manage(frames::FrameStore::default())
         .manage(std::sync::Arc::new(ocr::Models::default()))
         .manage(ipc::ocr::Current::default())
+        .manage(ipc::bubble::CurrentBubble::default())
         .manage(ipc::translate::Streams::default())
         .manage(ipc::capture::Capture::default())
         .manage(ipc::scroll::Sessions::default())
@@ -117,6 +118,10 @@ pub fn run() {
             ctx.app_handle().state::<frames::FrameStore>().respond(&req)
         })
         .invoke_handler(tauri::generate_handler![
+            ipc::bubble::bubble_get_session,
+            ipc::bubble::bubble_close,
+            ipc::bubble::bubble_expand_to_translate,
+            ipc::bubble::translate_get_prefill,
             ipc::capture_get_monitors,
             ipc::ocr::ocr_model_status,
             ipc::ocr::ocr_model_download,

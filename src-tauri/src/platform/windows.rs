@@ -17,13 +17,25 @@ use std::{
     ptr::{null, null_mut},
     time::{Duration, Instant},
 };
+use tauri::Manager;
 use windows_sys::Win32::{
-    Foundation::{GetLastError, SetLastError, HWND, LPARAM, POINT, RECT},
+    Foundation::{GetLastError, GlobalFree, SetLastError, HGLOBAL, HWND, LPARAM, POINT, RECT},
     Graphics::{Dwm::*, Gdi::*},
+    System::{
+        DataExchange::{
+            CloseClipboard, CountClipboardFormats, EmptyClipboard, GetClipboardData,
+            GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+            OpenClipboard, SetClipboardData,
+        },
+        Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE},
+        Ole::CF_UNICODETEXT,
+    },
     UI::{
         HiDpi::*,
         Input::KeyboardAndMouse::{
-            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+            GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+            KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_C, VK_F24,
+            VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
         },
         WindowsAndMessaging::*,
     },
@@ -741,7 +753,70 @@ fn focus_board(board: &WebviewWindow, canvas: HWND) -> Result<()> {
     }
     Err("Windows denied keyboard focus to the annotation board".into())
 }
+fn bubble_bounds(cursor: POINT, work: &Rect, scale: f64) -> Rect {
+    let dim = |logical: f64| (logical * scale).round().max(1.) as u32;
+    let width = dim(BUBBLE_SIZE.0).min(work.width);
+    let height = dim(BUBBLE_SIZE.1).min(work.height);
+    let offset = i64::from(dim(12.));
+    let axis = |cursor: i32, origin: i32, available: u32, size: u32| {
+        let first = i64::from(origin);
+        let last = first + i64::from(available - size);
+        let after = i64::from(cursor) + offset;
+        let before = i64::from(cursor) - offset - i64::from(size);
+        let start = if after <= last { after } else { before };
+        start.clamp(first, last).min(i64::from(i32::MAX)) as i32
+    };
+    Rect {
+        x: axis(cursor.x, work.x, work.width, width),
+        y: axis(cursor.y, work.y, work.height, height),
+        width,
+        height,
+    }
+}
+
+fn position_bubble(
+    target: Rect,
+    mut place_and_read: impl FnMut(&Rect) -> Result<Rect>,
+) -> Result<Rect> {
+    // Tao can replace the requested size while handling WM_DPICHANGED inside
+    // the first SetWindowPos. A correction now runs at the destination DPI.
+    for _ in 0..2 {
+        let actual = place_and_read(&target)?;
+        if actual == target {
+            return Ok(actual);
+        }
+    }
+    Err("bubble did not reach its target physical bounds".into())
+}
+
 impl OverlayController for Native {
+    fn place_bubble(&self, window: &WebviewWindow) -> Result<Rect> {
+        let _scope = DpiScope::enter()?;
+        let mut cursor = POINT::default();
+        if unsafe { GetCursorPos(&mut cursor) } == 0 {
+            return Err(last_error());
+        }
+        let point = Rect {
+            x: cursor.x,
+            y: cursor.y,
+            width: 1,
+            height: 1,
+        };
+        let display = enumerate()?
+            .into_iter()
+            .find(|display| contains(&display.monitor.bounds, &point))
+            .ok_or("cursor display unavailable")?;
+        let bounds = bubble_bounds(cursor, &display.work_area, display.monitor.scale_factor);
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as HWND;
+        position_bubble(bounds, |target| {
+            self.place_physical(window, target)?;
+            let mut actual = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut actual) } == 0 {
+                return Err(last_error());
+            }
+            rect(actual).ok_or_else(|| "invalid physical bubble bounds".into())
+        })
+    }
     fn foreground(&self) -> usize {
         unsafe { GetForegroundWindow() as usize }
     }
@@ -862,7 +937,290 @@ impl OverlayController for Native {
     }
 }
 
+const TEXT_FORMAT: u32 = CF_UNICODETEXT as u32;
+
+struct OpenedClipboard;
+impl Drop for OpenedClipboard {
+    fn drop(&mut self) {
+        unsafe { CloseClipboard() };
+    }
+}
+impl OpenedClipboard {
+    fn open(owner: HWND) -> Option<Self> {
+        (unsafe { OpenClipboard(owner) } != 0).then(|| Self)
+    }
+
+    fn text(&self) -> Result<Option<Vec<u16>>> {
+        unsafe {
+            if IsClipboardFormatAvailable(TEXT_FORMAT) == 0 {
+                return Ok(None);
+            }
+            let data = GetClipboardData(TEXT_FORMAT);
+            if data.is_null() {
+                return Err("cannot read clipboard text".into());
+            }
+            let bytes = GlobalSize(data);
+            if !(2..=16 * 1024 * 1024).contains(&bytes) {
+                return Err("unsupported clipboard size".into());
+            }
+            let ptr = GlobalLock(data).cast::<u16>();
+            if ptr.is_null() {
+                return Err(last_error());
+            }
+            // The system owns this movable block. Copy only the bounded UTF-16
+            // payload, including its terminator, before releasing the lock.
+            let raw = std::slice::from_raw_parts(ptr, bytes / 2);
+            let text = raw
+                .iter()
+                .position(|&c| c == 0)
+                .map(|end| raw[..=end].to_vec());
+            GlobalUnlock(data);
+            text.map(Some)
+                .ok_or_else(|| "invalid clipboard text".into())
+        }
+    }
+
+    fn backup(&self) -> Result<Option<TextBackup>> {
+        // Don't send Ctrl+C if a non-text clipboard (e.g. an image or files)
+        // would be irreversibly lost. A genuinely empty clipboard is restorable.
+        let Some(text) = self.text()? else {
+            return Ok((unsafe { CountClipboardFormats() } == 0).then(|| TextBackup(null_mut())));
+        };
+        unsafe {
+            // Prepare the restore buffer before displacing any clipboard contents.
+            let backup = TextBackup(GlobalAlloc(GMEM_MOVEABLE, text.len() * size_of::<u16>()));
+            if backup.0.is_null() {
+                return Err(last_error());
+            }
+            let ptr = GlobalLock(backup.0).cast::<u16>();
+            if ptr.is_null() {
+                return Err(last_error());
+            }
+            std::ptr::copy_nonoverlapping(text.as_ptr(), ptr, text.len());
+            GlobalUnlock(backup.0);
+            Ok(Some(backup))
+        }
+    }
+
+    fn restore(&self, mut backup: TextBackup) -> Result<()> {
+        unsafe {
+            if EmptyClipboard() == 0 {
+                return Err(last_error());
+            }
+            if !backup.0.is_null() {
+                if SetClipboardData(TEXT_FORMAT, backup.0).is_null() {
+                    return Err(last_error());
+                }
+                // SetClipboardData transferred ownership to the system.
+                backup.0 = null_mut();
+            }
+        }
+        Ok(())
+    }
+}
+
+struct TextBackup(HGLOBAL);
+impl Drop for TextBackup {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { GlobalFree(self.0) };
+        }
+    }
+}
+
+fn copy_keys(down: impl Fn(u16) -> bool) -> Vec<INPUT> {
+    let key = |code, release| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: code,
+                dwFlags: (if release { KEYEVENTF_KEYUP } else { 0 })
+                    | if matches!(code, VK_RMENU | VK_RCONTROL | VK_LWIN | VK_RWIN) {
+                        KEYEVENTF_EXTENDEDKEY
+                    } else {
+                        0
+                    },
+                ..Default::default()
+            },
+        },
+    };
+    let modifiers = [
+        VK_LMENU,
+        VK_RMENU,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_LWIN,
+        VK_RWIN,
+    ];
+    let held: Vec<_> = modifiers.into_iter().filter(|&vk| down(vk)).collect();
+    let mut keys = Vec::with_capacity(held.len() + 6);
+    // The global shortcut can consume the letter before it reaches the
+    // foreground app. Mask a bare Alt/Win release before lifting either key.
+    if held
+        .iter()
+        .any(|&vk| matches!(vk, VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN))
+    {
+        keys.extend([key(VK_F24, false), key(VK_F24, true)]);
+    }
+    keys.extend(held.into_iter().map(|vk| key(vk, true)));
+    keys.extend([
+        key(VK_LCONTROL, false),
+        key(VK_C, false),
+        key(VK_C, true),
+        key(VK_LCONTROL, true),
+    ]);
+    keys
+}
+
+// Even a failed read or a Ctrl+C that produced non-text data has displaced
+// the backup. Restore it before interpreting the result or propagating errors.
+fn finish_copy(
+    read: Result<Option<Vec<u16>>>,
+    restore: impl FnOnce() -> Result<()>,
+) -> Result<Option<String>> {
+    restore()?;
+    let Some(text) = read? else { return Ok(None) };
+    let text = text.strip_suffix(&[0]).ok_or("invalid clipboard text")?;
+    let text = String::from_utf16_lossy(text);
+    Ok((!text.trim().is_empty()).then_some(text))
+}
+
+const COPY_WAIT: Duration = Duration::from_millis(200);
+
+// Only the selection read has a deadline. Once Ctrl+C has displaced the
+// original text, keep the backup on this worker until we can restore it.
+fn wait_for_copy<C>(
+    original: u32,
+    sequence: impl Fn() -> u32,
+    mut open: impl FnMut() -> Option<C>,
+    elapsed: impl Fn() -> Duration,
+    mut sleep: impl FnMut(Duration),
+) -> Option<(C, bool)> {
+    let poll = Duration::from_millis(5);
+    let changed = loop {
+        let current = sequence();
+        if current == 0 {
+            return None;
+        }
+        if current != original {
+            if let Some(locked) = open() {
+                // The lock can become available just as another copy lands.
+                return (sequence() == current).then_some((locked, elapsed() < COPY_WAIT));
+            }
+        }
+        let left = COPY_WAIT.saturating_sub(elapsed());
+        if left.is_zero() {
+            if current == original {
+                return None;
+            }
+            break current;
+        }
+        sleep(poll.min(left));
+    };
+
+    // Restoration only. Back off while another application holds the lock.
+    // Never overwrite a subsequent copy, even from the same foreground app.
+    let mut delay = poll;
+    loop {
+        sleep(delay);
+        if sequence() != changed {
+            return None;
+        }
+        if let Some(locked) = open() {
+            return (sequence() == changed).then_some((locked, false));
+        }
+        delay = (delay * 2).min(Duration::from_millis(100));
+    }
+}
+
+fn read_selection(owner: HWND) -> Result<Option<String>> {
+    let focus = unsafe { GetForegroundWindow() };
+    if focus.is_null() || owns_window(focus) {
+        return Ok(None);
+    }
+    let mut target_pid = 0;
+    unsafe { GetWindowThreadProcessId(focus, &mut target_pid) };
+    let (backup, sequence) = {
+        let Some(clipboard) = OpenedClipboard::open(owner) else {
+            return Ok(None);
+        };
+        let Some(backup) = clipboard.backup()? else {
+            return Ok(None);
+        };
+        (backup, unsafe { GetClipboardSequenceNumber() })
+    };
+    let keys = copy_keys(|vk| unsafe { GetAsyncKeyState(i32::from(vk)) < 0 });
+    unsafe {
+        if target_pid == 0
+            || sequence == 0
+            || GetForegroundWindow() != focus
+            || GetClipboardSequenceNumber() != sequence
+        {
+            return Ok(None);
+        }
+        let sent = SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32);
+        if sent != keys.len() as u32 {
+            // A partial injection must not leave a synthetic key held down.
+            if sent == 1 && keys[0].Anonymous.ki.wVk == VK_F24 {
+                SendInput(1, keys[1..].as_ptr(), size_of::<INPUT>() as i32);
+            } else if sent as usize > keys.len() - 4 {
+                SendInput(
+                    2,
+                    keys[keys.len() - 2..].as_ptr(),
+                    size_of::<INPUT>() as i32,
+                );
+            }
+            if sent as usize <= keys.len() - 3 {
+                return Err("Windows rejected the copy shortcut".into());
+            }
+        }
+    }
+    let started = Instant::now();
+    let Some((clipboard, read_text)) = wait_for_copy(
+        sequence,
+        || unsafe {
+            if IsWindow(owner) == 0 {
+                0
+            } else {
+                GetClipboardSequenceNumber()
+            }
+        },
+        || OpenedClipboard::open(owner),
+        || started.elapsed(),
+        std::thread::sleep,
+    ) else {
+        return Ok(None);
+    };
+    // Recheck ownership under the SAME lock used to read and restore.
+    let source = unsafe { GetClipboardOwner() };
+    if !source.is_null() {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(source, &mut pid) };
+        if pid != target_pid {
+            return Ok(None);
+        }
+    }
+    let text = if read_text {
+        clipboard.text()
+    } else {
+        Ok(None)
+    };
+    finish_copy(text, || clipboard.restore(backup))
+}
+
 impl Clipboard for Native {
+    fn selected_text(&self) -> Result<Option<String>> {
+        // A real HWND is required for SetClipboardData after EmptyClipboard.
+        // Reuse the existing capture owner, without showing or focusing it.
+        let capture = self
+            .0
+            .get_webview_window("capture")
+            .ok_or("capture owner unavailable")?;
+        let owner = capture.hwnd().map_err(|e| e.to_string())?.0 as HWND;
+        read_selection(owner)
+    }
     fn write_image(&self, image: Pixels) -> Result<()> {
         let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
         clipboard
@@ -906,6 +1264,209 @@ impl Clipboard for Native {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn contended_clipboard_restores_after_read_deadline_without_late_translation() {
+        for (busy_ms, expect_read) in [(40, true), (200, false), (850, false), (4000, false)] {
+            let now = Cell::new(Duration::ZERO);
+            let ready = Duration::from_millis(busy_ms);
+            let (lock, read_text) = wait_for_copy(
+                10,
+                || if now.get().is_zero() { 10 } else { 11 },
+                || (now.get() >= ready).then_some("locked"),
+                || now.get(),
+                |delay| {
+                    assert!(delay <= Duration::from_millis(100));
+                    now.set(now.get() + delay);
+                    assert!(now.get() <= ready + Duration::from_millis(100));
+                },
+            )
+            .unwrap();
+            assert_eq!(lock, "locked");
+            assert_eq!(read_text, expect_read);
+            let mut contents = "selected";
+            let text = read_text.then(|| "selected\0".encode_utf16().collect());
+            let result = finish_copy(Ok(text), || {
+                contents = "backup";
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(contents, "backup");
+            assert_eq!(result.as_deref(), expect_read.then_some("selected"));
+        }
+    }
+
+    #[test]
+    fn unchanged_clipboard_and_superseding_copy_are_left_alone() {
+        let now = Cell::new(Duration::ZERO);
+        let tick = |delay| now.set(now.get() + delay);
+        assert!(wait_for_copy::<()>(7, || 7, || panic!("no copy"), || now.get(), tick).is_none());
+        assert_eq!(now.get(), COPY_WAIT);
+        for (after, acquired) in [
+            (Duration::ZERO, true),
+            (COPY_WAIT, false),
+            (COPY_WAIT, true),
+        ] {
+            now.set(Duration::ZERO);
+            let version = Cell::new(8);
+            let pending = wait_for_copy(
+                7,
+                || version.get(),
+                || {
+                    if now.get() > after {
+                        // A newer user copy wins even if the lock becomes available
+                        // in the same attempt that detects the sequence change.
+                        version.set(9);
+                        return acquired.then_some(());
+                    }
+                    None
+                },
+                || now.get(),
+                tick,
+            );
+            assert!(pending.is_none());
+            assert_eq!(version.get(), 9);
+        }
+    }
+
+    #[test]
+    fn changed_clipboard_restores_backup_even_on_empty_or_malformed_data() {
+        let mut restored = 0;
+        let mut restore = || {
+            restored += 1;
+            Ok(())
+        };
+        let encoded = |s: &str| Ok(Some(s.encode_utf16().collect()));
+        assert_eq!(
+            finish_copy(encoded(" 瞬墨 🖋\0"), &mut restore)
+                .unwrap()
+                .as_deref(),
+            Some(" 瞬墨 🖋")
+        );
+        assert_eq!(
+            finish_copy(encoded("  \r\n\0"), &mut restore).unwrap(),
+            None
+        );
+        assert_eq!(finish_copy(Ok(None), &mut restore).unwrap(), None);
+        assert!(finish_copy(Err("failed".into()), &mut restore).is_err());
+        assert!(finish_copy(encoded("broken"), &mut restore).is_err());
+        assert_eq!(restored, 5);
+        assert!(finish_copy(encoded("text\0"), || Err("restore failed".into())).is_err());
+    }
+    #[test]
+    fn copy_releases_only_held_modifiers_then_injects_one_chord() {
+        let keys = copy_keys(|vk| matches!(vk, VK_LMENU | VK_RSHIFT));
+        let keys: Vec<_> = keys
+            .iter()
+            .map(|key| {
+                assert_eq!(key.r#type, INPUT_KEYBOARD);
+                let key = unsafe { key.Anonymous.ki };
+                (key.wVk, key.dwFlags & KEYEVENTF_KEYUP != 0)
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                (VK_F24, false),
+                (VK_F24, true),
+                (VK_LMENU, true),
+                (VK_RSHIFT, true),
+                (VK_LCONTROL, false),
+                (VK_C, false),
+                (VK_C, true),
+                (VK_LCONTROL, true)
+            ]
+        );
+        assert_eq!(copy_keys(|_| false).len(), 4);
+    }
+    #[test]
+    fn mask_precedes_alt_or_win_release_only_once_and_skips_plain_modifiers() {
+        for held in [
+            &[VK_LMENU][..],
+            &[VK_RMENU],
+            &[VK_LWIN],
+            &[VK_RWIN],
+            &[VK_LWIN, VK_RMENU],
+        ] {
+            let sequence = copy_keys(|vk| held.contains(&vk));
+            let keys: Vec<_> = sequence
+                .iter()
+                .map(|input| unsafe { input.Anonymous.ki })
+                .collect();
+            assert_eq!(keys.len(), 2 + held.len() + 4);
+            assert_eq!((keys[0].wVk, keys[0].dwFlags), (VK_F24, 0));
+            assert_eq!((keys[1].wVk, keys[1].dwFlags), (VK_F24, KEYEVENTF_KEYUP));
+            assert!(keys[2..2 + held.len()]
+                .iter()
+                .all(|key| held.contains(&key.wVk) && key.dwFlags & KEYEVENTF_KEYUP != 0));
+        }
+        let keys = copy_keys(|vk| matches!(vk, VK_RSHIFT | VK_LCONTROL));
+        assert_eq!(keys.len(), 6);
+        assert!(keys
+            .iter()
+            .all(|input| unsafe { input.Anonymous.ki.wVk } != VK_F24));
+    }
+    #[test]
+    fn bubble_reapplies_target_pixels_after_dpi_resize_and_checks_the_result() {
+        let work = Rect {
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        };
+        let cursor = POINT { x: -25, y: 1000 };
+        for (old_scale, new_scale, expected_calls) in [(1., 1.5, 2), (2., 1., 2), (1.5, 1.5, 1)] {
+            let target = bubble_bounds(cursor, &work, new_scale);
+            let mut calls = 0;
+            let actual = position_bubble(target.clone(), |requested| {
+                assert!(*requested == target);
+                calls += 1;
+                Ok(if calls == 1 {
+                    bubble_bounds(cursor, &work, old_scale)
+                } else {
+                    requested.clone()
+                })
+            })
+            .unwrap();
+            assert_eq!(calls, expected_calls);
+            assert!(actual == target && contains(&work, &actual));
+        }
+        let mut calls = 0;
+        assert!(position_bubble(bubble_bounds(cursor, &work, 2.), |wanted| {
+            calls += 1;
+            Ok(Rect {
+                x: wanted.x + 1,
+                ..wanted.clone()
+            })
+        })
+        .is_err());
+        assert_eq!(calls, 2);
+    }
+    #[test]
+    fn bubble_uses_scaled_work_area_with_negative_origin_and_flips_at_edges() {
+        let area = Rect {
+            x: -1920,
+            y: -160,
+            width: 1920,
+            height: 1040,
+        };
+        let top = bubble_bounds(POINT { x: -1920, y: -160 }, &area, 1.5);
+        assert_eq!(
+            (top.x, top.y, top.width, top.height),
+            (-1902, -142, 558, 585)
+        );
+        let bottom = bubble_bounds(POINT { x: -2, y: 878 }, &area, 1.5);
+        assert!(contains(&area, &bottom));
+        assert_eq!(bottom.x + bottom.width as i32, -20);
+        let tiny = Rect {
+            x: 100,
+            y: -500,
+            width: 160,
+            height: 300,
+        };
+        assert!(bubble_bounds(POINT { x: 220, y: -490 }, &tiny, 2.) == tiny);
+    }
     #[test]
     fn control_bounds_use_physical_pixels_and_reject_unsafe_edges() {
         let desktop = Rect {

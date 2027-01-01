@@ -2,6 +2,7 @@ import type {
   Action,
   ActiveTranslator,
   Config,
+  OcrProfile,
   Preferences,
   Provider,
   Settings,
@@ -12,13 +13,13 @@ import type {
 } from '../types/ipc'
 
 export type ThemeMode = 'system' | 'light' | 'dark'
-export type { ActiveTranslator, TraditionalEngineConfig, TraditionalEngineId, TranslatorKind }
+export type { ActiveTranslator, OcrProfile, TraditionalEngineConfig, TraditionalEngineId, TranslatorKind }
 
 export interface ModelProvider extends Provider {
   visionModel?: string | null
 }
 
-export interface AppConfig extends Omit<Config, 'providers' | 'engines' | 'activeTranslator'> {
+export interface AppConfig extends Omit<Config, 'providers' | 'engines' | 'activeTranslator' | 'ocrProfile'> {
   providers: ModelProvider[]
   activeId: string | null
   targetLanguage: string
@@ -26,6 +27,7 @@ export interface AppConfig extends Omit<Config, 'providers' | 'engines' | 'activ
   systemPrompt?: string
   engines: TraditionalEngineConfig[]
   activeTranslator: ActiveTranslator | null
+  ocrProfile: OcrProfile
 }
 
 export interface AppSettings extends Settings {
@@ -299,6 +301,7 @@ export const ACTION_META: readonly { action: Action; label: string; defaultAccel
   { action: 'annotation', label: '屏幕批注', defaultAccelerator: 'Alt+D' },
   { action: 'translate', label: '截屏翻译', defaultAccelerator: 'Alt+T' },
   { action: 'ocr', label: '截屏识字', defaultAccelerator: 'Alt+O' },
+  { action: 'selectionTranslate', label: '划词翻译', defaultAccelerator: 'Alt+Q' },
 ]
 
 export const DEFAULT_SHORTCUTS: Shortcut[] = ACTION_META.map(({ action, defaultAccelerator }) => ({
@@ -336,6 +339,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   systemPrompt: '',
   engines: structuredClone(DEFAULT_TRADITIONAL_ENGINES),
   activeTranslator: { ...DEFAULT_ACTIVE_TRANSLATOR },
+  ocrProfile: 'mobile',
 }
 
 export const DEFAULT_EXTENDED_META: ExtendedConfigMeta = {
