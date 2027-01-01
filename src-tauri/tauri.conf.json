@@ -1,6 +1,6 @@
 {
   "productName": "SnapInk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "app.snapink.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -14,7 +14,16 @@
       "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost snapink: http://snapink.frame; img-src 'self' blob: snapink: http://snapink.frame; style-src 'self' 'unsafe-inline'"
     }
   },
+  "plugins": {
+    "updater": {
+      "endpoints": [],
+      "pubkey": "",
+      "requireSignedVersion": true,
+      "windows": { "installMode": "passive" }
+    }
+  },
   "bundle": {
+    "createUpdaterArtifacts": true,
     "active": true,
     "icon": [
       "icons/icon.ico",
@@ -28,6 +37,7 @@
     "license": "MIT",
     "windows": {
       "nsis": {
+        "installerHooks": "windows/hooks.nsh",
         "installMode": "currentUser",
         "languages": [
           "SimpChinese",

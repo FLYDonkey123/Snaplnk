@@ -249,12 +249,20 @@ pub struct Shortcut {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
+    #[serde(default = "default_auto_check")]
+    pub auto_check_update: bool,
+    #[serde(default)]
+    pub update_mirror_url: Option<String>,
     #[serde(default)]
     pub onboarding_completed: bool,
     pub autostart: bool,
     pub shortcuts: Vec<Shortcut>,
     pub language: String,
     pub save_directory: Option<String>,
+}
+
+fn default_auto_check() -> bool {
+    true
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]

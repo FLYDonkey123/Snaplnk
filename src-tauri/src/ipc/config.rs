@@ -201,20 +201,19 @@ pub async fn settings_get(app: AppHandle, store: State<'_, Store>) -> Reply<Gene
     Ok(general)
 }
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Update {
     language: Option<String>,
-    #[serde(
-        rename = "saveDirectory",
-        default,
-        deserialize_with = "directory_change"
-    )]
+    #[serde(default, deserialize_with = "nullable_string")]
     save_directory: Option<Option<String>>,
-    #[serde(rename = "onboardingCompleted")]
+    #[serde(default, deserialize_with = "nullable_string")]
+    update_mirror_url: Option<Option<String>>,
+    auto_check_update: Option<bool>,
     onboarding_completed: Option<bool>,
     theme: Option<Theme>,
 }
-// Omission preserves the current directory. Explicit JSON null clears it.
-fn directory_change<'de, D: serde::Deserializer<'de>>(
+// Omission preserves the current setting. Explicit JSON null clears it.
+pub(super) fn nullable_string<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<Option<String>>, D::Error> {
     <Option<String> as serde::Deserialize>::deserialize(d).map(Some)
@@ -235,6 +234,13 @@ pub async fn settings_update(
     }
     if let Some(directory) = input.save_directory {
         next.settings.settings.save_directory = directory;
+    }
+    if let Some(mirror) = input.update_mirror_url {
+        next.settings.settings.update_mirror_url =
+            crate::updater::normalize_mirror(mirror.as_deref()).map_err(invalid)?;
+    }
+    if let Some(enabled) = input.auto_check_update {
+        next.settings.settings.auto_check_update = enabled;
     }
     next.settings.settings.autostart = enabled(&app)?;
     if let Some(done) = input.onboarding_completed {
@@ -610,12 +616,31 @@ mod tests {
             serde_json::from_value(serde_json::json!({"onboardingCompleted":true})).unwrap();
         assert_eq!(update.onboarding_completed, Some(true));
         assert_eq!(update.save_directory, None);
+        assert_eq!(update.auto_check_update, None);
+        assert_eq!(update.update_mirror_url, None);
         assert_eq!(update.language, None);
         let old: Update =
             serde_json::from_value(serde_json::json!({"language":"en","saveDirectory":null}))
                 .unwrap();
         assert_eq!(old.onboarding_completed, None);
         assert_eq!(old.save_directory, Some(None));
+    }
+    #[test]
+    fn mirror_can_be_set_and_explicitly_cleared() {
+        let update: Update = serde_json::from_value(serde_json::json!({
+            "autoCheckUpdate": false, "updateMirrorUrl": "https://mirror.example"
+        }))
+        .unwrap();
+        assert_eq!(update.auto_check_update, Some(false));
+        assert_eq!(
+            update.update_mirror_url,
+            Some(Some("https://mirror.example".into()))
+        );
+        let clear: Update =
+            serde_json::from_value(serde_json::json!({"updateMirrorUrl":null})).unwrap();
+        assert_eq!(clear.update_mirror_url, Some(None));
+        assert_eq!(clear.auto_check_update, None);
+        assert_eq!(clear.save_directory, None);
     }
     #[test]
     fn legacy_active_model_respects_credentials_and_keyless_fallback() {

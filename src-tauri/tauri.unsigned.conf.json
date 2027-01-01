@@ -1,0 +1,10 @@
+{
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://github.com/FLYDonkey123/Snaplnk/releases/latest/download/latest.json"]
+    }
+  },
+  "bundle": {
+    "createUpdaterArtifacts": false
+  }
+}

@@ -1,4 +1,8 @@
-use super::{capture::Capture, images::*, types::*};
+use super::{
+    capture::{Capture, SourceRef},
+    images::*,
+    types::*,
+};
 use crate::{
     frames::FrameStore,
     history::{History, HistoryItem, Source},
@@ -8,6 +12,7 @@ use tauri::{AppHandle, Manager};
 #[derive(serde::Deserialize)]
 pub struct HistoryRef {
     id: String,
+    source: Option<SourceRef>,
 }
 
 fn error(e: std::io::Error) -> IpcError {
@@ -49,10 +54,16 @@ pub async fn history_load_frame(
 ) -> Reply<FrameSize> {
     blocking(move || {
         let capture = app.state::<Capture>();
-        let owner = capture.owner(&window)?;
+        let owner = if window.label() == "capture" {
+            let source = input.source.as_ref().ok_or_else(missing)?;
+            capture.editing(source, || Ok(()))?;
+            Some(source)
+        } else {
+            None
+        };
         let (bounds, png) = app.state::<History>().load(&input.id).map_err(error)?;
         capture
-            .install(&app.state::<FrameStore>(), owner.as_deref(), bounds, png)
+            .install(&app.state::<FrameStore>(), owner, bounds, png)
             .map(FrameSize::from)
     })
     .await

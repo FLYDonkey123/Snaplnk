@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { AboutSettings } from '../components/AboutSettings'
 import { OnboardingModal } from '../components/OnboardingModal'
 import { ToolIcon } from '../components/icons'
 import {
@@ -6,6 +7,7 @@ import {
   applyThemeMode,
   buildUnifiedTranslatorOptions,
   createProviderFromPreset,
+  createSettingsSnapshots,
   decodeTranslatorValue,
   DEFAULT_CONFIG,
   DEFAULT_SETTINGS,
@@ -17,6 +19,7 @@ import {
   hasEndpointOriginChanged,
   inferProviderLabel,
   mergeTraditionalEngines,
+  onboardingStorageFailure,
   PROVIDER_PRESETS,
   providerRequiresApiKey,
   readExtendedMeta,
@@ -33,11 +36,13 @@ import {
   type ExtendedConfigMeta,
   type ModelProvider,
   type ProviderPreset,
+  type SettingsUpdateInput,
   type ThemeMode,
   type TraditionalEngineConfig,
   type TraditionalEnginePreset,
 } from '../engine/configModel'
 import { TARGET_LANGUAGES, normalizeTargetLanguage } from '../engine/translateSession'
+import { SNAPINK_NAME } from '../engine/updaterSession'
 import {
   applyProfileDownloadProgress,
   createDefaultOcrModelInfo,
@@ -73,7 +78,7 @@ import {
 import { call, errorText, isTauri } from '../ipc/client'
 import type { Action } from '../types/ipc'
 
-type NavTab = 'models' | 'general'
+type NavTab = 'models' | 'general' | 'about'
 type EngineSubTab = 'traditional' | 'llm'
 
 interface TestResult {
@@ -84,15 +89,24 @@ interface TestResult {
 
 export function SettingsView() {
   const [tab, setTab] = useState<NavTab>('models')
+  const mainRef = useRef<HTMLElement>(null)
   const [engineTab, setEngineTab] = useState<EngineSubTab>('traditional')
   const [config, setConfig] = useState<AppConfig>(() => structuredClone(DEFAULT_CONFIG))
   const [meta, setMeta] = useState<ExtendedConfigMeta>(() => readExtendedMeta())
   const [settings, setSettings] = useState<AppSettings>(() => structuredClone(DEFAULT_SETTINGS))
   const [settingsLoaded, setSettingsLoaded] = useState(false)
+  const [previewReadFailed, setPreviewReadFailed] = useState(false)
   const [onboardingDismissed, setOnboardingDismissed] = useState(false)
   const [manualOnboardingOpen, setManualOnboardingOpen] = useState(false)
   const [onboardingError, setOnboardingError] = useState<string | null>(null)
   const [theme, setTheme] = useState<ThemeMode>(() => readThemeMode())
+  const [beginSnapshot] = useState(() => createSettingsSnapshots((next) => {
+    setSettings(next)
+    if (next.theme) {
+      setTheme(next.theme)
+      applyThemeMode(next.theme)
+    }
+  }))
   const [selectedId, setSelectedId] = useState<string>(DEFAULT_CONFIG.providers[0]?.id ?? '')
   const [secretStatus, setSecretStatus] = useState<Record<string, boolean>>({})
   const [savedUrls, setSavedUrls] = useState<Record<string, string>>({})
@@ -117,6 +131,16 @@ export function SettingsView() {
   const [toast, setToast] = useState<string | null>(null)
   const toastTimerRef = useRef<number | null>(null)
 
+  useEffect(() => {
+    mainRef.current?.scrollTo(0, 0)
+    setRecordingAction(null)
+  }, [tab])
+
+  // An unrelated settings:changed event must not erase an unsaved directory.
+  useEffect(() => {
+    setSaveDirDraft(settings.saveDirectory ?? '')
+  }, [settings.saveDirectory])
+
   function notify(message: string) {
     setToast(message)
     if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current)
@@ -128,6 +152,12 @@ export function SettingsView() {
 
   function snapshotUrls(providers: readonly ModelProvider[]): Record<string, string> {
     return Object.fromEntries(providers.map((item) => [item.id, item.baseUrl]))
+  }
+
+  async function syncSettings(patch?: SettingsUpdateInput): Promise<AppSettings> {
+    const commit = beginSnapshot(patch)
+    const next = await (patch ? updateSettings(patch) : getSettings())
+    return commit(next)
   }
 
   async function refreshSecrets(providers: readonly ModelProvider[], alive: () => boolean) {
@@ -152,6 +182,17 @@ export function SettingsView() {
   useEffect(() => {
     let alive = true
     const isAlive = () => alive
+    const refreshSettings = async () => {
+      const commit = beginSnapshot()
+      try {
+        const snapshot = await getSettings()
+        if (alive) commit(snapshot)
+      } catch (error) {
+        if (!alive) return
+        if (!isTauri()) setPreviewReadFailed(true)
+        notify(`读取通用设置失败：${errorText(error)}`)
+      }
+    }
 
     void (async () => {
       try {
@@ -183,20 +224,10 @@ export function SettingsView() {
         if (alive) notify(`读取翻译引擎配置失败：${errorText(error)}`)
       }
 
-      try {
-        const loadedSettings = await getSettings()
-        if (!alive) return
-        setSettings(loadedSettings)
-        setSaveDirDraft(loadedSettings.saveDirectory ?? '')
-        if (loadedSettings.theme) {
-          setTheme(loadedSettings.theme)
-          applyThemeMode(loadedSettings.theme)
-        }
-      } catch (error) {
-        if (alive) notify(`读取通用设置失败：${errorText(error)}`)
-      } finally {
-        if (alive) setSettingsLoaded(true)
-      }
+      if (!alive) return
+      await refreshSettings()
+      if (!alive) return
+      setSettingsLoaded(true)
 
       try {
         const [mobileStatus, serverStatus] = await Promise.all([
@@ -212,15 +243,8 @@ export function SettingsView() {
     })()
 
     const unsubscribe = subscribeSettingsEvents({
-      onSettingsChanged: (next) => {
-        if (!alive) return
-        setSettings(next)
-        setSaveDirDraft(next.saveDirectory ?? '')
-        if (next.theme) {
-          setTheme(next.theme)
-          applyThemeMode(next.theme)
-        }
-      },
+      // Broadcast snapshots have no revision and may themselves arrive late.
+      onSettingsChanged: () => { if (alive) void refreshSettings() },
       onShortcutConflict: (conflict) => {
         if (!alive) return
         const actionName = ACTION_META.find((item) => item.action === conflict.action)?.label ?? conflict.action
@@ -663,20 +687,24 @@ export function SettingsView() {
 
   async function handleFinishOnboarding(action: 'capture' | 'tray' | 'skip') {
     setOnboardingError(null)
+    const desktop = isTauri()
+    let failure = previewReadFailed && !desktop && action === 'skip'
+      ? onboardingStorageFailure(action, desktop, '无法读取浏览器设置')
+      : null
     try {
-      const updated = await updateSettings({
-        language: settings.language,
-        saveDirectory: settings.saveDirectory,
-        theme,
-        onboardingCompleted: true,
-      })
-      setSettings(updated)
-      setOnboardingDismissed(true)
-      setManualOnboardingOpen(false)
+      if (!failure) await syncSettings({ onboardingCompleted: true })
     } catch (error) {
-      const message = `保存引导状态失败：${errorText(error)}`
-      setOnboardingError(message)
-      notify(message)
+      failure = onboardingStorageFailure(action, desktop, errorText(error))
+    }
+    if (failure && !failure.dismiss) {
+      setOnboardingError(failure.message)
+      notify(failure.message)
+      return
+    }
+    setOnboardingDismissed(true)
+    setManualOnboardingOpen(false)
+    if (failure) {
+      notify(failure.message)
       return
     }
 
@@ -704,13 +732,7 @@ export function SettingsView() {
     setTheme(next)
     saveThemeMode(next)
     try {
-      const updated = await updateSettings({
-        language: settings.language,
-        saveDirectory: settings.saveDirectory,
-        theme: next,
-        onboardingCompleted: settings.onboardingCompleted,
-      })
-      setSettings(updated)
+      await syncSettings({ theme: next })
     } catch (error) {
       notify(errorText(error))
     }
@@ -730,13 +752,7 @@ export function SettingsView() {
 
   async function handleSavePreferences() {
     try {
-      const updated = await updateSettings({
-        language: settings.language,
-        saveDirectory: saveDirDraft.trim() || null,
-        theme,
-        onboardingCompleted: settings.onboardingCompleted,
-      })
-      setSettings(updated)
+      const updated = await syncSettings({ saveDirectory: saveDirDraft.trim() || null })
       setSaveDirDraft(updated.saveDirectory ?? '')
       notify('通用偏好已保存')
     } catch (error) {
@@ -1023,13 +1039,22 @@ export function SettingsView() {
           <ToolIcon name="keyboard" />
           <span>快捷键与通用</span>
         </button>
+        <button
+          type="button"
+          className="nav-item"
+          aria-current={tab === 'about' ? 'page' : undefined}
+          onClick={() => setTab('about')}
+        >
+          <ToolIcon name="info" />
+          <span>关于与更新</span>
+        </button>
         <div className="settings-nav-foot">
-          <div>SnapInk（瞬墨）v0.2.0 · MIT</div>
+          <div>{SNAPINK_NAME} · MIT</div>
           <div>{isTauri() ? '系统凭据库加密保护' : '浏览器预览模式'}</div>
         </div>
       </aside>
 
-      <main className="settings-main">
+      <main className="settings-main" ref={mainRef}>
         {shortcutConflict && (
           <div className="settings-section" style={{ marginBottom: 14 }}>
             <div className="alert-banner" role="alert">
@@ -1487,7 +1512,7 @@ export function SettingsView() {
               </>
             )}
           </div>
-        ) : (
+        ) : tab === 'general' ? (
           <div className="settings-section">
             <div className="section-head">
               <div>
@@ -1768,21 +1793,15 @@ export function SettingsView() {
                 })}
               </div>
             </section>
-
-            <section className="settings-card glass" aria-label="关于瞬墨">
-              <div className="about-meta-row">
-                <div className="about-title">
-                  <span>SnapInk（瞬墨）v0.2.0</span>
-                  <span className="badge accent">MIT 开源许可</span>
-                </div>
-                <span className="field-hint">Tauri 2 · React 19 · 6 大机翻引擎 + 本地离线 PP-OCRv4</span>
-              </div>
-              <p className="card-desc">
-                开源轻量级桌面效率工具，集成截屏贴图、Epic Pen 实时屏幕批注、离线 OCR 识字与免 Key 机翻 / 流式大模型翻译。所有 API Key 仅加密写入系统凭据库，离线 OCR 全程本地推理且空闲自动释放内存。
-              </p>
-            </section>
           </div>
-        )}
+        ) : null}
+        <AboutSettings
+          active={tab === 'about'}
+          settings={settings}
+          loaded={settingsLoaded}
+          syncSettings={syncSettings}
+          notify={notify}
+        />
       </main>
 
       <OnboardingModal
@@ -1790,7 +1809,7 @@ export function SettingsView() {
         shortcuts={settings.shortcuts}
         conflictActions={conflictActions}
         conflictBanner={shortcutConflict}
-        errorMessage={onboardingError}
+        errorMessage={onboardingError ?? (previewReadFailed ? '无法读取浏览器设置。可选择「跳过引导」，仅本次生效。' : null)}
         config={config}
         meta={meta}
         secretStatus={secretStatus}
@@ -1800,7 +1819,7 @@ export function SettingsView() {
         onFinish={handleFinishOnboarding}
       />
 
-      {toast && <div className="toast glass">{toast}</div>}
+      {toast && <div className="toast glass" role="status">{toast}</div>}
     </div>
   )
 }

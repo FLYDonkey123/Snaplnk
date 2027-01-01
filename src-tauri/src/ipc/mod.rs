@@ -2,6 +2,7 @@ pub mod annotation;
 pub mod bubble;
 pub mod capture;
 pub mod config;
+pub mod feedback;
 pub mod history;
 mod images;
 pub mod ocr;
@@ -9,6 +10,7 @@ pub mod pins;
 pub mod scroll;
 pub mod translate;
 pub mod types;
+pub mod updater;
 use crate::platform::{Native, ScreenCapturer};
 use tauri::AppHandle;
 

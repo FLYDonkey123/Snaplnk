@@ -3,10 +3,9 @@ import {
   clearCaptureHistory,
   deleteHistoryItem,
   listCaptureHistory,
-  loadHistoryFrame,
 } from '../ipc/capture'
 import { errorText } from '../ipc/client'
-import type { HistoryItem, HistorySource, LoadedFrameResult } from '../types/ipc'
+import type { HistoryItem, HistorySource } from '../types/ipc'
 import { ToolIcon } from './icons'
 
 function formatBytes(bytes: number): string {
@@ -45,7 +44,7 @@ export function HistoryDrawer({
 }: {
   open: boolean
   onClose: () => void
-  onSelectFrame: (loaded: LoadedFrameResult, item: HistoryItem) => void
+  onSelectFrame: (item: HistoryItem) => Promise<void>
   onNotify?: (message: string) => void
 }) {
   const [items, setItems] = useState<HistoryItem[]>([])
@@ -88,8 +87,7 @@ export function HistoryDrawer({
     if (loadingId) return
     setLoadingId(item.id)
     try {
-      const loaded = await loadHistoryFrame(item.id)
-      onSelectFrame(loaded, item)
+      await onSelectFrame(item)
     } catch (err) {
       onNotify?.(errorText(err))
     } finally {

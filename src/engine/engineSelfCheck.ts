@@ -1,11 +1,14 @@
 import type {
   BlockTranslationRequest,
   ConnectionProbe,
+  Diagnostics,
   HistoryItem,
   Target,
   TextTranslation,
 } from '../types/ipc'
 import { normalizeHistoryItem } from '../ipc/capture'
+import { previewSettings } from '../ipc/config'
+import { feedbackInput, PREVIEW_FEEDBACK_NOTICE } from '../ipc/updater'
 import {
   AnnotationEngine,
   clampPoint,
@@ -44,15 +47,20 @@ import {
   ACTION_META,
   buildUnifiedTranslatorOptions,
   createProviderFromPreset,
+  createSettingsSnapshots,
   decodeTranslatorValue,
   DEFAULT_CONFIG,
   DEFAULT_EXTENDED_META,
+  DEFAULT_SETTINGS,
   detectShortcutDuplicates,
   encodeTranslatorValue,
   formatKeyToAccelerator,
   hasEndpointOriginChanged,
   mergeTraditionalEngines,
   nextOnboardingStep,
+  normalizeSettings,
+  normalizeUpdateMirror,
+  onboardingStorageFailure,
   prevOnboardingStep,
   PROVIDER_PRESETS,
   resolveActiveTranslator,
@@ -97,6 +105,14 @@ import {
   resolveBlocksForGranularity,
   type OcrTextBlock,
 } from './ocrSession'
+import {
+  createCheckInput,
+  createInstallInput,
+  diagnosticMarkdown,
+  isInstalling,
+  SNAPINK_NAME,
+  updateReducer,
+} from './updaterSession'
 
 function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(message)
@@ -1137,5 +1153,246 @@ export function runEngineSelfCheck(): void {
     mixedAgg.length === 2 &&
       mixedAgg.some((b) => b.hasBox === false && b.translatedText === '无坐标脚注文本'),
     'm3 mixed VLM aggregation preserves box-less comparison text blocks',
+  )
+
+  checkUpdateAndFeedback()
+}
+
+function checkUpdateAndFeedback(): void {
+  const legacy = normalizeSettings({ language: 'zh-CN', saveDirectory: 'D:/shots', onboardingCompleted: true })
+  assert(
+    legacy.autoCheckUpdate && legacy.updateMirrorUrl === null && legacy.onboardingCompleted &&
+      legacy.saveDirectory === 'D:/shots' && DEFAULT_SETTINGS.autoCheckUpdate && DEFAULT_SETTINGS.updateMirrorUrl === null,
+    'm4 old settings default to automatic checks without a mirror',
+  )
+  const mirrorUrl = normalizeUpdateMirror('  https://mirror.example/path/  ')
+  const disabled = normalizeSettings({ ...legacy, autoCheckUpdate: false, updateMirrorUrl: mirrorUrl })
+  assert(
+    !disabled.autoCheckUpdate && disabled.updateMirrorUrl === 'https://mirror.example/path' &&
+      normalizeSettings({ ...disabled, theme: 'light' }).updateMirrorUrl === mirrorUrl &&
+      normalizeSettings({ ...disabled, updateMirrorUrl: null }).updateMirrorUrl === null &&
+      normalizeUpdateMirror(' ') === null,
+    'm4 settings preserve explicit false, distinguish omitted and cleared mirror',
+  )
+  for (const invalid of ['http://mirror.example', 'https://', 'https:///host', 'https://u:p@host', 'https://host?key=x', 'https://host/#x']) {
+    let rejected = false
+    try { normalizeUpdateMirror(invalid) } catch { rejected = true }
+    assert(rejected, 'm4 invalid mirror cannot be saved')
+  }
+
+  const currentVersion = '0.2.0'
+  const { requestId: checkId } = createCheckInput(mirrorUrl)
+  const checking = updateReducer({ status: 'idle' }, { type: 'check', requestId: checkId })
+  assert(checking.status === 'checking' && updateReducer(checking, { type: 'install', requestId: checkId }) === checking,
+    'm4 requires an available update before installing')
+  const checked = { type: 'checked', requestId: checkId, mirrorUrl } as const
+  const latest = updateReducer(checking, { ...checked, result: { status: 'up_to_date', currentVersion } })
+  const unconfigured = updateReducer(checking, { ...checked, result: { status: 'unconfigured', currentVersion } })
+  const offline = updateReducer(checking, {
+    ...checked, result: { status: 'error', currentVersion, error: '网络不可用' },
+  })
+  const retry = { type: 'check', requestId: createCheckInput(mirrorUrl).requestId } as const
+  assert(
+    latest.status === 'up_to_date' && unconfigured.status === 'unconfigured' && unconfigured.message.includes('公钥') &&
+      offline.status === 'error' && offline.message === '网络不可用' && updateReducer(offline, retry).status === 'checking',
+    'm4 check results distinguish latest, unconfigured and recoverable errors',
+  )
+  const available = updateReducer(checking, {
+    ...checked,
+    result: { status: 'available', currentVersion, latestVersion: 'v0.2.1', notes: '修复问题\n支持新语言' },
+  })
+  if (available.status !== 'available') throw new Error('m4 release available')
+  assert(
+    available.version === 'v0.2.1' && available.notes.includes('\n') &&
+      available.mirrorUrl === mirrorUrl && updateReducer(available, { type: 'reset' }).status === 'idle',
+    'm4 available update retains release notes and the checked mirror until edited',
+  )
+  const input = createInstallInput(available)
+  const { requestId } = input
+  const start = updateReducer(available, { type: 'install', requestId })
+  const event = { requestId, stage: 'downloading', progress: Number.NaN, downloadedBytes: 0, totalBytes: null } as const
+  const unknown = updateReducer(start, { type: 'progress', event })
+  const partial = updateReducer(unknown, { type: 'progress', event: { ...event, progress: 25 } })
+  const half = updateReducer(partial, { type: 'progress', event: { ...event, downloadedBytes: 50, totalBytes: 100 } })
+  const clamped = updateReducer(half, { type: 'progress', event: { ...event, downloadedBytes: 150, totalBytes: 100 } })
+  assert(
+    unknown.status === 'downloading' && unknown.progress === 0 && unknown.totalBytes === null &&
+      partial.status === 'downloading' && partial.progress === 0.25 &&
+      half.status === 'downloading' && half.progress === 0.5 &&
+      clamped.status === 'downloading' && clamped.progress === 1 && isInstalling(clamped),
+    'm4 unknown totals, percentages and byte fractions stay finite and bounded without early completion',
+  )
+  const installing = updateReducer(half, { type: 'progress', event: { ...event, stage: 'installing' } })
+  const handoff = updateReducer(installing, { type: 'progress', event: { ...event, stage: 'done' } })
+  const installed = { type: 'installed', requestId } as const
+  const done = updateReducer(handoff, installed)
+  const failed = updateReducer(half, { type: 'progress', event: { ...event, stage: 'error', error: '校验失败' } })
+  assert(
+    installing.status === 'installing' && installing.progress === 1 &&
+      updateReducer(installing, { type: 'progress', event }) === installing &&
+      updateReducer(half, retry) === half &&
+      done.status === 'done' && !isInstalling(done) && updateReducer(done, { type: 'progress', event }) === done &&
+      failed.status === 'error' && failed.message.includes('校验失败') && updateReducer(failed, installed) === failed &&
+      updateReducer(start, installed).status === 'done' &&
+      updateReducer(start, { type: 'failed', requestId, message: '安装失败' }).status === 'error',
+    'm4 ignores late progress, preserves failures and handles a missing final event',
+  )
+
+  // 1. Check, install and retry each have independent UUIDs. Other producers
+  // can broadcast all stages while our download is still in progress.
+  const nextInstall = createInstallInput(available)
+  const ids = [checkId, retry.requestId, requestId, nextInstall.requestId]
+  assert(new Set(ids).size === ids.length &&
+    ids.every((id) => /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)),
+    'm4 unique UUIDs per updater call')
+  const retrying = updateReducer(available, { type: 'install', requestId: nextInstall.requestId })
+  for (const otherId of [crypto.randomUUID(), crypto.randomUUID(), checkId, requestId, '']) {
+    for (const stage of ['downloading', 'installing', 'done', 'error'] as const) {
+      const foreign = { ...event, stage, requestId: otherId, progress: 1 }
+      assert(updateReducer(retrying, { type: 'progress', event: foreign }) === retrying,
+        'm4 tray, startup and stale progress cannot affect a retry')
+    }
+  }
+  const staleFailure = { type: 'failed', requestId, message: '过期错误' } as const
+  const rechecking = updateReducer(offline, retry)
+  assert(
+    updateReducer(retrying, installed) === retrying && updateReducer(retrying, staleFailure) === retrying &&
+      updateReducer(rechecking, { ...checked, result: { status: 'up_to_date', currentVersion } }) === rechecking,
+    'm4 old IPC resolutions and rejections cannot settle a new request',
+  )
+
+  // 2. An install is pinned to the exact release reviewed by the user.
+  const changed = updateReducer(start, { type: 'failed', requestId, message: '更新版本已变更' })
+  const rustMessage = '更新版本已变更或不可用，请再次检查更新并重新确认。'
+  const viaEvent = updateReducer(start, { type: 'progress', event: { ...event, stage: 'error', error: rustMessage } })
+  const viaRejection = updateReducer(start, { type: 'failed', requestId, message: rustMessage })
+  assert(
+    viaEvent.status === 'error' && viaEvent.message === rustMessage &&
+      viaRejection.status === 'error' && viaRejection.message === rustMessage,
+    'm4 keep the Rust version-change instructions exactly once on both failure paths',
+  )
+  const newCheck = updateReducer(changed, retry)
+  const newer = updateReducer(newCheck, {
+    ...checked, requestId: retry.requestId, result: { status: 'available', currentVersion, latestVersion: '0.3.0' },
+  })
+  assert(
+    input.expectedVersion === 'v0.2.1' && input.mirrorUrl === mirrorUrl &&
+      changed.status === 'error' && changed.message.includes('重新检查') && changed.message.includes('确认') &&
+      updateReducer(changed, { type: 'install', requestId: nextInstall.requestId }) === changed &&
+      newer.status === 'available' && createInstallInput(newer).expectedVersion === '0.3.0',
+    'm4 version drift requires rechecking and explicit confirmation of the new version',
+  )
+
+  // 3. A done event is provisional until the matching install promise settles.
+  const launchError = updateReducer(handoff, { type: 'progress', event: { ...event, stage: 'error', error: '启动失败' } })
+  const reject = { type: 'failed', requestId, message: '安装程序未启动' } as const
+  const rejected = updateReducer(launchError, reject)
+  assert(
+    isInstalling(handoff) && rejected.status === 'error' && rejected.message.includes('启动失败') &&
+      updateReducer(handoff, reject).status === 'error' && updateReducer(rejected, retry).status === 'checking',
+    'm4 installing -> done -> error -> IPC rejection remains a retryable failure',
+  )
+
+  // 4. A delayed theme save can confirm its own field without reverting the mirror.
+  const published: string[] = []
+  const begin = createSettingsSnapshots((snapshot) => published.push(snapshot.updateMirrorUrl ?? 'direct'))
+  const themeReply = begin({ theme: 'dark' })
+  const oldRead = begin()
+  const mirrorReply = begin({ updateMirrorUrl: mirrorUrl })
+  mirrorReply(disabled)
+  themeReply({ ...legacy, theme: 'dark' })
+  const current = oldRead(legacy)
+  assert(
+    published.length === 2 && published.every((url) => url === mirrorUrl) &&
+      current.theme === 'dark' && !current.autoCheckUpdate &&
+      createCheckInput(current.updateMirrorUrl).mirrorUrl === mirrorUrl,
+    'm4 late theme and settings snapshots cannot replace the saved mirror used for checks',
+  )
+
+  // An older broadcast starts a read AFTER the save begins but BEFORE it commits.
+  // Exercise both reply orders without relying on wall-clock timing.
+  for (const target of ['https://fresh.test', null]) {
+    for (const readFirst of [true, false]) {
+      const old = { ...legacy, updateMirrorUrl: 'https://old.test' }
+      const saved = { ...old, updateMirrorUrl: target }
+      const visible: Array<string | null> = []
+      const beginSync = createSettingsSnapshots((snapshot) => visible.push(snapshot.updateMirrorUrl))
+      beginSync()(old)
+      const saveMirror = beginSync({ updateMirrorUrl: target })
+      const oldBroadcast = beginSync()
+      const theme = beginSync({ theme: 'dark' })
+      if (readFirst) oldBroadcast(old)
+      const freshBroadcast = beginSync()
+      const beforeConfirmation = visible.length
+      const firstCheck = createCheckInput(saveMirror(saved).updateMirrorUrl)
+      if (!readFirst) oldBroadcast(old)
+      const afterTheme = theme({ ...old, theme: 'dark' })
+      assert(
+        firstCheck.mirrorUrl === target && afterTheme.updateMirrorUrl === target && afterTheme.theme === 'dark' &&
+          visible.length > beforeConfirmation && visible.slice(beforeConfirmation).every((url) => url === target),
+        'm4 the first check uses the confirmed mirror or explicit null before the new broadcast arrives',
+      )
+      assert(freshBroadcast(saved).updateMirrorUrl === target, 'm4 delayed fresh broadcast leaves the mirror intact')
+      assert(beginSync()(old).updateMirrorUrl === old.updateMirrorUrl, 'm4 later independent reads remain authoritative')
+    }
+  }
+
+  // 5. Simulate blocked reads and quota failures without touching real user storage.
+  for (const failOn of ['get', 'set']) {
+    let writes = 0
+    let storageFailed = false
+    const storage = {
+      getItem() {
+        if (failOn === 'get') throw new Error('blocked')
+        return null
+      },
+      setItem() {
+        writes++
+        throw new Error('quota')
+      },
+    }
+    try {
+      const initial = previewSettings(undefined, storage)
+      assert(!initial.onboardingCompleted, 'm4 first visit requires onboarding')
+      previewSettings({ onboardingCompleted: true }, storage)
+    } catch (error) {
+      storageFailed = error instanceof Error && error.message.includes('浏览器')
+      const skip = onboardingStorageFailure('skip', false, '本地存储不可用')
+      const desktop = onboardingStorageFailure('skip', true, '持久化失败')
+      assert(
+        skip.dismiss && skip.message.includes('仅本次') && skip.message.includes('未保存') &&
+          !desktop.dismiss && desktop.message.includes('持久化失败') &&
+          !onboardingStorageFailure('capture', false, '').dismiss && !onboardingStorageFailure('tray', false, '').dismiss,
+        'm4 only an explicit preview skip can dismiss onboarding without saving',
+      )
+    }
+    assert(storageFailed && writes === (failOn === 'get' ? 0 : 1), 'm4 denied first read or quota failure cannot persist onboarding')
+    let mirrorSaved = false
+    try {
+      previewSettings({ updateMirrorUrl: mirrorUrl }, storage)
+      mirrorSaved = true
+    } catch {
+      // AboutSettings aborts the check when the save rejects.
+    }
+    assert(!mirrorSaved && writes === (failOn === 'get' ? 0 : 2), 'm4 preview storage failure cannot report a saved mirror')
+  }
+
+  assert(
+    feedbackInput('bug', false) === null && feedbackInput('feature', false) === null &&
+      PREVIEW_FEEDBACK_NOTICE.includes('未配置') && !PREVIEW_FEEDBACK_NOTICE.includes('https://') &&
+      feedbackInput('bug', true)?.includeDiagnostics === true && feedbackInput('feature', true)?.includeDiagnostics === false,
+    'm4 browser preview cannot make issue requests, desktop sends diagnostics only for bugs',
+  )
+  const report: Diagnostics & { apiKey: string; clipboard: string } = {
+    appVersion: currentVersion, os: 'windows', arch: 'x86_64', activeTranslator: 'bing', ocrProfile: 'mobile',
+    monitors: [{ width: 1920, height: 1080, scaleFactor: 1.25 }],
+    markdown: '### SnapInk 0.2.0\n- Display: 1920 × 1080 @ 125%\n',
+    apiKey: 'sentinel-key', clipboard: 'sentinel-text',
+  }
+  const preview = diagnosticMarkdown(report)
+  assert(
+    SNAPINK_NAME === 'SnapInk（瞬墨）v0.2.0' && preview === report.markdown.trim() && !preview.includes('sentinel') &&
+      diagnosticMarkdown({ ...report, markdown: ' ' }) === '',
+    'm4 diagnostic preview and copy use only redacted Markdown, never raw metadata or personal content',
   )
 }

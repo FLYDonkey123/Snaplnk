@@ -1,4 +1,5 @@
 import type {
+  CaptureSource,
   HistoryItem,
   HistorySource,
   LoadedFrameResult,
@@ -83,7 +84,7 @@ export async function listCaptureHistory(): Promise<HistoryItem[]> {
   return Array.isArray(list) ? list.map(normalizeHistoryItem) : []
 }
 
-export async function loadHistoryFrame(id: string): Promise<LoadedFrameResult> {
+export async function loadHistoryFrame(id: string, source: CaptureSource): Promise<LoadedFrameResult> {
   if (!isTauri()) {
     const found = previewHistory.find((item) => item.id === id)
     if (!found) throw new Error('历史记录不存在')
@@ -93,7 +94,7 @@ export async function loadHistoryFrame(id: string): Promise<LoadedFrameResult> {
       height: found.height,
     }
   }
-  return await call('history_load_frame', { id })
+  return await call('history_load_frame', { id, source })
 }
 
 export async function deleteHistoryItem(id: string): Promise<void> {
@@ -112,7 +113,7 @@ export async function clearCaptureHistory(): Promise<void> {
   await call('history_clear')
 }
 
-export async function startScrollCapture(rect: Rect): Promise<ScrollCaptureSession> {
+export async function startScrollCapture(rect: Rect, source: CaptureSource): Promise<ScrollCaptureSession> {
   const normalized = normalizePhysicalRect(rect)
   if (!isTauri()) {
     const sessionId = `preview-scroll-${Date.now().toString(36)}`
@@ -124,7 +125,7 @@ export async function startScrollCapture(rect: Rect): Promise<ScrollCaptureSessi
     })
     return { sessionId }
   }
-  return await call('scroll_capture_start', { rect: normalized })
+  return await call('scroll_capture_start', { rect: normalized, source })
 }
 
 export async function stepScrollCapture(

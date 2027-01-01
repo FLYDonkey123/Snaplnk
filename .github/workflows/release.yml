@@ -1,0 +1,135 @@
+name: Release SnapInk for Windows
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: snapink-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      SNAPINK_GITHUB_REPO: ${{ github.repository }}
+      SNAPINK_UPDATER_PUBKEY: ${{ vars.SNAPINK_UPDATER_PUBKEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Prepare Rust
+        run: |
+          rustup default stable
+          rustup component add rustfmt
+      - name: Check tag, public key and dependency licenses
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          $config = Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json
+          $meta = cargo metadata --locked --format-version 1 --manifest-path src-tauri/Cargo.toml | ConvertFrom-Json
+          if ($LASTEXITCODE) { throw 'Unable to resolve the locked Rust dependencies' }
+          $app = $meta.packages | Where-Object id -EQ $meta.resolve.root
+          if ($env:GITHUB_REF_NAME -cne "v$version" -or $version -cne $config.version -or $version -cne $app.version) {
+            throw 'Tag and app versions must agree'
+          }
+          $blocked = $meta.packages | Where-Object { !$_.license -or $_.license -match '(?<![A-Za-z])A?GPL\b' }
+          if ($blocked) { throw "Review Rust dependency licenses for $($blocked.name -join ', ')" }
+          if ([string]::IsNullOrWhiteSpace($env:SNAPINK_UPDATER_PUBKEY)) {
+            throw 'Set repository variable SNAPINK_UPDATER_PUBKEY to the contents of the Tauri .pub file'
+          }
+          $config.plugins.updater.pubkey = $env:SNAPINK_UPDATER_PUBKEY.Trim()
+          $config.plugins.updater.endpoints = @("https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/latest.json")
+          # Build the frontend once, before the signing key is available.
+          $config.build.beforeBuildCommand = $null
+          $config | ConvertTo-Json -Depth 32 | Set-Content src-tauri/tauri.conf.json -Encoding utf8NoBOM
+          "VERSION=$version" >> $env:GITHUB_ENV
+      - run: npm ci
+      - name: Check app, lockfile versions and Windows notices
+        run: cargo metadata --locked --manifest-path src-tauri/Cargo.toml --format-version 1 --filter-platform x86_64-pc-windows-msvc | node scripts/check-release.mjs
+      - run: npx tsc --noEmit
+      - run: npm run build
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      # Optional Windows Authenticode signing. Configure bundle.windows.signCommand
+      # above to invoke a SignPath or Azure Trusted Signing wrapper with %1 as
+      # the file path. Sign the executable and NSIS installer BEFORE Tauri writes
+      # the updater signature. Never change the installer after generating .sig.
+      - name: Build NSIS and sign its versioned updater artifact
+        uses: tauri-apps/tauri-action@v1
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          args: --bundles nsis -- --locked
+          # Keep assets local until all checks, including the size gate, pass.
+          uploadUpdaterJson: false
+      - name: Prepare WebView2 for runtime checks on the disposable runner
+        shell: pwsh
+        run: |
+          $probe = Start-Process -FilePath 'src-tauri/target/release/snapink.exe' -ArgumentList '--check-runtime' -PassThru -Wait -WindowStyle Hidden
+          if ($probe.ExitCode -eq 10) {
+            # Only the hosted runner needs this bootstrapper. It is never included in either asset.
+            $setup = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
+            curl.exe --proto '=https' -fsSL --retry 3 -o $setup 'https://go.microsoft.com/fwlink/p/?LinkId=2124703'
+            if ($LASTEXITCODE) { throw 'WebView2 bootstrapper download failed' }
+            $signature = Get-AuthenticodeSignature -FilePath $setup
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|, )CN=Microsoft Corporation(,|$)') {
+              throw 'Unexpected WebView2 bootstrapper signature'
+            }
+            $install = Start-Process -FilePath $setup -ArgumentList '/silent', '/install' -PassThru -Wait -WindowStyle Hidden
+            if ($install.ExitCode) { throw 'WebView2 preparation failed on the runner' }
+          }
+      - name: Check NSIS size and prepare portable ZIP and latest.json
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $release = 'src-tauri/target/release'
+          $name = "SnapInk_$($env:VERSION)_x64-setup.exe"
+          $installer = Get-Item -LiteralPath "$release/bundle/nsis/$name" -ErrorAction Stop
+          $signature = (Get-Content -LiteralPath "$($installer.FullName).sig" -Raw -ErrorAction Stop).Trim()
+          if (!$signature) { throw 'Missing updater signature' }
+          # Enforce 10 MiB, inspect both payloads and verify their runtime checks before publishing.
+          ./scripts/package-windows.ps1 -ExpectedRepository $env:GITHUB_REPOSITORY
+          $notes = gh api --method POST "repos/$env:GITHUB_REPOSITORY/releases/generate-notes" -f "tag_name=$env:GITHUB_REF_NAME" --jq .body
+          if ($LASTEXITCODE) { throw 'Could not generate release notes' }
+          $notes = $notes -join [Environment]::NewLine
+          $notes | Set-Content "$release/notes.md" -Encoding utf8NoBOM
+          $manifest = @{
+            version = $env:VERSION
+            notes = $notes
+            pub_date = [DateTimeOffset]::UtcNow.ToString('o')
+            platforms = @{
+              'windows-x86_64' = @{
+                signature = $signature
+                url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME/$name"
+              }
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 5 | Set-Content "$release/latest.json" -Encoding utf8NoBOM
+      - name: Verify the final bytes, update manifest and signed version
+        env:
+          SNAPINK_RELEASE_DIR: ${{ github.workspace }}/src-tauri/target/release
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib verify_signed_release -- --ignored
+      - name: Publish the verified assets together
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $release = 'src-tauri/target/release'
+          $installer = "$release/bundle/nsis/SnapInk_$($env:VERSION)_x64-setup.exe"
+          $portable = "$release/SnapInk_$($env:VERSION)_x64-portable.zip"
+          $assets = @($installer, "$installer.sig", $portable, "$release/latest.json")
+          $flags = @('--verify-tag', '--title', "SnapInk $env:GITHUB_REF_NAME", '--notes-file', "$release/notes.md")
+          if ($env:VERSION.Contains('-')) { $flags += '--prerelease' }
+          gh release create $env:GITHUB_REF_NAME @flags @assets

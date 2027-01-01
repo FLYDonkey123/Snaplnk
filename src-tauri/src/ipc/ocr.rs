@@ -169,19 +169,25 @@ fn png(img: RgbaImage) -> Reply<Vec<u8>> {
 }
 #[tauri::command]
 pub async fn ocr_recognize(app: AppHandle, input: Source) -> Result<Value, Value> {
-    tauri::async_runtime::spawn_blocking(move || recognize(&app, input))
+    let request = app
+        .state::<std::sync::Arc<Models>>()
+        .reserve(input.png_bytes.as_ref().map_or(0, Vec::len))
+        .map_err(|message| json!(internal(message)))?;
+    tauri::async_runtime::spawn_blocking(move || recognize(&app, input, request))
         .await
         .map_err(|e| json!(failure(e)))?
 }
-fn recognize(app: &AppHandle, input: Source) -> Result<Value, Value> {
+fn recognize(app: &AppHandle, input: Source, request: crate::ocr::Request) -> Result<Value, Value> {
     let start = Instant::now();
-    let models = app.state::<std::sync::Arc<Models>>();
+    request
+        .enter()
+        .map_err(|message| json!(internal(message)))?;
     let path = dir(app).map_err(|e| json!(e))?;
     let legacy = input.region.is_some() && input.rect.is_none() && input.png_bytes.is_none();
     let img = input
         .load(&app.state::<FrameStore>())
         .map_err(|e| json!(e))?;
-    let blocks = models.recognize(&path, &img).map_err(|message| {
+    let blocks = request.recognize(&path, img).map_err(|message| {
         if message == "MODEL_NOT_DOWNLOADED" {
             json!({
                 "code": "MODEL_NOT_DOWNLOADED",
@@ -218,6 +224,7 @@ enum Tab {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Open {
+    capture: Option<super::capture::SourceRef>,
     #[serde(flatten)]
     image: Source,
     x: Option<i32>,
@@ -277,6 +284,22 @@ pub struct Current(Mutex<Option<(u64, Session)>>);
 fn take_owned<T>(slot: &mut Option<(u64, T)>, owner: u64) -> Option<T> {
     slot.take_if(|(id, _)| *id == owner).map(|(_, value)| value)
 }
+fn rollback<T>(
+    slot: &mut Option<(u64, T)>,
+    owner: u64,
+    matches: impl FnOnce(&T) -> bool,
+    previous: &mut Option<(u64, T)>,
+) -> bool {
+    if slot
+        .as_ref()
+        .is_some_and(|(id, value)| *id == owner && matches(value))
+    {
+        *slot = previous.take();
+        return true;
+    }
+    false
+}
+
 pub fn release(app: &AppHandle, owner: u64) {
     if let Some(previous) = app
         .state::<Current>()
@@ -298,7 +321,16 @@ pub fn ocr_get_session(app: AppHandle) -> Option<Session> {
         .map(|(_, session)| session.clone())
 }
 #[tauri::command]
-pub async fn ocr_open_result(app: AppHandle, input: Open) -> Reply<()> {
+pub async fn ocr_open_result(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    input: Open,
+) -> Reply<()> {
+    let ticket = super::capture::editor_source(
+        &window,
+        input.capture.clone(),
+        input.image.frame_id.as_deref(),
+    )?;
     let store = app.state::<FrameStore>();
     let (x, y) = input.origin(&store)?;
     let img = input.image.load(&store)?;
@@ -320,10 +352,21 @@ pub async fn ocr_open_result(app: AppHandle, input: Open) -> Reply<()> {
     app.run_on_main_thread(move || {
         let result = (|| {
             let app = &handle;
+            super::capture::validate(app, ticket.as_ref())?;
             let win = windows::obtain(app, "ocr").map_err(failure)?;
+            // This deadline covers *every* failure after obtain. An earlier
+            // rejection leaves the original deadline untouched. Only this
+            // attempt can disarm its own ticket, even across reentrant events.
+            let idle = windows::schedule_hidden(app, "ocr");
             let store = app.state::<FrameStore>();
             let owner = windows::instance(app, "ocr").ok_or_else(|| failure("识字窗口不可用"))?;
-            release(app, owner);
+            let current = app.state::<Current>();
+            let mut slot = current.0.lock().map_err(|_| failure("识字会话不可用"))?;
+            if slot.is_some() {
+                // A visible session can be temporarily hidden for scrolling.
+                windows::disarm_hidden(app, "ocr", idle);
+            }
+            super::capture::validate(app, ticket.as_ref())?;
             let frame = store.live_png(r.clone(), data).map_err(failure)?;
             let session = Session {
                 frame_id: frame.frame_id,
@@ -334,10 +377,8 @@ pub async fn ocr_open_result(app: AppHandle, input: Open) -> Reply<()> {
                 initial_tab: input.initial_tab,
                 source: input.source.unwrap_or_else(|| "capture".into()),
             };
-            *app.state::<Current>()
-                .0
-                .lock()
-                .map_err(|_| failure("识字会话不可用"))? = Some((owner, session.clone()));
+            let mut previous = slot.replace((owner, session.clone()));
+            drop(slot);
             let show = win
                 .show()
                 .and_then(|_| win.unminimize())
@@ -345,8 +386,29 @@ pub async fn ocr_open_result(app: AppHandle, input: Open) -> Reply<()> {
                 .and_then(|_| win.as_ref().set_focus())
                 .and_then(|_| app.emit_to("ocr", "ocr:session", &session));
             if let Err(e) = show {
-                release(app, owner);
+                let restored = current.0.lock().is_ok_and(|mut slot| {
+                    rollback(
+                        &mut slot,
+                        owner,
+                        |s| s.frame_id == session.frame_id,
+                        &mut previous,
+                    )
+                });
+                store.remove(&session.frame_id);
+                if let Some((_, stale)) = previous {
+                    store.remove(&stale.frame_id);
+                }
+                if restored
+                    && current.0.lock().is_ok_and(|slot| slot.is_none())
+                    && windows::instance(app, "ocr") == Some(owner)
+                {
+                    let _ = win.hide();
+                }
                 return Err(failure(e));
+            }
+            windows::disarm_hidden(app, "ocr", idle);
+            if let Some((_, stale)) = previous {
+                store.remove(&stale.frame_id);
             }
             Ok(())
         })();
@@ -640,6 +702,16 @@ mod tests {
         assert!(serde_json::from_value::<ProfileInput>(json!({"profile":"unknown"})).is_err());
     }
 
+    #[test]
+    fn failed_open_restores_only_its_own_ocr_frame() {
+        let mut slot = Some((3, "candidate"));
+        let mut previous = Some((3, "old"));
+        assert!(!rollback(&mut slot, 2, |_| true, &mut previous));
+        assert!(!rollback(&mut slot, 3, |s| *s == "other", &mut previous));
+        assert!(rollback(&mut slot, 3, |s| *s == "candidate", &mut previous));
+        assert_eq!(slot, Some((3, "old")));
+        assert_eq!(previous, None);
+    }
     #[test]
     fn stale_destroy_preserves_current_session() {
         let mut slot = Some((2, "new-frame"));

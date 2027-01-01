@@ -67,7 +67,11 @@ export interface LoadedFrameResult {
   height: number
 }
 
+export interface CaptureSource extends FrameRef { requestId: string, sequence: number }
+export type CaptureReady = Frame & CaptureSource & { mode: CaptureMode, monitors: (Monitor & { workArea: Rect })[] }
+
 export interface ScrollCaptureStartInput {
+  source: CaptureSource
   rect: Rect
 }
 
@@ -102,11 +106,13 @@ export interface FrameRef {
 }
 
 export interface Selection {
+  capture?: CaptureSource
   frameId: string
   region: Rect
 }
 
 export interface SaveFile {
+  capture?: CaptureSource
   selection: Selection
   format: FrameFormat
 }
@@ -300,6 +306,7 @@ export interface BlockTranslationResult {
 }
 
 export interface OcrOpenResultInput {
+  capture?: CaptureSource
   frameId?: string
   pngBytes?: number[]
   rect?: Rect
@@ -336,13 +343,63 @@ export interface Settings {
   saveDirectory: string | null
   theme?: ThemeMode
   onboardingCompleted?: boolean
+  autoCheckUpdate: boolean
+  updateMirrorUrl: string | null
 }
 
 export interface Preferences {
-  language: string
-  saveDirectory: string | null
+  language?: string
+  saveDirectory?: string | null
   theme?: ThemeMode
   onboardingCompleted?: boolean
+  autoCheckUpdate?: boolean
+  updateMirrorUrl?: string | null
+}
+
+export interface UpdaterInput {
+  requestId: string
+  mirrorUrl?: string | null
+}
+
+export interface UpdaterInstallInput extends UpdaterInput {
+  expectedVersion: string
+}
+
+export interface UpdateCheckResult {
+  status: "up_to_date" | "available" | "unconfigured" | "error"
+  currentVersion: string
+  latestVersion?: string | null
+  notes?: string | null
+  publishedAt?: string | null
+  downloadUrl?: string | null
+  error?: string | null
+}
+
+export interface UpdaterProgress {
+  requestId: string
+  downloadedBytes: number
+  totalBytes: number | null
+  progress: number
+  stage: "downloading" | "installing" | "done" | "error"
+  error?: string | null
+}
+
+export interface Diagnostics {
+  appVersion: string
+  os: string
+  arch: string
+  monitors: Array<{ width: number; height: number; scaleFactor: number }>
+  activeTranslator: string
+  ocrProfile: OcrProfile
+  recentCrashSummary?: string | null
+  markdown: string
+}
+
+export type FeedbackKind = "bug" | "feature"
+
+export interface FeedbackInput {
+  kind?: FeedbackKind
+  includeDiagnostics?: boolean
 }
 
 export interface Switch {
@@ -356,14 +413,18 @@ export interface IpcError {
 
 export interface Commands {
   capture_start: { input: CaptureStart, result: Frame }
+  capture_get_session: { input: void, result: CaptureReady | null }
+  capture_present: { input: CaptureSource, result: { targets: Target[], selection: Rect | null, timings: boolean } }
+  capture_commit: { input: { source: CaptureSource, frameId: string }, result: void }
+  capture_input_ack: { input: CaptureSource, result: void }
   capture_get_monitors: { input: void, result: Monitor[] }
   capture_detect_windows: { input: FrameRef, result: Target[] }
   capture_detect_control_at: { input: ControlProbe, result: Target | null }
   capture_save_clipboard: { input: Selection, result: void }
   capture_save_file: { input: SaveFile, result: string }
-  capture_close: { input: FrameRef, result: void }
+  capture_close: { input: CaptureSource, result: void }
   history_list: { input: void, result: HistoryItem[] }
-  history_load_frame: { input: HistoryIdInput, result: LoadedFrameResult }
+  history_load_frame: { input: HistoryIdInput & { source: CaptureSource }, result: LoadedFrameResult }
   history_delete: { input: HistoryIdInput, result: void }
   history_clear: { input: void, result: void }
   scroll_capture_start: { input: ScrollCaptureStartInput, result: ScrollCaptureSession }
@@ -401,13 +462,17 @@ export interface Commands {
   translate_get_prefill: { input: void, result: TranslatePrefill | null }
   settings_get: { input: void, result: Settings }
   settings_update: { input: Preferences, result: Settings }
+  updater_check: { input: UpdaterInput, result: UpdateCheckResult }
+  updater_install: { input: UpdaterInstallInput, result: void }
+  diagnostics_collect: { input: void, result: Diagnostics }
+  feedback_open_issue: { input: FeedbackInput | void, result: { url: string } }
   shortcut_update: { input: Shortcut, result: void }
   autostart_set: { input: Switch, result: void }
 }
 
 export interface Events {
-  "capture:ready": Frame
-  "capture:closed": FrameRef
+  "capture:ready": CaptureReady
+  "capture:closed": CaptureSource
   "pin:created": PinRef
   "pin:closed": PinRef
   "annotation:mode": ModeChange
@@ -418,5 +483,6 @@ export interface Events {
   "bubble:session": BubbleSession
   "translate:prefill": TranslatePrefill
   "settings:changed": Settings
+  "updater:progress": UpdaterProgress
   "shortcut:conflict": Shortcut
 }

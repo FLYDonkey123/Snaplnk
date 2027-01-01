@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useSyncExternalStore } from 'react'
+import { lazy, Suspense, useEffect, useLayoutEffect, useSyncExternalStore } from 'react'
 import { applyThemeMode, initThemeSync } from './engine/configModel'
 import { isTauri } from './ipc/client'
 import { getSettings, subscribeSettingsEvents } from './ipc/config'
@@ -8,8 +8,10 @@ import { CaptureView } from './views/CaptureView'
 import { OcrView } from './views/OcrView'
 import { PinView } from './views/PinView'
 import { SelectionBubbleView } from './views/SelectionBubbleView'
-import { SettingsView } from './views/SettingsView'
 import { TranslateView } from './views/TranslateView'
+
+// Capture and overlay windows never need the settings editor or updater.
+const SettingsView = lazy(() => import('./views/SettingsView').then(({ SettingsView }) => ({ default: SettingsView })))
 
 export type AppRoute =
   | 'capture'
@@ -77,5 +79,9 @@ export function App() {
   if (route === 'translate') return <TranslateView />
   if (route === 'ocr') return <OcrView />
   if (route === 'bubble') return <SelectionBubbleView />
-  return <SettingsView />
+  return (
+    <Suspense fallback={<div className="placeholder" role="status">正在加载设置…</div>}>
+      <SettingsView />
+    </Suspense>
+  )
 }

@@ -2,13 +2,12 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import {
   DEFAULT_CONFIG,
-  DEFAULT_SETTINGS,
   extractOrigin,
   getTraditionalPreset,
-  isThemeMode,
   isTraditionalEngineId,
-  mergeShortcutsWithDefaults,
   mergeTraditionalEngines,
+  normalizeSettings,
+  normalizeUpdateMirror,
   sanitizeActiveTranslator,
   traditionalSecretId,
   type AppConfig,
@@ -33,11 +32,11 @@ function readJson<T>(key: string, fallback: T): T {
   }
 }
 
-function writeJson(key: string, value: unknown): void {
+function writeJson(key: string, value: unknown, storage: Pick<Storage, 'setItem'> = localStorage): void {
   try {
-    localStorage.setItem(key, JSON.stringify(value))
+    storage.setItem(key, JSON.stringify(value))
   } catch {
-    // Ignore storage errors
+    throw new Error('无法写入浏览器本地存储，请检查存储权限和可用空间。')
   }
 }
 
@@ -199,56 +198,48 @@ export async function testLlmConnection(probe: ProbeInput): Promise<number> {
   return await invoke<number>('llm_test_connection', { input: payload })
 }
 
-function normalizeSettings(raw: Partial<AppSettings> | null | undefined): AppSettings {
-  return {
-    ...DEFAULT_SETTINGS,
-    ...raw,
-    theme: isThemeMode(raw?.theme) ? raw.theme : 'system',
-    shortcuts: mergeShortcutsWithDefaults(raw?.shortcuts ?? []),
-    onboardingCompleted: typeof raw?.onboardingCompleted === 'boolean' ? raw.onboardingCompleted : false,
+// Keep the preview read/modify/write synchronous so adjacent saves cannot both
+// read the same old value. Never replace unreadable preferences with defaults.
+export function previewSettings(
+  patch?: SettingsUpdateInput,
+  storage?: Pick<Storage, 'getItem' | 'setItem'>,
+): AppSettings {
+  let stored: Partial<AppSettings>
+  try {
+    // Accessing the storage property itself may throw in a restricted preview.
+    storage ??= localStorage
+    const raw = storage.getItem(PREVIEW_SETTINGS_KEY)
+    stored = raw === null ? {} : JSON.parse(raw)
+  } catch {
+    throw new Error('无法读取浏览器本地设置，请检查存储权限。')
   }
+  const next = normalizeSettings({ ...stored, ...patch })
+  if (patch) writeJson(PREVIEW_SETTINGS_KEY, next, storage)
+  return next
 }
 
 export async function getSettings(): Promise<AppSettings> {
-  if (!isTauri()) {
-    const stored = readJson<Partial<AppSettings>>(PREVIEW_SETTINGS_KEY, DEFAULT_SETTINGS)
-    return normalizeSettings(stored)
-  }
+  if (!isTauri()) return previewSettings()
   const result = await invoke<Partial<AppSettings>>('settings_get')
   return normalizeSettings(result)
 }
 
 export async function updateSettings(preferences: SettingsUpdateInput): Promise<AppSettings> {
-  const input: SettingsUpdateInput = {
-    language: preferences.language,
-    saveDirectory: preferences.saveDirectory,
-    ...(preferences.theme ? { theme: preferences.theme } : {}),
-    ...(typeof preferences.onboardingCompleted === 'boolean'
-      ? { onboardingCompleted: preferences.onboardingCompleted }
-      : {}),
-  }
-  if (!isTauri()) {
-    const current = await getSettings()
-    const next: AppSettings = {
-      ...current,
-      language: input.language,
-      saveDirectory: input.saveDirectory,
-      theme: input.theme ?? current.theme ?? 'system',
-      onboardingCompleted:
-        typeof input.onboardingCompleted === 'boolean'
-          ? input.onboardingCompleted
-          : current.onboardingCompleted,
-    }
-    writeJson(PREVIEW_SETTINGS_KEY, next)
-    return next
-  }
-  const result = await invoke<Partial<AppSettings>>('settings_update', { input })
-  return normalizeSettings(result)
+  // Omitted fields are unchanged. Explicit null clears the directory or mirror.
+  const input: SettingsUpdateInput = {}
+  if (preferences.language !== undefined) input.language = preferences.language
+  if (preferences.saveDirectory !== undefined) input.saveDirectory = preferences.saveDirectory
+  if (preferences.theme !== undefined) input.theme = preferences.theme
+  if (preferences.onboardingCompleted !== undefined) input.onboardingCompleted = preferences.onboardingCompleted
+  if (preferences.autoCheckUpdate !== undefined) input.autoCheckUpdate = preferences.autoCheckUpdate
+  if (preferences.updateMirrorUrl !== undefined) input.updateMirrorUrl = normalizeUpdateMirror(preferences.updateMirrorUrl)
+  if (!isTauri()) return previewSettings(input)
+  return normalizeSettings(await call('settings_update', input))
 }
 
 export async function updateShortcut(shortcut: Shortcut): Promise<void> {
   if (!isTauri()) {
-    const current = await getSettings()
+    const current = previewSettings()
     const conflict = current.shortcuts.find(
       (item) => item.action !== shortcut.action && item.accelerator.toLowerCase() === shortcut.accelerator.toLowerCase(),
     )
@@ -267,7 +258,7 @@ export async function updateShortcut(shortcut: Shortcut): Promise<void> {
 
 export async function setAutostart(enabled: boolean): Promise<void> {
   if (!isTauri()) {
-    const current = await getSettings()
+    const current = previewSettings()
     writeJson(PREVIEW_SETTINGS_KEY, { ...current, autostart: enabled })
     return
   }

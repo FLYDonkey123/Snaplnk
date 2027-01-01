@@ -65,6 +65,7 @@ pub fn failure(e: impl ToString) -> IpcError {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Selected {
+    pub capture: Option<super::capture::SourceRef>,
     #[serde(flatten)]
     pub selection: Selection,
     pub png_bytes: Option<Vec<u8>>,
@@ -72,6 +73,7 @@ pub struct Selected {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileInput {
+    pub capture: Option<super::capture::SourceRef>,
     #[serde(flatten)]
     pub save: SaveFile,
     pub png_bytes: Option<Vec<u8>>,

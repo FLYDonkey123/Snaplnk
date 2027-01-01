@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-const IDLE: Duration = Duration::from_secs(180);
+const IDLE: Duration = Duration::from_secs(15);
 #[derive(Default)]
 struct Idle {
     next: u64,
@@ -58,6 +58,13 @@ impl Idle {
         self.pending.insert(label.into(), self.next);
         self.next
     }
+    fn prepare(&mut self, label: &str) {
+        // OCR validates the originating capture later on the UI thread.
+        // Keep its prior hidden-window deadline until the actual obtain.
+        if label != "ocr" {
+            self.cancel(label);
+        }
+    }
     fn cancel(&mut self, label: &str) {
         self.pending.remove(label);
     }
@@ -76,14 +83,16 @@ fn timers(app: &AppHandle) -> &Timers {
 }
 // Only call on worker threads. The UI loop must remain free to deliver Destroyed.
 pub(crate) fn before_open(app: &AppHandle, label: &str) -> bool {
-    let state = timers(app);
+    wait_until_available(timers(app), label, Duration::from_secs(5))
+}
+fn wait_until_available(state: &Timers, label: &str, limit: Duration) -> bool {
     let Ok(mut idle) = state.0.lock() else {
         return false;
     };
-    idle.cancel(label);
+    idle.prepare(label);
     let Ok((idle, _)) = state
         .1
-        .wait_timeout_while(idle, Duration::from_secs(5), |i| i.blocked(label))
+        .wait_timeout_while(idle, limit, |i| i.blocked(label))
     else {
         return false;
     };
@@ -127,23 +136,55 @@ pub(crate) fn destroy_hidden(app: &AppHandle, label: &str, ticket: u64, labels: 
         }
     }
 }
+pub(crate) fn retry_capture(app: &AppHandle, ticket: u64) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if timers(&handle)
+                .0
+                .lock()
+                .is_ok_and(|i| i.pending.get("capture") == Some(&ticket))
+            {
+                capture::destroy_idle(&handle, ticket);
+            }
+        });
+    });
+}
+
 pub(crate) fn hidden(app: &AppHandle, label: &'static str) {
-    let Ok(mut idle) = timers(app).0.lock() else {
-        return;
-    };
-    let ticket = idle.schedule(label);
+    let _ = schedule_hidden(app, label);
+}
+pub(crate) fn schedule_hidden(app: &AppHandle, label: &'static str) -> u64 {
+    let ticket = timers(app)
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .schedule(label);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(IDLE).await;
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
-            if label == "annotation" {
+            if label == "capture" {
+                capture::destroy_idle(&handle, ticket);
+            } else if label == "annotation" {
                 annotation::destroy_idle(&handle, ticket);
             } else {
                 destroy_hidden(&handle, label, ticket, &[label]);
             }
         });
     });
+    ticket
+}
+
+pub(crate) fn disarm_hidden(app: &AppHandle, label: &str, ticket: u64) {
+    timers(app)
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .expire(label, ticket);
 }
 
 pub(crate) fn obtain(app: &AppHandle, label: &str) -> tauri::Result<WebviewWindow> {
@@ -226,6 +267,12 @@ fn obtain_page(app: &AppHandle, label: &str, query: &str) -> tauri::Result<Webvi
         {
             crate::ipc::ocr::release(&handle, generation)
         }
+        if id == "capture" && matches!(event, WindowEvent::Destroyed) {
+            let app = handle.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                capture::release_destroyed(&app, generation)
+            });
+        }
         if matches!(id.as_str(), "bubble" | "translate")
             && matches!(
                 event,
@@ -248,10 +295,7 @@ fn obtain_page(app: &AppHandle, label: &str, query: &str) -> tauri::Result<Webvi
         if let WindowEvent::CloseRequested { api, .. } = event {
             api.prevent_close();
             if id == "capture" {
-                let app = handle.clone();
-                tauri::async_runtime::spawn_blocking(move || {
-                    let _ = capture::close(&app, None);
-                });
+                capture::close_window(&handle, generation);
                 return;
             }
             if let Some(w) = handle.get_webview_window(&id) {
@@ -269,13 +313,39 @@ fn obtain_page(app: &AppHandle, label: &str, query: &str) -> tauri::Result<Webvi
     });
     Ok(window)
 }
-pub fn prewarm(app: &AppHandle) -> tauri::Result<()> {
+pub fn setup(app: &AppHandle) {
     app.manage(Timers::default());
-    obtain(app, "capture")?;
-    Ok(())
+}
+
+// Tauri requests an implicit exit when the last native window goes away.
+// Explicit tray quit, restart and updater exits carry a code and must remain effective.
+pub(crate) fn tray_lifetime(_: &AppHandle, event: tauri::RunEvent) {
+    if let tauri::RunEvent::ExitRequested {
+        code: None, api, ..
+    } = event
+    {
+        api.prevent_exit();
+    }
 }
 
 pub fn dispatch(app: &AppHandle, action: &str) {
+    let started = std::time::Instant::now();
+    if action == "check-update" {
+        crate::ipc::updater::tray_check(app.clone());
+        return;
+    }
+    if action == "feedback" {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = crate::ipc::feedback::feedback_open_issue(app, None).await {
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    crate::platform::Native::notice(&e.message);
+                })
+                .await;
+            }
+        });
+        return;
+    }
     if action == "selectionTranslate" {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -291,6 +361,10 @@ pub fn dispatch(app: &AppHandle, action: &str) {
     ) || action.starts_with("pin-")
     {
         let app = app.clone();
+        let sequence = match action {
+            "capture" | "translate" | "ocr" => app.state::<capture::Capture>().reserve(),
+            _ => 0,
+        };
         let action = action.to_owned();
         tauri::async_runtime::spawn_blocking(move || {
             let result = match action.as_str() {
@@ -303,12 +377,14 @@ pub fn dispatch(app: &AppHandle, action: &str) {
                         "ocr" => CaptureMode::Ocr,
                         _ => CaptureMode::Capture,
                     };
-                    capture::start(
+                    capture::start_at(
                         &app,
                         CaptureStart {
                             mode,
                             monitor_id: None,
                         },
+                        started,
+                        sequence,
                     )
                     .map(|_| ())
                 }
@@ -382,7 +458,7 @@ mod tests {
             .manage(bubble::CurrentBubble::default())
             .manage(std::sync::Arc::new(crate::ocr::Models::default()))
             .setup(|app| {
-                prewarm(app.handle())?;
+                setup(app.handle());
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
                     let (tx, rx) = mpsc::channel();
@@ -390,8 +466,7 @@ mod tests {
                     let task = move || {
                         let app = &worker;
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            assert_eq!(app.webview_windows().len(), 1);
-                            assert!(app.get_webview_window("capture").is_some());
+                            assert!(app.webview_windows().is_empty());
                             assert!(instance(app, "bubble").is_none());
                             let window = obtain(app, "bubble").unwrap();
                             let first = instance(app, "bubble").unwrap();
@@ -414,9 +489,6 @@ mod tests {
                         }));
                         let _ = tx.send(result.is_ok());
                     };
-                    // Leave the capture-only state observable for a working set sample.
-                    println!("capture-only pid={}", std::process::id());
-                    std::thread::sleep(Duration::from_secs(2));
                     let ok = handle.run_on_main_thread(task).is_ok()
                         && rx.recv_timeout(Duration::from_secs(15)) == Ok(true)
                         && before_open(&handle, "bubble")
@@ -427,7 +499,7 @@ mod tests {
             })
             .build(tauri::generate_context!())
             .unwrap();
-        assert_eq!(app.run_return(|_, _| {}), 0);
+        assert_eq!(app.run_return(tray_lifetime), 0);
     }
     #[test]
     fn bubble_can_reopen_before_idle_destruction() {
@@ -440,6 +512,30 @@ mod tests {
         assert!(idle.begin("bubble", second, &[("bubble", true)]));
         assert!(idle.destroyed("bubble", owner));
         assert!(!idle.live.contains_key("bubble"));
+    }
+    #[test]
+    fn ocr_rejected_before_obtain_or_after_obtain_keeps_a_deadline() {
+        let mut idle = Idle::default();
+        idle.created("ocr");
+        let old = idle.schedule("ocr");
+        idle.prepare("ocr");
+        assert_eq!(idle.pending.get("ocr"), Some(&old));
+        idle.cancel("ocr"); // obtain
+        let attempt = idle.schedule("ocr");
+        assert!(!idle.expire("ocr", old));
+        assert!(idle.begin("ocr", attempt, &[("ocr", true)]));
+        assert!(idle.blocked("ocr"));
+    }
+    #[test]
+    fn failed_ocr_deadline_cannot_retire_newly_opened_session() {
+        let mut idle = Idle::default();
+        idle.created("ocr");
+        let failed = idle.schedule("ocr");
+        let next = idle.schedule("ocr");
+        assert!(!idle.expire("ocr", failed));
+        assert!(idle.expire("ocr", next));
+        assert!(!idle.begin("ocr", failed, &[("ocr", true)]));
+        assert!(!idle.begin("ocr", next, &[("ocr", true)]));
     }
     #[test]
     fn retiring_instance_cannot_clear_replacement() {
@@ -482,6 +578,37 @@ mod tests {
         assert!(!idle.blocked("annotation"));
     }
     #[test]
+    fn destruction_gate_rejects_old_hwnd_until_destroyed() {
+        let timers = Timers::default();
+        let old = {
+            let mut idle = timers.0.lock().unwrap();
+            let old = idle.created("capture");
+            let ticket = idle.schedule("capture");
+            assert!(idle.begin("capture", ticket, &[("capture", true)]));
+            old
+        };
+        assert!(!wait_until_available(&timers, "capture", Duration::ZERO));
+        assert!(timers.0.lock().unwrap().destroyed("capture", old));
+        assert!(wait_until_available(&timers, "capture", Duration::ZERO));
+    }
+    #[test]
+    fn capture_reuse_cancels_expiry_and_reopen_drops_old_destroyed_event() {
+        let mut idle = Idle::default();
+        let first = idle.created("capture");
+        let previous = idle.schedule("capture");
+        idle.cancel("capture");
+        assert!(!idle.begin("capture", previous, &[("capture", true)]));
+        let next = idle.schedule("capture");
+        assert!(!idle.begin("capture", next, &[("capture", false)]));
+        assert!(idle.begin("capture", next, &[("capture", true)]));
+        assert!(idle.blocked("capture"));
+        assert!(idle.destroyed("capture", first));
+        let second = idle.created("capture");
+        assert!(!idle.destroyed("capture", first));
+        assert_eq!(idle.live["capture"], second);
+    }
+
+    #[test]
     fn reopen_invalidates_old_timer_even_after_recreation() {
         let mut idle = Idle::default();
         let first = idle.schedule("settings");
@@ -495,6 +622,6 @@ mod tests {
         assert!(!idle.expire("settings", second));
         assert!(idle.expire("settings", third));
         assert!(idle.expire("ocr", other));
-        assert_eq!(IDLE.as_secs(), 180);
+        assert_eq!(IDLE.as_secs(), 15);
     }
 }

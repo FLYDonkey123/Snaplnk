@@ -1,9 +1,13 @@
 pub mod frames;
+mod github;
 mod history;
 pub mod ipc;
 pub mod platform;
+#[cfg(windows)]
+pub mod runtime;
 mod scroll_capture;
 mod translators;
+mod updater;
 mod windows;
 
 mod config;
@@ -40,6 +44,7 @@ fn install_panic_log(dir: std::path::PathBuf) {
 }
 
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    windows::setup(app.handle());
     if let Ok(dir) = app.path().app_log_dir() {
         install_panic_log(dir);
     }
@@ -47,6 +52,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         app.path().app_local_data_dir()?.join("history"),
     ));
     let history = tauri::menu::Submenu::with_id(app, "pin-history-menu", "贴图历史", true)?;
+    let updates =
+        tauri::menu::MenuItem::with_id(app, "check-update", "检查更新", true, None::<&str>)?;
     let menu = MenuBuilder::new(app)
         .text("capture", "截屏")
         .text("pin", "贴图")
@@ -57,6 +64,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .text("input-translate", "输入翻译")
         .separator()
         .text("settings", "设置")
+        .item(&updates)
+        .text("feedback", "问题反馈 (GitHub)")
         .text("quit", "退出")
         .build()?;
     app.manage(history);
@@ -71,13 +80,13 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .on_menu_event(|app, event| windows::dispatch(app, event.id().as_ref()))
         .build(app)?;
     ipc::config::setup(app.handle())?;
-    windows::prewarm(app.handle())?;
+    ipc::updater::schedule_auto_check(app.handle(), updates);
     let first = app
         .state::<config::Store>()
         .data
         .lock()
         .is_ok_and(|d| !d.settings.settings.onboarding_completed);
-    if first {
+    if first && !std::env::args_os().skip(1).any(|arg| arg == "--silent") {
         windows::onboarding(app.handle())?;
     }
     let models = app.state::<std::sync::Arc<ocr::Models>>();
@@ -86,7 +95,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let scroll = app.state::<ipc::scroll::Sessions>().inner().clone();
     tauri::async_runtime::spawn(async move {
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             let Some(models) = weak.upgrade() else { break };
             models.release_idle();
             frames.release_idle(std::time::Instant::now());
@@ -97,6 +106,12 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 pub fn run() {
+    #[cfg(windows)]
+    if ocr::run_if_requested() {
+        return;
+    }
+    #[cfg(windows)]
+    runtime::preflight();
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|_, _, _| {}))
         .plugin(
@@ -105,6 +120,7 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(frames::FrameStore::default())
         .manage(std::sync::Arc::new(ocr::Models::default()))
         .manage(ipc::ocr::Current::default())
@@ -118,6 +134,10 @@ pub fn run() {
             ctx.app_handle().state::<frames::FrameStore>().respond(&req)
         })
         .invoke_handler(tauri::generate_handler![
+            ipc::updater::updater_check,
+            ipc::updater::updater_install,
+            ipc::feedback::diagnostics_collect,
+            ipc::feedback::feedback_open_issue,
             ipc::bubble::bubble_get_session,
             ipc::bubble::bubble_close,
             ipc::bubble::bubble_expand_to_translate,
@@ -139,6 +159,10 @@ pub fn run() {
             ipc::annotation::annotation_resize_toolbar,
             ipc::annotation::annotation_capture_with_ink,
             ipc::capture::capture_start,
+            ipc::capture::capture_get_session,
+            ipc::capture::capture_present,
+            ipc::capture::capture_commit,
+            ipc::capture::capture_input_ack,
             ipc::capture::capture_detect_windows,
             ipc::capture::capture_detect_control_at,
             ipc::capture::capture_save_clipboard,
@@ -171,6 +195,7 @@ pub fn run() {
             ipc::translate::llm_cancel_stream
         ])
         .setup(setup)
-        .run(tauri::generate_context!())
-        .expect("SnapInk startup failed");
+        .build(tauri::generate_context!())
+        .expect("SnapInk startup failed")
+        .run(windows::tray_lifetime);
 }

@@ -1,7 +1,10 @@
-use super::{capture::busy, images::*, types::*};
+use super::{
+    capture::{busy, Capture, SourceRef},
+    images::*,
+    types::*,
+};
 use crate::{
     frames::FrameStore,
-    history::Source,
     platform::{Native, ScreenCapturer},
     scroll_capture::ScrollCapture,
 };
@@ -14,6 +17,7 @@ use tauri::{AppHandle, Manager};
 
 #[derive(Deserialize)]
 pub struct Start {
+    source: SourceRef,
     rect: Rect,
 }
 
@@ -40,6 +44,7 @@ pub struct Progress {
 }
 
 struct Session {
+    source: SourceRef,
     id: String,
     capture: ScrollCapture,
     touched: Instant,
@@ -69,12 +74,12 @@ fn unknown() -> IpcError {
 }
 
 impl Sessions {
-    fn take(&self, id: &str) -> Reply<ScrollCapture> {
+    fn take(&self, id: &str) -> Reply<Session> {
         let mut slot = self.0.lock().map_err(|_| busy())?;
         if !slot.as_ref().is_some_and(|s| s.id == id) {
             return Err(unknown());
         }
-        slot.take().map(|s| s.capture).ok_or_else(unknown)
+        slot.take().ok_or_else(unknown)
     }
 
     pub(crate) fn release_idle(&self, now: Instant) {
@@ -95,24 +100,34 @@ impl Sessions {
 }
 
 #[tauri::command]
-pub async fn scroll_capture_start(app: AppHandle, input: Start) -> Reply<SessionRef> {
+pub async fn scroll_capture_start(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    input: Start,
+) -> Reply<SessionRef> {
     blocking(move || {
-        ScrollCapture::check_rect(&input.rect).map_err(|e| invalid(&e))?;
-        let sessions = app.state::<Sessions>();
-        let mut slot = sessions.0.try_lock().map_err(|_| busy())?;
-        if slot.is_some() {
-            return Err(busy());
+        if window.label() != "capture" {
+            return Err(missing());
         }
-        let first = Native(app.clone())
-            .capture_scroll(&input.rect, None)
-            .map_err(failure)?;
-        let session_id = uuid::Uuid::new_v4().to_string();
-        *slot = Some(Session {
-            id: session_id.clone(),
-            capture: ScrollCapture::new(first).map_err(failure)?,
-            touched: Instant::now(),
-        });
-        Ok(SessionRef { session_id })
+        app.state::<Capture>().editing(&input.source, || {
+            ScrollCapture::check_rect(&input.rect).map_err(|e| invalid(&e))?;
+            let sessions = app.state::<Sessions>();
+            let mut slot = sessions.0.try_lock().map_err(|_| busy())?;
+            if slot.is_some() {
+                return Err(busy());
+            }
+            let first = Native(app.clone())
+                .capture_scroll(&input.rect, None)
+                .map_err(failure)?;
+            let session_id = uuid::Uuid::new_v4().to_string();
+            *slot = Some(Session {
+                source: input.source.clone(),
+                id: session_id.clone(),
+                capture: ScrollCapture::new(first).map_err(failure)?,
+                touched: Instant::now(),
+            });
+            Ok(SessionRef { session_id })
+        })
     })
     .await
 }
@@ -149,20 +164,20 @@ pub async fn scroll_capture_finish(
 ) -> Reply<FrameSize> {
     blocking(move || {
         let capture = app.state::<super::capture::Capture>();
-        let owner = capture.owner(&window)?;
-        let pixels = app
-            .state::<Sessions>()
-            .take(&input.session_id)?
-            .into_pixels();
+        if window.label() != "capture" {
+            return Err(missing());
+        }
+        let session = app.state::<Sessions>().take(&input.session_id)?;
+        let pixels = session.capture.into_pixels();
         let png = encode(&pixels, &FrameFormat::Png)?;
         drop(pixels.rgba);
-        let frame = capture.install(
+        let frame = capture.stage(
             &app.state::<FrameStore>(),
-            owner.as_deref(),
+            Some(&session.source),
             pixels.bounds,
             png,
+            true,
         )?;
-        super::history::archive_frame(&app, &frame.frame_id, Source::Scroll);
         Ok(frame.into())
     })
     .await
@@ -190,6 +205,11 @@ mod tests {
             rgba: vec![0; 12 * 8 * 4],
         };
         Session {
+            source: SourceRef {
+                frame_id: "f".into(),
+                request_id: "r".into(),
+                sequence: 1,
+            },
             id: "s".into(),
             capture: ScrollCapture::new(first).unwrap(),
             touched: Instant::now(),
@@ -212,7 +232,7 @@ mod tests {
     #[test]
     fn scroll_wire_contract() {
         let start: Start =
-            serde_json::from_value(json!({"rect":{"x":-15,"y":0,"width":12,"height":8}})).unwrap();
+            serde_json::from_value(json!({"source":{"sequence":1,"requestId":"r","frameId":"f"},"rect":{"x":-15,"y":0,"width":12,"height":8}})).unwrap();
         assert_eq!(start.rect.x, -15);
         let id = json!({"sessionId":"s"});
         let session: SessionRef = serde_json::from_value(id.clone()).unwrap();

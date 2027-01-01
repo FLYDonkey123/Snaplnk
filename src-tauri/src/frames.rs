@@ -25,11 +25,11 @@ impl FrameStore {
         format: FrameFormat,
         bytes: Vec<u8>,
     ) -> Result<Frame, &'static str> {
-        self.put(bounds, format, bytes, false, false, None)
+        self.put(bounds, format, bytes, false, false)
     }
 
     pub fn ink_png(&self, bounds: Rect, bytes: Vec<u8>) -> Result<Frame, &'static str> {
-        self.put(bounds, FrameFormat::Png, bytes, false, true, None)
+        self.put(bounds, FrameFormat::Png, bytes, false, true)
     }
     pub fn is_ink(&self, id: &str) -> bool {
         self.0
@@ -39,16 +39,23 @@ impl FrameStore {
 
     /// A visible pin or current capture must never silently lose its backing frame.
     pub fn live_png(&self, bounds: Rect, bytes: Vec<u8>) -> Result<Frame, &'static str> {
-        self.put(bounds, FrameFormat::Png, bytes, true, false, None)
+        self.put(bounds, FrameFormat::Png, bytes, true, false)
     }
 
-    pub(crate) fn replace_live_png(
-        &self,
-        previous: &str,
-        bounds: Rect,
-        bytes: Vec<u8>,
-    ) -> Result<Frame, &'static str> {
-        self.put(bounds, FrameFormat::Png, bytes, true, false, Some(previous))
+    pub(crate) fn promote(&self, previous: &str, candidate: &str) -> Result<Frame, &'static str> {
+        let mut entries = self.0.lock().map_err(|_| "frame store unavailable")?;
+        let index = entries
+            .iter()
+            .position(|e| e.live && e.meta.frame_id == previous)
+            .ok_or("capture frame unavailable")?;
+        let next = entries
+            .iter_mut()
+            .find(|e| !e.live && !e.ink && e.meta.frame_id == candidate)
+            .ok_or("candidate unavailable")?;
+        next.live = true;
+        let frame = next.meta.clone();
+        entries.remove(index);
+        Ok(frame)
     }
 
     pub fn get(&self, id: &str) -> Option<(Frame, Arc<Vec<u8>>)> {
@@ -70,7 +77,6 @@ impl FrameStore {
         bytes: Vec<u8>,
         live: bool,
         ink: bool,
-        replace: Option<&str>,
     ) -> Result<Frame, &'static str> {
         if bounds.width == 0 || bounds.height == 0 || bytes.is_empty() || bytes.len() > LIMIT {
             return Err("invalid frame size");
@@ -94,23 +100,6 @@ impl FrameStore {
             format,
         };
         let mut entries = self.0.lock().map_err(|_| "frame store unavailable")?;
-        // A long image may only fit once the original desktop frame is released.
-        // Check every condition that can fail before retiring the live frame.
-        if let Some(id) = replace {
-            let index = entries
-                .iter()
-                .position(|e| e.live && e.meta.frame_id == id)
-                .ok_or("capture frame unavailable")?;
-            let other_live: usize = entries
-                .iter()
-                .filter(|e| e.live && e.meta.frame_id != id)
-                .map(|e| e.bytes.len())
-                .sum();
-            if other_live + bytes.len() > LIMIT {
-                return Err("live frame capacity reached");
-            }
-            entries.remove(index);
-        }
         while entries.len() >= 16
             || entries.iter().map(|e| e.bytes.len()).sum::<usize>() + bytes.len() > LIMIT
         {

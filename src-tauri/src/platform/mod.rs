@@ -3,6 +3,8 @@ use tauri::WebviewWindow;
 
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::preview::{Escape, Preview};
 #[cfg(target_os = "windows")]
 pub use windows::Native;
 #[cfg(target_os = "macos")]

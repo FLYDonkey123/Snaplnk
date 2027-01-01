@@ -1,0 +1,32 @@
+name: 功能建议
+description: 描述使用场景和希望改进的操作
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这里的内容会公开。请使用虚构示例，避免粘贴密钥、用户名、文件路径和私人内容。
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 想完成什么任务
+      description: 说明当前步骤和遇到的困难。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 希望如何改进
+      description: 可以描述入口、快捷键或预期结果。
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 试过的替代方法（可选）
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 脱敏诊断（可选）
+      description: 仅在建议与系统环境有关时提供，提交前请复核。

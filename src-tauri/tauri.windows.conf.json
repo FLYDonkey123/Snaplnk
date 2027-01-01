@@ -1,0 +1,11 @@
+{
+  "bundle": {
+    "resources": {
+      "target/ort-x64/onnxruntime.dll": "onnxruntime.dll",
+      "../LICENSE": "LICENSE",
+      "../README.md": "README.md",
+      "../THIRD_PARTY_LICENSES.md": "THIRD_PARTY_LICENSES.md",
+      "THIRD_PARTY_NOTICES.txt": "THIRD_PARTY_NOTICES.txt"
+    }
+  }
+}

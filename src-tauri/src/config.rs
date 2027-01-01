@@ -227,6 +227,8 @@ impl Default for General {
         .collect();
         Self {
             settings: Settings {
+                auto_check_update: true,
+                update_mirror_url: None,
                 onboarding_completed: false,
                 autostart: false,
                 shortcuts,
@@ -303,6 +305,26 @@ fn read(path: &Path) -> io::Result<Data> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_update_preferences_default_on_and_retain_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut legacy = serde_json::to_value(Data::default()).unwrap();
+        let prefs = legacy["settings"].as_object_mut().unwrap();
+        prefs.remove("autoCheckUpdate");
+        prefs.remove("updateMirrorUrl");
+        prefs.insert("language".into(), "en".into());
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let mut data = read(&path).unwrap();
+        let prefs = &mut data.settings.settings;
+        assert!(prefs.auto_check_update);
+        assert_eq!(prefs.language, "en");
+        assert!(prefs.update_mirror_url.is_none());
+        prefs.auto_check_update = false;
+        prefs.update_mirror_url = Some("https://mirror.example".into());
+        fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        assert!(read(&path).unwrap().settings.settings == data.settings.settings);
+    }
     #[test]
     fn selection_shortcut_and_profile_migrate_without_resetting_existing_keys() {
         let tmp = tempfile::tempdir().unwrap();

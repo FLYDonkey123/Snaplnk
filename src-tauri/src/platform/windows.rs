@@ -1,3 +1,4 @@
+pub(crate) mod preview;
 use super::*;
 use crate::ipc::types::TargetKind;
 use ::windows::core::Interface;
@@ -17,7 +18,6 @@ use std::{
     ptr::{null, null_mut},
     time::{Duration, Instant},
 };
-use tauri::Manager;
 use windows_sys::Win32::{
     Foundation::{GetLastError, GlobalFree, SetLastError, HGLOBAL, HWND, LPARAM, POINT, RECT},
     Graphics::{Dwm::*, Gdi::*},
@@ -42,6 +42,80 @@ use windows_sys::Win32::{
 };
 
 pub struct Native(pub tauri::AppHandle);
+
+impl Native {
+    pub fn open_github(url: &reqwest::Url) -> Result<()> {
+        // Pass only the canonical URL to the registered browser, never a command line.
+        if !url.as_str().starts_with("https://github.com/")
+            || url.host_str() != Some("github.com")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.port().is_some()
+        {
+            return Err("仅允许打开 GitHub HTTPS 链接".into());
+        }
+        let wide: Vec<_> = url.as_str().encode_utf16().chain([0]).collect();
+        let result = unsafe {
+            windows_sys::Win32::UI::Shell::ShellExecuteW(
+                null_mut(),
+                windows_sys::w!("open"),
+                wide.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if result as isize <= 32 {
+            return Err("无法打开系统默认浏览器".into());
+        }
+        Ok(())
+    }
+
+    pub fn notice(message: &str) {
+        let wide: Vec<_> = message.encode_utf16().chain([0]).collect();
+        unsafe {
+            MessageBoxW(
+                null_mut(),
+                wide.as_ptr(),
+                windows_sys::w!("瞬墨 · SnapInk"),
+                MB_OK | MB_ICONINFORMATION,
+            )
+        };
+    }
+
+    pub fn confirm_update(version: &str) -> bool {
+        let text = format!(
+            "发现新版本 {version}。现在下载并安装吗？\n请先保存工作。安装时瞬墨将退出并重启。"
+        );
+        let wide: Vec<_> = text.encode_utf16().chain([0]).collect();
+        unsafe {
+            MessageBoxW(
+                null_mut(),
+                wide.as_ptr(),
+                windows_sys::w!("瞬墨 · 检查更新"),
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+            ) == IDYES
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn browser_rejects_non_github_urls_before_shell_execute() {
+    for bad in [
+        "file:///C:/Windows",
+        "javascript:alert(1)",
+        "http://github.com/org/repo",
+        "https://github.com.evil.invalid/",
+        "https://github.com@evil.invalid/",
+        "https://user:pass@github.com/",
+        "https://github.com:8443/",
+        "https://github.com./",
+        "https://api.github.com/",
+    ] {
+        assert!(Native::open_github(&reqwest::Url::parse(bad).unwrap()).is_err());
+    }
+}
 
 #[cfg(test)]
 impl Native {
@@ -295,7 +369,19 @@ fn grab(bounds: Rect) -> Result<Pixels> {
 
 // Hide only visible SnapInk windows intersecting the selection. In particular,
 // the fullscreen frozen capture WebView must not consume the wheel event.
+#[cfg(test)]
+impl Native {
+    pub(crate) fn with_hidden_overlays(&self, bounds: &Rect, f: impl FnOnce()) {
+        let _hidden = HiddenOverlays::hide(&self.0, bounds).unwrap();
+        f();
+    }
+}
+
 struct HiddenOverlays {
+    // Fields drop after HiddenOverlays::drop. Pin shows stay deferred until
+    // both the frame grab and native restoration of the snapshot have ended.
+    pin_guard: crate::ipc::pins::ScrollPins,
+    pins: std::collections::HashMap<HWND, String>,
     area: RECT,
     handles: Vec<HWND>,
     foreground: HWND,
@@ -319,7 +405,8 @@ unsafe extern "system" fn collect_overlays(hwnd: HWND, data: LPARAM) -> i32 {
 }
 
 impl HiddenOverlays {
-    fn hide(bounds: &Rect) -> Result<Self> {
+    fn hide(app: &tauri::AppHandle, bounds: &Rect) -> Result<Self> {
+        use tauri::Manager;
         let area = RECT {
             left: bounds.x,
             top: bounds.y,
@@ -333,6 +420,8 @@ impl HiddenOverlays {
                 .ok_or("invalid bottom edge")?,
         };
         let mut guard = Self {
+            pin_guard: crate::ipc::pins::ScrollPins::begin(app)?,
+            pins: std::collections::HashMap::new(),
             area,
             handles: Vec::new(),
             foreground: unsafe { GetForegroundWindow() },
@@ -343,6 +432,13 @@ impl HiddenOverlays {
             if EnumWindows(Some(collect_overlays), &mut guard as *mut _ as LPARAM) == 0 {
                 guard.handles.clear();
                 return Err(last_error());
+            }
+            for (label, window) in app.webview_windows() {
+                if let Some(id) = label.strip_prefix("pin-") {
+                    if let Ok(h) = window.hwnd() {
+                        guard.pins.insert(h.0 as HWND, id.to_owned());
+                    }
+                }
             }
             for &hwnd in &guard.handles {
                 ShowWindow(hwnd, SW_HIDE);
@@ -359,11 +455,21 @@ impl Drop for HiddenOverlays {
     fn drop(&mut self) {
         unsafe {
             for &hwnd in self.handles.iter().rev() {
-                if owns_window(hwnd) {
-                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let show = || {
+                    if owns_window(hwnd) {
+                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    }
+                };
+                if let Some(id) = self.pins.get(&hwnd) {
+                    self.pin_guard.restore_visible(id, show);
+                } else {
+                    show();
                 }
             }
-            if self.handles.contains(&self.foreground) && owns_window(self.foreground) {
+            if self.handles.contains(&self.foreground)
+                && owns_window(self.foreground)
+                && IsWindowVisible(self.foreground) != 0
+            {
                 SetForegroundWindow(self.foreground);
             }
         }
@@ -439,7 +545,7 @@ impl ScreenCapturer for Native {
         if unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONULL) }.is_null() {
             return Err("scroll selection is between displays".into());
         }
-        let _overlays = HiddenOverlays::hide(bounds)?;
+        let _overlays = HiddenOverlays::hide(&self.0, bounds)?;
         if let Some(delta) = wheel_delta {
             wheel_at(center, delta)?;
         }
@@ -789,6 +895,15 @@ fn position_bubble(
     Err("bubble did not reach its target physical bounds".into())
 }
 
+fn matches_bounds(hwnd: HWND, bounds: &Rect) -> bool {
+    let mut outer = RECT::default();
+    let mut client = RECT::default();
+    (unsafe { GetWindowRect(hwnd, &mut outer) != 0 && GetClientRect(hwnd, &mut client) != 0 })
+        && rect(outer).as_ref() == Some(bounds)
+        && client.right == bounds.width as i32
+        && client.bottom == bounds.height as i32
+}
+
 impl OverlayController for Native {
     fn place_bubble(&self, window: &WebviewWindow) -> Result<Rect> {
         let _scope = DpiScope::enter()?;
@@ -903,6 +1018,24 @@ impl OverlayController for Native {
         {
             return Err(last_error());
         }
+        if w.label() == "capture" && !matches_bounds(hwnd, bounds) {
+            // WM_DPICHANGED can resize borderless windows during the first move.
+            if unsafe {
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    bounds.x,
+                    bounds.y,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+                )
+            } == 0
+                || !matches_bounds(hwnd, bounds)
+            {
+                return Err("capture physical bounds mismatch".into());
+            }
+        }
         Ok(())
     }
     // Native non-activating show bypasses Tao's visible flag. Pair it with
@@ -911,6 +1044,9 @@ impl OverlayController for Native {
         let hwnd = w.hwnd().map_err(|e| e.to_string())?;
         unsafe {
             ShowWindow(hwnd.0 as _, SW_HIDE);
+            if IsWindowVisible(hwnd.0 as _) != 0 {
+                return Err("cannot hide overlay".into());
+            }
         }
         Ok(())
     }
@@ -1212,14 +1348,30 @@ fn read_selection(owner: HWND) -> Result<Option<String>> {
 
 impl Clipboard for Native {
     fn selected_text(&self) -> Result<Option<String>> {
-        // A real HWND is required for SetClipboardData after EmptyClipboard.
-        // Reuse the existing capture owner, without showing or focusing it.
-        let capture = self
-            .0
-            .get_webview_window("capture")
-            .ok_or("capture owner unavailable")?;
-        let owner = capture.hwnd().map_err(|e| e.to_string())?.0 as HWND;
-        read_selection(owner)
+        // SetClipboardData needs a real owner after EmptyClipboard. A message-only
+        // window on this worker needs neither focus nor a pre-existing WebView.
+        let owner = unsafe {
+            CreateWindowExW(
+                0,
+                windows_sys::w!("STATIC"),
+                null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        if owner.is_null() {
+            return Err("无法创建剪贴板窗口".into());
+        }
+        let result = read_selection(owner);
+        unsafe { DestroyWindow(owner) };
+        result
     }
     fn write_image(&self, image: Pixels) -> Result<()> {
         let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;

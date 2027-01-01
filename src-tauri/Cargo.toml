@@ -1,6 +1,6 @@
 [package]
 name = "snapink"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 
@@ -8,8 +8,9 @@ license = "MIT"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-ort = "=2.0.0-rc.12"
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "tracing", "load-dynamic", "api-24"] }
 base64 = "0.22"
+minisign-verify = "0.3"
 sha2 = "0.10"
 hmac-sha256 = "1"
 md-5 = "0.10"
@@ -18,11 +19,12 @@ reqwest = { version = "0.13", default-features = false, features = ["native-tls"
 tokio = { version = "1", features = ["sync", "macros", "time"] }
 tempfile = "3"
 image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
-time = { version = "0.3", features = ["local-offset"] }
+time = { version = "0.3", features = ["local-offset", "formatting"] }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-global-shortcut = "2"
+tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["native-tls", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
@@ -31,7 +33,7 @@ uuid = { version = "1", features = ["v4"] }
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 keyring = { version = "3", features = ["windows-native"] }
 windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Accessibility"] }
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole"] }
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }

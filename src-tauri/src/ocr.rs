@@ -10,7 +10,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
@@ -368,19 +368,161 @@ impl Downloads {
 struct Runtime<T> {
     profile: OcrProfile,
     loaded: Option<Cached<T>>,
+    queue: Admission,
 }
 impl<T> Runtime<T> {
+    fn invalidate(&mut self) {
+        self.queue.generation = self.queue.generation.wrapping_add(1);
+        self.queue.waiting.clear();
+        // Keep the active admission until it drops its image. No new decode
+        // may overlap it, even on a rapid mobile/server/mobile switch.
+        self.loaded.take();
+    }
     fn switch(&mut self, profile: OcrProfile) {
         if self.profile != profile {
-            self.loaded.take();
+            self.invalidate();
             self.profile = profile;
         }
     }
 }
+#[cfg(windows)]
+mod worker;
+#[cfg(windows)]
+pub(crate) use worker::run_if_requested;
+#[cfg(all(windows, not(test)))]
+type CachedEngine = worker::Worker;
+#[cfg(any(not(windows), test))]
+type CachedEngine = Engine;
+
+const QUEUE_WAIT: Duration = Duration::from_secs(8);
+const BUSY: &str = "离线识字繁忙，请稍后重试";
+const CANCELLED: &str = "离线识字已取消，请重试";
+
+#[derive(Default)]
+struct Admission {
+    generation: u64,
+    next: u64,
+    active: Option<u64>,
+    waiting: std::collections::VecDeque<(u64, usize)>,
+}
+impl Admission {
+    fn reserve(&mut self, bytes: usize) -> Result<u64, String> {
+        // One decoding/in-flight image and at most three more compressed
+        // inputs. A single foreground PNG may still use the existing 128 MiB.
+        let count = usize::from(self.active.is_some()) + self.waiting.len();
+        let queued = self.waiting.iter().map(|(_, bytes)| bytes).sum::<usize>();
+        if count >= 4
+            || bytes > 128 * 1024 * 1024
+            || (count != 0 && queued.saturating_add(bytes) > 32 * 1024 * 1024)
+        {
+            return Err(BUSY.into());
+        }
+        self.next = self.next.wrapping_add(1);
+        self.waiting.push_back((self.next, bytes));
+        Ok(self.next)
+    }
+    fn ready(&self, id: u64) -> bool {
+        self.active.is_none() && self.waiting.front().is_some_and(|item| item.0 == id)
+    }
+    fn release(&mut self, id: u64) {
+        if self.active == Some(id) {
+            self.active = None;
+        }
+        self.waiting.retain(|item| item.0 != id);
+    }
+}
+
+type Cache = Arc<Mutex<Runtime<CachedEngine>>>;
+pub(crate) struct Request {
+    cache: Cache,
+    changed: Arc<Condvar>,
+    generation: u64,
+    id: u64,
+    since: Instant,
+}
+impl Drop for Request {
+    fn drop(&mut self) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.queue.release(self.id);
+        self.changed.notify_all();
+    }
+}
+impl Request {
+    pub(crate) fn enter(&self) -> Result<(), String> {
+        let cache = self.cache.lock().map_err(|_| BUSY)?;
+        let (mut cache, _) = self
+            .changed
+            .wait_timeout_while(
+                cache,
+                QUEUE_WAIT.saturating_sub(self.since.elapsed()),
+                |c| c.queue.generation == self.generation && !c.queue.ready(self.id),
+            )
+            .map_err(|_| BUSY)?;
+        if cache.queue.generation != self.generation {
+            return Err(CANCELLED.into());
+        }
+        if self.since.elapsed() >= QUEUE_WAIT || !cache.queue.ready(self.id) {
+            return Err(BUSY.into());
+        }
+        cache.queue.waiting.pop_front();
+        cache.queue.active = Some(self.id);
+        Ok(())
+    }
+    fn current(&self) -> Result<std::sync::MutexGuard<'_, Runtime<CachedEngine>>, String> {
+        let cache = self.cache.lock().map_err(|_| BUSY)?;
+        if cache.queue.generation != self.generation || cache.queue.active != Some(self.id) {
+            return Err(CANCELLED.into());
+        }
+        Ok(cache)
+    }
+    pub(crate) fn recognize(self, root: &Path, img: RgbaImage) -> Result<Vec<OcrBlock>, String> {
+        let mut cache = self.current()?;
+        if cache.loaded.is_none() {
+            let profile = cache.profile;
+            drop(cache);
+            let dir = profile.dir(root);
+            if Status::scan(&dir, profile).state != "ready" {
+                return Err("MODEL_NOT_DOWNLOADED".into());
+            }
+            if crate::ipc::capture::timings() {
+                eprintln!("SnapInk OCR loading");
+            }
+            cache = self.current()?;
+            cache.loaded = Some(Cached {
+                #[cfg(all(windows, not(test)))]
+                engine: CachedEngine::load(&dir, profile)?,
+                #[cfg(any(not(windows), test))]
+                engine: CachedEngine::load(&dir)?,
+                last: Instant::now(),
+            });
+        }
+        #[cfg(all(windows, not(test)))]
+        let result = {
+            let flight = cache.loaded.as_ref().unwrap().engine.submit(img);
+            drop(cache);
+            let result = flight.and_then(|f| f.wait());
+            cache = self.current()?;
+            result
+        };
+        #[cfg(any(not(windows), test))]
+        let result = cache.loaded.as_mut().unwrap().engine.run(&img);
+        if result.is_err() {
+            cache.loaded.take();
+        } else if let Some(loaded) = cache.loaded.as_mut() {
+            loaded.last = Instant::now();
+        }
+        if crate::ipc::capture::timings() {
+            eprintln!("SnapInk OCR cached ok={}", result.is_ok());
+        }
+        result
+    }
+}
+
 pub struct Models {
     mobile: Downloads,
     server: Downloads,
-    cache: Arc<Mutex<Runtime<Engine>>>,
+    cache: Cache,
+    changed: Arc<Condvar>,
 }
 impl Default for Models {
     fn default() -> Self {
@@ -390,7 +532,9 @@ impl Default for Models {
                 profile: OcrProfile::Server,
                 ..Downloads::default()
             },
+            changed: Arc::new(Condvar::new()),
             cache: Arc::new(Mutex::new(Runtime {
+                queue: Admission::default(),
                 profile: OcrProfile::Mobile,
                 loaded: None,
             })),
@@ -409,18 +553,22 @@ impl Models {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .switch(profile);
+        self.changed.notify_all();
     }
     pub async fn delete(&self, root: &Path, profile: OcrProfile) -> Result<Status, String> {
         let files = self.files(profile);
         let _stop = files.stop();
         let guard = files.operation.clone().lock_owned().await;
         let cache = self.cache.clone();
+        let changed = self.changed.clone();
         let dir = profile.dir(root);
         let (status, _guard) = tokio::task::spawn_blocking(move || {
             let mut cache = cache.lock().map_err(|_| "OCR 引擎不可用")?;
             if cache.profile == profile {
-                cache.loaded.take();
+                cache.invalidate();
+                changed.notify_all();
             }
+            drop(cache);
             clean(&dir, profile, true).map_err(|e| e.to_string())?;
             Ok::<_, String>((Status::scan(&dir, profile), guard))
         })
@@ -431,25 +579,32 @@ impl Models {
     }
     pub fn release_idle(&self) {
         if let Ok(mut cache) = self.cache.try_lock() {
-            expire(&mut cache.loaded, Instant::now())
+            if cache.queue.active.is_some() {
+                return;
+            }
+            let loaded = cache.loaded.is_some();
+            expire(&mut cache.loaded, Instant::now());
+            if loaded && cache.loaded.is_none() && crate::ipc::capture::timings() {
+                eprintln!("SnapInk OCR released");
+            }
         }
     }
+    pub(crate) fn reserve(&self, bytes: usize) -> Result<Request, String> {
+        let mut cache = self.cache.lock().map_err(|_| BUSY)?;
+        let id = cache.queue.reserve(bytes)?;
+        Ok(Request {
+            cache: self.cache.clone(),
+            changed: self.changed.clone(),
+            generation: cache.queue.generation,
+            id,
+            since: Instant::now(),
+        })
+    }
+    #[allow(dead_code)] // Synchronous entry point for standalone model fixtures.
     pub fn recognize(&self, root: &Path, img: &RgbaImage) -> Result<Vec<OcrBlock>, String> {
-        let mut cache = self.cache.lock().map_err(|_| "OCR 引擎不可用")?;
-        if cache.loaded.is_none() {
-            let dir = cache.profile.dir(root);
-            if Status::scan(&dir, cache.profile).state != "ready" {
-                return Err("MODEL_NOT_DOWNLOADED".into());
-            }
-            cache.loaded = Some(Cached {
-                engine: Engine::load(&dir)?,
-                last: Instant::now(),
-            });
-        }
-        let cached = cache.loaded.as_mut().unwrap();
-        let result = cached.engine.run(img);
-        cached.last = Instant::now();
-        result
+        let request = self.reserve(0)?;
+        request.enter()?;
+        request.recognize(root, img.clone())
     }
 }
 struct Cached<T> {
@@ -459,13 +614,13 @@ struct Cached<T> {
 fn expire<T>(slot: &mut Option<Cached<T>>, now: Instant) {
     if slot
         .as_ref()
-        .is_some_and(|s| now.duration_since(s.last) >= Duration::from_secs(300))
+        .is_some_and(|s| now.saturating_duration_since(s.last) >= Duration::from_secs(15))
     {
         slot.take();
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OcrBlock {
     pub id: String,
@@ -715,6 +870,8 @@ struct Engine {
 }
 impl Engine {
     fn load(dir: &Path) -> Result<Self, String> {
+        #[cfg(windows)]
+        crate::runtime::init_ocr()?;
         let load = |file: &str| -> Result<Session, String> {
             Session::builder()
                 .map_err(|e| e.to_string())?
@@ -913,9 +1070,9 @@ mod tests {
     fn idle_expiration() {
         let last = Instant::now();
         let mut slot = Some(Cached { engine: (), last });
-        expire(&mut slot, last + Duration::from_secs(299));
+        expire(&mut slot, last + Duration::from_secs(14));
         assert!(slot.is_some());
-        expire(&mut slot, last + Duration::from_secs(300));
+        expire(&mut slot, last + Duration::from_secs(15));
         assert!(slot.is_none());
     }
     #[test]
@@ -968,6 +1125,7 @@ mod lifecycle_tests {
     #[test]
     fn switching_profile_drops_engine_without_loading_another() {
         let mut runtime = Runtime {
+            queue: Admission::default(),
             profile: OcrProfile::Mobile,
             loaded: Some(Cached {
                 engine: (),
@@ -981,6 +1139,40 @@ mod lifecycle_tests {
         assert_eq!(runtime.profile, OcrProfile::Server);
         runtime.switch(OcrProfile::Mobile);
         assert!(runtime.loaded.is_none());
+    }
+    #[test]
+    fn requests_are_bounded_before_decode_and_released_after_failure() {
+        let m = Models::default();
+        let a = m.reserve(0).unwrap();
+        a.enter().unwrap();
+        let b = m.reserve(32 * 1024 * 1024).unwrap();
+        assert!(m.reserve(1).is_err());
+        let mut c = m.reserve(0).unwrap();
+        let d = m.reserve(0).unwrap();
+        assert!(m.reserve(0).is_err());
+        drop(a);
+        b.enter().unwrap();
+        c.since -= QUEUE_WAIT;
+        assert!(c.enter().is_err());
+        drop(c);
+        drop(b);
+        d.enter().unwrap();
+    }
+    #[test]
+    fn switch_cancels_active_and_waiting_even_on_aba() {
+        let m = Models::default();
+        let a = m.reserve(0).unwrap();
+        a.enter().unwrap();
+        let b = m.reserve(0).unwrap();
+        m.switch(OcrProfile::Server);
+        m.switch(OcrProfile::Mobile);
+        assert!(a.current().is_err());
+        assert!(b.enter().is_err());
+        drop(a);
+        let c = m.reserve(0).unwrap();
+        c.enter().unwrap();
+        drop(b);
+        assert!(c.current().is_ok());
     }
     #[test]
     fn server_weights_never_use_mobile_mirrors() {

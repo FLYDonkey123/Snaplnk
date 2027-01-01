@@ -1,13 +1,20 @@
-# SnapInk 0.1.0 第三方许可清单
+# SnapInk 0.2.0 第三方许可清单
 
-按 Cargo.lock 解析全部目标平台，排除 SnapInk 本身，共 514 个 crate 版本，其中直接依赖 19 个（含构建和条件依赖），其余为间接依赖。**GPL 0 个，AGPL 0 个**。两个版本的 r-efi 还提供 LGPL 选项，本项目选择 MIT。MPL-2.0 等其他许可按下表单独列出。
+按 Cargo.lock 解析全部目标平台，排除 SnapInk 本身，共 516 个 crate 版本，其中直接依赖 25 个（含构建和条件依赖），其余为间接依赖。**GPL 0 个，AGPL 0 个**。两个版本的 r-efi 还提供 LGPL 选项，本项目选择 MIT。MPL-2.0 等其他许可按下表单独列出。
 
-在 src-tauri 目录运行 cargo metadata --locked --format-version 1 可复核。以 packages 的 id 去重，按 resolve.root 找到根节点，取其 dependencies 标记直接依赖。表格链接指向对应版本的源码及许可文件。许可表达式按上游原文保留。该统计仅覆盖 Rust 元数据，不等同于原生二进制、模型或 npm 包的许可审计。
+在仓库根目录运行 `cargo metadata --manifest-path src-tauri/Cargo.toml --locked --format-version 1` 可复核。以 packages 的 id 去重，按 resolve.root 找到根节点，取其 dependencies 标记直接依赖。按独立 SPDX 标识符匹配 GPL、AGPL，未发现缺少许可表达式的 crate。表格链接指向对应版本的源码及许可文件。许可表达式按上游原文保留。该统计仅覆盖 Rust 元数据，不等同于原生二进制、模型或 npm 包的许可审计。
+
+## 随包分发的许可正文
+
+NSIS 和便携 ZIP 均包含 `LICENSE`、本清单与 `THIRD_PARTY_NOTICES.txt`。安装或完整解压后可在主程序目录离线阅读。正文按相同文本合并，每节上方列出适用的组件和版本。涵盖 x64 Windows 的 315 个 Rust 依赖版本（含构建依赖）、Rust 标准库、React、React DOM、scheduler、Tauri JS API、Vite 预加载代码、ONNX Runtime、WebView2Loader 和 NSIS 安装组件。多许可项目在可选时优先使用 MIT，组合条件保留相应附加声明。MPL-2.0 组件提供原版源代码下载地址。
+
+刷新依赖后，在 Windows 已完成 npm ci、NSIS 构建且安装了 Rust 文档的环境，使用 PowerShell 7 在根目录运行 `cargo metadata --manifest-path src-tauri/Cargo.toml --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc > src-tauri/target/pe-meta.json` 和 `python scripts/generate-notices.py`（Python 3.10+）。脚本读取本地依赖和官方归档，并按上游提交及摘要补齐未随 crate 发布的许可。复核新增依赖的授权与版权，按需更新原生版本及来源，再运行 README 中的许可校验和打包步骤。
 
 ## 原生运行时与按需模型
 
-- [ONNX Runtime](https://github.com/microsoft/onnxruntime/blob/main/LICENSE) 由 ort-sys 构建时获取，采用 MIT，另见 [原生第三方声明](https://github.com/microsoft/onnxruntime/blob/main/ThirdPartyNotices.txt)。
-- [RapidOCR](https://huggingface.co/SWHL/RapidOCR) 的 PP-OCRv4 中文移动版检测与识别模型以及 [PaddleOCR 字典](https://github.com/PaddlePaddle/PaddleOCR/blob/release/2.7/ppocr/utils/ppocr_keys_v1.txt) 按 Apache-2.0 提供。模型不随程序分发。固定下载地址与摘要见 [模型清单](src-tauri/src/ocr.rs)。
+- [ONNX Runtime 1.24.2](https://github.com/microsoft/onnxruntime/releases/tag/v1.24.2) 采用 MIT。仅分发微软官方 x64 CPU 压缩包内的 `onnxruntime.dll`，附带该版本的 LICENSE 和 ThirdPartyNotices.txt 全文。VC++ 运行库和 DirectML 均未打包。
+- [Microsoft.Web.WebView2 1.0.3800.47](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3800.47) 的静态加载器附带 SDK 的 LICENSE.txt 与 NOTICE.txt。安装器使用 NSIS 3.13 和 nsis_tauri_utils 0.6.1，附带其许可与压缩模块例外条款。
+- [RapidOCR](https://www.modelscope.cn/models/RapidAI/RapidOCR) 的 PP-OCRv4 中文移动版、服务器版检测与识别模型以及 [PaddleOCR 字典](https://github.com/PaddlePaddle/PaddleOCR/blob/release/2.7/ppocr/utils/ppocr_keys_v1.txt) 按 Apache-2.0 提供。模型不随程序分发。固定下载地址与摘要见 [模型清单](src-tauri/src/ocr.rs)。
 - Windows 使用系统 WebView2 和系统凭据服务。云端提供商的模型和服务不随此项目分发。
 
 ## 前端运行时
@@ -49,7 +56,6 @@
 | [base64](https://docs.rs/crate/base64/0.21.7/source/) | 0.21.7 | 间接 | MIT OR Apache-2.0 |
 | [base64](https://docs.rs/crate/base64/0.22.1/source/) | 0.22.1 | 直接 | MIT OR Apache-2.0 |
 | [base64](https://docs.rs/crate/base64/0.23.1/source/) | 0.23.1 | 间接 | MIT OR Apache-2.0 |
-| [base64ct](https://docs.rs/crate/base64ct/1.8.3/source/) | 1.8.3 | 间接 | Apache-2.0 OR MIT |
 | [bit-set](https://docs.rs/crate/bit-set/0.11.1/source/) | 0.11.1 | 间接 | Apache-2.0 OR MIT |
 | [bit-vec](https://docs.rs/crate/bit-vec/0.10.2/source/) | 0.10.2 | 间接 | Apache-2.0 OR MIT |
 | [bitflags](https://docs.rs/crate/bitflags/2.13.4/source/) | 2.13.4 | 间接 | MIT OR Apache-2.0 |
@@ -81,8 +87,8 @@
 | [concurrent-queue](https://docs.rs/crate/concurrent-queue/2.5.0/source/) | 2.5.0 | 间接 | Apache-2.0 OR MIT |
 | [const-oid](https://docs.rs/crate/const-oid/0.10.3/source/) | 0.10.3 | 间接 | Apache-2.0 OR MIT |
 | [cookie](https://docs.rs/crate/cookie/0.18.4/source/) | 0.18.4 | 间接 | MIT OR Apache-2.0 |
-| [core-foundation](https://docs.rs/crate/core-foundation/0.10.1/source/) | 0.10.1 | 间接 | MIT OR Apache-2.0 |
 | [core-foundation](https://docs.rs/crate/core-foundation/0.9.4/source/) | 0.9.4 | 间接 | MIT OR Apache-2.0 |
+| [core-foundation](https://docs.rs/crate/core-foundation/0.10.1/source/) | 0.10.1 | 间接 | MIT OR Apache-2.0 |
 | [core-foundation-sys](https://docs.rs/crate/core-foundation-sys/0.8.7/source/) | 0.8.7 | 间接 | MIT OR Apache-2.0 |
 | [cpufeatures](https://docs.rs/crate/cpufeatures/0.2.17/source/) | 0.2.17 | 间接 | MIT OR Apache-2.0 |
 | [cpufeatures](https://docs.rs/crate/cpufeatures/0.3.2/source/) | 0.3.2 | 间接 | MIT OR Apache-2.0 |
@@ -99,7 +105,6 @@
 | [darling_core](https://docs.rs/crate/darling_core/0.24.1/source/) | 0.24.1 | 间接 | MIT |
 | [darling_macro](https://docs.rs/crate/darling_macro/0.24.1/source/) | 0.24.1 | 间接 | MIT |
 | [dbus](https://docs.rs/crate/dbus/0.9.12/source/) | 0.9.12 | 间接 | Apache-2.0/MIT |
-| [der](https://docs.rs/crate/der/0.8.3/source/) | 0.8.3 | 间接 | Apache-2.0 OR MIT |
 | [deranged](https://docs.rs/crate/deranged/0.5.9/source/) | 0.5.9 | 间接 | MIT OR Apache-2.0 |
 | [derive_more](https://docs.rs/crate/derive_more/2.1.1/source/) | 2.1.1 | 间接 | MIT |
 | [derive_more-impl](https://docs.rs/crate/derive_more-impl/2.1.1/source/) | 2.1.1 | 间接 | MIT |
@@ -133,13 +138,14 @@
 | [fax](https://docs.rs/crate/fax/0.2.7/source/) | 0.2.7 | 间接 | MIT |
 | [fdeflate](https://docs.rs/crate/fdeflate/0.3.7/source/) | 0.3.7 | 间接 | MIT OR Apache-2.0 |
 | [field-offset](https://docs.rs/crate/field-offset/0.3.8/source/) | 0.3.8 | 间接 | MIT OR Apache-2.0 |
+| [filetime](https://docs.rs/crate/filetime/0.2.30/source/) | 0.2.30 | 间接 | MIT/Apache-2.0 |
 | [find-msvc-tools](https://docs.rs/crate/find-msvc-tools/0.1.18/source/) | 0.1.18 | 间接 | MIT OR Apache-2.0 |
 | [flate2](https://docs.rs/crate/flate2/1.2.0/source/) | 1.2.0 | 间接 | MIT OR Apache-2.0 |
 | [fnv](https://docs.rs/crate/fnv/1.0.7/source/) | 1.0.7 | 间接 | Apache-2.0 / MIT |
 | [foldhash](https://docs.rs/crate/foldhash/0.2.0/source/) | 0.2.0 | 间接 | Zlib |
 | [foreign-types](https://docs.rs/crate/foreign-types/0.3.2/source/) | 0.3.2 | 间接 | MIT/Apache-2.0 |
 | [foreign-types-shared](https://docs.rs/crate/foreign-types-shared/0.1.1/source/) | 0.1.1 | 间接 | MIT/Apache-2.0 |
-| [form_urlencoded](https://docs.rs/crate/form_urlencoded/1.2.3/source/) | 1.2.3 | 间接 | MIT OR Apache-2.0 |
+| [form_urlencoded](https://docs.rs/crate/form_urlencoded/1.2.3/source/) | 1.2.3 | 直接 | MIT OR Apache-2.0 |
 | [futures-channel](https://docs.rs/crate/futures-channel/0.3.34/source/) | 0.3.34 | 间接 | MIT OR Apache-2.0 |
 | [futures-core](https://docs.rs/crate/futures-core/0.3.34/source/) | 0.3.34 | 间接 | MIT OR Apache-2.0 |
 | [futures-executor](https://docs.rs/crate/futures-executor/0.3.34/source/) | 0.3.34 | 间接 | MIT OR Apache-2.0 |
@@ -177,7 +183,7 @@
 | [heck](https://docs.rs/crate/heck/0.5.0/source/) | 0.5.0 | 间接 | MIT OR Apache-2.0 |
 | [hermit-abi](https://docs.rs/crate/hermit-abi/0.5.3/source/) | 0.5.3 | 间接 | MIT OR Apache-2.0 |
 | [hex](https://docs.rs/crate/hex/0.4.3/source/) | 0.4.3 | 间接 | MIT OR Apache-2.0 |
-| [hmac-sha256](https://docs.rs/crate/hmac-sha256/1.1.17/source/) | 1.1.17 | 间接 | ISC |
+| [hmac-sha256](https://docs.rs/crate/hmac-sha256/1.1.17/source/) | 1.1.17 | 直接 | ISC |
 | [html5ever](https://docs.rs/crate/html5ever/0.40.1/source/) | 0.40.1 | 间接 | MIT OR Apache-2.0 |
 | [http](https://docs.rs/crate/http/1.6.0/source/) | 1.6.0 | 间接 | MIT OR Apache-2.0 |
 | [http-body](https://docs.rs/crate/http-body/1.1.0/source/) | 1.1.0 | 间接 | MIT |
@@ -227,12 +233,13 @@
 | [litemap](https://docs.rs/crate/litemap/0.8.3/source/) | 0.8.3 | 间接 | Unicode-3.0 |
 | [lock_api](https://docs.rs/crate/lock_api/0.4.14/source/) | 0.4.14 | 间接 | MIT OR Apache-2.0 |
 | [log](https://docs.rs/crate/log/0.4.35/source/) | 0.4.35 | 间接 | MIT OR Apache-2.0 |
-| [lzma-rust2](https://docs.rs/crate/lzma-rust2/0.15.8/source/) | 0.15.8 | 间接 | Apache-2.0 |
 | [markup5ever](https://docs.rs/crate/markup5ever/0.40.0/source/) | 0.40.0 | 间接 | MIT OR Apache-2.0 |
 | [matrixmultiply](https://docs.rs/crate/matrixmultiply/0.3.11/source/) | 0.3.11 | 间接 | MIT/Apache-2.0 |
+| [md-5](https://docs.rs/crate/md-5/0.10.6/source/) | 0.10.6 | 直接 | MIT OR Apache-2.0 |
 | [memchr](https://docs.rs/crate/memchr/2.8.4/source/) | 2.8.4 | 间接 | Unlicense OR MIT |
 | [memoffset](https://docs.rs/crate/memoffset/0.9.1/source/) | 0.9.1 | 间接 | MIT |
 | [mime](https://docs.rs/crate/mime/0.3.18/source/) | 0.3.18 | 间接 | MIT OR Apache-2.0 |
+| [minisign-verify](https://docs.rs/crate/minisign-verify/0.3.2/source/) | 0.3.2 | 直接 | MIT |
 | [miniz_oxide](https://docs.rs/crate/miniz_oxide/0.8.9/source/) | 0.8.9 | 间接 | MIT OR Zlib OR Apache-2.0 |
 | [miniz_oxide](https://docs.rs/crate/miniz_oxide/0.9.1/source/) | 0.9.1 | 间接 | MIT OR Zlib OR Apache-2.0 |
 | [mio](https://docs.rs/crate/mio/1.2.6/source/) | 1.2.6 | 间接 | MIT |
@@ -266,6 +273,7 @@
 | [objc2-exception-helper](https://docs.rs/crate/objc2-exception-helper/0.1.1/source/) | 0.1.1 | 间接 | Zlib OR Apache-2.0 OR MIT |
 | [objc2-foundation](https://docs.rs/crate/objc2-foundation/0.3.2/source/) | 0.3.2 | 间接 | MIT |
 | [objc2-io-surface](https://docs.rs/crate/objc2-io-surface/0.3.2/source/) | 0.3.2 | 间接 | Zlib OR Apache-2.0 OR MIT |
+| [objc2-osa-kit](https://docs.rs/crate/objc2-osa-kit/0.3.2/source/) | 0.3.2 | 间接 | Zlib OR Apache-2.0 OR MIT |
 | [objc2-quartz-core](https://docs.rs/crate/objc2-quartz-core/0.3.2/source/) | 0.3.2 | 间接 | Zlib OR Apache-2.0 OR MIT |
 | [objc2-security](https://docs.rs/crate/objc2-security/0.3.2/source/) | 0.3.2 | 间接 | Zlib OR Apache-2.0 OR MIT |
 | [objc2-service-management](https://docs.rs/crate/objc2-service-management/0.3.2/source/) | 0.3.2 | 间接 | Zlib OR Apache-2.0 OR MIT |
@@ -282,12 +290,12 @@
 | [ort](https://docs.rs/crate/ort/2.0.0-rc.12/source/) | 2.0.0-rc.12 | 直接 | MIT OR Apache-2.0 |
 | [ort-sys](https://docs.rs/crate/ort-sys/2.0.0-rc.12/source/) | 2.0.0-rc.12 | 间接 | MIT OR Apache-2.0 |
 | [os_info](https://docs.rs/crate/os_info/3.15.0/source/) | 3.15.0 | 间接 | MIT |
+| [osakit](https://docs.rs/crate/osakit/0.3.1/source/) | 0.3.1 | 间接 | MIT OR Apache-2.0 |
 | [pango](https://docs.rs/crate/pango/0.22.9/source/) | 0.22.9 | 间接 | MIT |
 | [pango-sys](https://docs.rs/crate/pango-sys/0.22.11/source/) | 0.22.11 | 间接 | MIT |
 | [parking](https://docs.rs/crate/parking/2.2.1/source/) | 2.2.1 | 间接 | Apache-2.0 OR MIT |
 | [parking_lot](https://docs.rs/crate/parking_lot/0.12.5/source/) | 0.12.5 | 间接 | MIT OR Apache-2.0 |
 | [parking_lot_core](https://docs.rs/crate/parking_lot_core/0.9.12/source/) | 0.9.12 | 间接 | MIT OR Apache-2.0 |
-| [pem-rfc7468](https://docs.rs/crate/pem-rfc7468/1.0.0/source/) | 1.0.0 | 间接 | Apache-2.0 OR MIT |
 | [percent-encoding](https://docs.rs/crate/percent-encoding/2.3.2/source/) | 2.3.2 | 间接 | MIT OR Apache-2.0 |
 | [phf](https://docs.rs/crate/phf/0.14.0/source/) | 0.14.0 | 间接 | MIT |
 | [phf_codegen](https://docs.rs/crate/phf_codegen/0.14.0/source/) | 0.14.0 | 间接 | MIT |
@@ -372,10 +380,13 @@
 | [syn](https://docs.rs/crate/syn/3.0.14/source/) | 3.0.14 | 间接 | MIT OR Apache-2.0 |
 | [sync_wrapper](https://docs.rs/crate/sync_wrapper/1.0.3/source/) | 1.0.3 | 间接 | Apache-2.0 |
 | [synstructure](https://docs.rs/crate/synstructure/0.14.0/source/) | 0.14.0 | 间接 | MIT |
+| [system-configuration](https://docs.rs/crate/system-configuration/0.8.0/source/) | 0.8.0 | 间接 | MIT OR Apache-2.0 |
+| [system-configuration-sys](https://docs.rs/crate/system-configuration-sys/0.6.0/source/) | 0.6.0 | 间接 | MIT OR Apache-2.0 |
 | [system-deps](https://docs.rs/crate/system-deps/7.0.8/source/) | 7.0.8 | 间接 | MIT OR Apache-2.0 |
 | [system-deps](https://docs.rs/crate/system-deps/9.0.1/source/) | 9.0.1 | 间接 | MIT OR Apache-2.0 |
 | [tao](https://docs.rs/crate/tao/0.38.1/source/) | 0.38.1 | 间接 | Apache-2.0 |
 | [tao-macros](https://docs.rs/crate/tao-macros/0.1.4/source/) | 0.1.4 | 间接 | MIT OR Apache-2.0 |
+| [tar](https://docs.rs/crate/tar/0.4.47/source/) | 0.4.47 | 间接 | MIT OR Apache-2.0 |
 | [target-lexicon](https://docs.rs/crate/target-lexicon/0.13.5/source/) | 0.13.5 | 间接 | Apache-2.0 WITH LLVM-exception |
 | [tauri](https://docs.rs/crate/tauri/2.13.1/source/) | 2.13.1 | 直接 | Apache-2.0 OR MIT |
 | [tauri-build](https://docs.rs/crate/tauri-build/2.8.1/source/) | 2.8.1 | 直接 | Apache-2.0 OR MIT |
@@ -385,6 +396,7 @@
 | [tauri-plugin-autostart](https://docs.rs/crate/tauri-plugin-autostart/2.7.0/source/) | 2.7.0 | 直接 | Apache-2.0 OR MIT |
 | [tauri-plugin-global-shortcut](https://docs.rs/crate/tauri-plugin-global-shortcut/2.4.1/source/) | 2.4.1 | 直接 | Apache-2.0 OR MIT |
 | [tauri-plugin-single-instance](https://docs.rs/crate/tauri-plugin-single-instance/2.5.5/source/) | 2.5.5 | 直接 | Apache-2.0 OR MIT |
+| [tauri-plugin-updater](https://docs.rs/crate/tauri-plugin-updater/2.14.1/source/) | 2.14.1 | 直接 | Apache-2.0 OR MIT |
 | [tauri-runtime](https://docs.rs/crate/tauri-runtime/2.13.1/source/) | 2.13.1 | 间接 | Apache-2.0 OR MIT |
 | [tauri-runtime-wry](https://docs.rs/crate/tauri-runtime-wry/2.14.0/source/) | 2.14.0 | 间接 | Apache-2.0 OR MIT |
 | [tauri-utils](https://docs.rs/crate/tauri-utils/2.11.1/source/) | 2.11.1 | 间接 | Apache-2.0 OR MIT |
@@ -423,11 +435,8 @@
 | [uds_windows](https://docs.rs/crate/uds_windows/1.2.1/source/) | 1.2.1 | 间接 | MIT |
 | [unicode-ident](https://docs.rs/crate/unicode-ident/1.0.27/source/) | 1.0.27 | 间接 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | [unicode-segmentation](https://docs.rs/crate/unicode-segmentation/1.14.0/source/) | 1.14.0 | 间接 | MIT OR Apache-2.0 |
-| [ureq](https://docs.rs/crate/ureq/3.6.1/source/) | 3.6.1 | 间接 | MIT OR Apache-2.0 |
-| [ureq-proto](https://docs.rs/crate/ureq-proto/0.7.3/source/) | 0.7.3 | 间接 | MIT OR Apache-2.0 |
 | [url](https://docs.rs/crate/url/2.5.9/source/) | 2.5.9 | 间接 | MIT OR Apache-2.0 |
 | [urlpattern](https://docs.rs/crate/urlpattern/0.6.0/source/) | 0.6.0 | 间接 | MIT |
-| [utf8-zero](https://docs.rs/crate/utf8-zero/0.8.1/source/) | 0.8.1 | 间接 | MIT OR Apache-2.0 |
 | [utf8_iter](https://docs.rs/crate/utf8_iter/1.1.0/source/) | 1.1.0 | 间接 | Apache-2.0 OR MIT |
 | [utf_types](https://docs.rs/crate/utf_types/1.0.0/source/) | 1.0.0 | 间接 | Apache-2.0 OR MIT |
 | [uuid](https://docs.rs/crate/uuid/1.30.1/source/) | 1.30.1 | 直接 | Apache-2.0 OR MIT |
@@ -451,7 +460,6 @@
 | [web_atoms](https://docs.rs/crate/web_atoms/0.3.0/source/) | 0.3.0 | 间接 | MIT OR Apache-2.0 |
 | [webkit2gtk](https://docs.rs/crate/webkit2gtk/3.1.0/source/) | 3.1.0 | 间接 | MIT |
 | [webkit2gtk-sys](https://docs.rs/crate/webkit2gtk-sys/3.1.0/source/) | 3.1.0 | 间接 | MIT |
-| [webpki-root-certs](https://docs.rs/crate/webpki-root-certs/1.0.12/source/) | 1.0.12 | 间接 | CDLA-Permissive-2.0 |
 | [webview2-com](https://docs.rs/crate/webview2-com/0.39.1/source/) | 0.39.1 | 间接 | MIT |
 | [webview2-com-macros](https://docs.rs/crate/webview2-com-macros/0.8.1/source/) | 0.8.1 | 间接 | MIT |
 | [webview2-com-sys](https://docs.rs/crate/webview2-com-sys/0.39.1/source/) | 0.39.1 | 间接 | MIT |
@@ -461,23 +469,23 @@
 | [winapi-util](https://docs.rs/crate/winapi-util/0.1.11/source/) | 0.1.11 | 间接 | Unlicense OR MIT |
 | [winapi-x86_64-pc-windows-gnu](https://docs.rs/crate/winapi-x86_64-pc-windows-gnu/0.4.0/source/) | 0.4.0 | 间接 | MIT/Apache-2.0 |
 | [window-vibrancy](https://docs.rs/crate/window-vibrancy/0.8.1/source/) | 0.8.1 | 间接 | Apache-2.0 OR MIT |
-| [windows](https://docs.rs/crate/windows/0.62.2/source/) | 0.62.2 | 间接 | MIT OR Apache-2.0 |
+| [windows](https://docs.rs/crate/windows/0.62.2/source/) | 0.62.2 | 直接 | MIT OR Apache-2.0 |
 | [windows-collections](https://docs.rs/crate/windows-collections/0.3.2/source/) | 0.3.2 | 间接 | MIT OR Apache-2.0 |
 | [windows-core](https://docs.rs/crate/windows-core/0.62.2/source/) | 0.62.2 | 间接 | MIT OR Apache-2.0 |
 | [windows-future](https://docs.rs/crate/windows-future/0.3.2/source/) | 0.3.2 | 间接 | MIT OR Apache-2.0 |
 | [windows-implement](https://docs.rs/crate/windows-implement/0.60.2/source/) | 0.60.2 | 间接 | MIT OR Apache-2.0 |
 | [windows-interface](https://docs.rs/crate/windows-interface/0.59.3/source/) | 0.59.3 | 间接 | MIT OR Apache-2.0 |
-| [windows-link](https://docs.rs/crate/windows-link/0.101.0/source/) | 0.101.0 | 间接 | MIT OR Apache-2.0 |
 | [windows-link](https://docs.rs/crate/windows-link/0.2.1/source/) | 0.2.1 | 间接 | MIT OR Apache-2.0 |
+| [windows-link](https://docs.rs/crate/windows-link/0.101.0/source/) | 0.101.0 | 间接 | MIT OR Apache-2.0 |
 | [windows-numerics](https://docs.rs/crate/windows-numerics/0.3.1/source/) | 0.3.1 | 间接 | MIT OR Apache-2.0 |
 | [windows-registry](https://docs.rs/crate/windows-registry/0.6.1/source/) | 0.6.1 | 间接 | MIT OR Apache-2.0 |
 | [windows-result](https://docs.rs/crate/windows-result/0.4.1/source/) | 0.4.1 | 间接 | MIT OR Apache-2.0 |
 | [windows-strings](https://docs.rs/crate/windows-strings/0.5.1/source/) | 0.5.1 | 间接 | MIT OR Apache-2.0 |
-| [windows-sys](https://docs.rs/crate/windows-sys/0.101.0/source/) | 0.101.0 | 间接 | MIT OR Apache-2.0 |
 | [windows-sys](https://docs.rs/crate/windows-sys/0.45.0/source/) | 0.45.0 | 间接 | MIT OR Apache-2.0 |
 | [windows-sys](https://docs.rs/crate/windows-sys/0.59.0/source/) | 0.59.0 | 间接 | MIT OR Apache-2.0 |
 | [windows-sys](https://docs.rs/crate/windows-sys/0.60.2/source/) | 0.60.2 | 间接 | MIT OR Apache-2.0 |
 | [windows-sys](https://docs.rs/crate/windows-sys/0.61.2/source/) | 0.61.2 | 直接 | MIT OR Apache-2.0 |
+| [windows-sys](https://docs.rs/crate/windows-sys/0.101.0/source/) | 0.101.0 | 间接 | MIT OR Apache-2.0 |
 | [windows-targets](https://docs.rs/crate/windows-targets/0.42.2/source/) | 0.42.2 | 间接 | MIT OR Apache-2.0 |
 | [windows-targets](https://docs.rs/crate/windows-targets/0.52.6/source/) | 0.52.6 | 间接 | MIT OR Apache-2.0 |
 | [windows-targets](https://docs.rs/crate/windows-targets/0.53.5/source/) | 0.53.5 | 间接 | MIT OR Apache-2.0 |
@@ -515,6 +523,7 @@
 | [x11-dl](https://docs.rs/crate/x11-dl/2.21.0/source/) | 2.21.0 | 间接 | MIT |
 | [x11rb](https://docs.rs/crate/x11rb/0.13.2/source/) | 0.13.2 | 间接 | MIT OR Apache-2.0 |
 | [x11rb-protocol](https://docs.rs/crate/x11rb-protocol/0.13.2/source/) | 0.13.2 | 间接 | MIT OR Apache-2.0 |
+| [xattr](https://docs.rs/crate/xattr/1.7.0/source/) | 1.7.0 | 间接 | MIT OR Apache-2.0 |
 | [xkeysym](https://docs.rs/crate/xkeysym/0.2.1/source/) | 0.2.1 | 间接 | MIT OR Apache-2.0 OR Zlib |
 | [yoke](https://docs.rs/crate/yoke/0.8.4/source/) | 0.8.4 | 间接 | Unicode-3.0 |
 | [yoke-derive](https://docs.rs/crate/yoke-derive/0.8.4/source/) | 0.8.4 | 间接 | Unicode-3.0 |

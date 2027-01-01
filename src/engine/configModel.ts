@@ -316,6 +316,68 @@ export const DEFAULT_SETTINGS: AppSettings = {
   saveDirectory: null,
   theme: 'system',
   onboardingCompleted: false,
+  autoCheckUpdate: true,
+  updateMirrorUrl: null,
+}
+
+export function normalizeSettings(raw: Partial<AppSettings> | null | undefined): AppSettings {
+  return {
+    ...DEFAULT_SETTINGS,
+    ...raw,
+    theme: isThemeMode(raw?.theme) ? raw.theme : 'system',
+    shortcuts: mergeShortcutsWithDefaults(raw?.shortcuts ?? []),
+    onboardingCompleted: raw?.onboardingCompleted === true,
+    autoCheckUpdate: typeof raw?.autoCheckUpdate === 'boolean' ? raw.autoCheckUpdate : DEFAULT_SETTINGS.autoCheckUpdate,
+    updateMirrorUrl: typeof raw?.updateMirrorUrl === 'string' ? raw.updateMirrorUrl.trim() || null : null,
+  }
+}
+
+// A read started during a write may have sampled the pre-save value, even when
+// it was issued later. Protect each confirmed field through all such snapshots.
+export function createSettingsSnapshots(publish: (next: AppSettings) => void) {
+  type Field = keyof SettingsUpdateInput
+  const confirmed = new Map<Field, { write: number; through: number }>()
+  let issued = 0
+  let applied = 0
+  let current = DEFAULT_SETTINGS
+  return function beginSnapshot(patch?: SettingsUpdateInput) {
+    const sequence = ++issued
+    return (next: AppSettings): AppSettings => {
+      const fresh = sequence > applied
+      if (!fresh && !patch) return current
+      const merged = { ...(fresh ? next : current) }
+      for (const [key, { through }] of confirmed) {
+        if (sequence <= through) Object.assign(merged, { [key]: current[key] })
+      }
+      // Only the fields actually saved can override a later read. A stale
+      // theme reply, for example, must never restore an old mirror.
+      if (patch) {
+        for (const key of Object.keys(patch) as Field[]) {
+          if (patch[key] === undefined || (confirmed.get(key)?.write ?? 0) >= sequence) continue
+          confirmed.set(key, { write: sequence, through: issued })
+          Object.assign(merged, { [key]: next[key] })
+        }
+      }
+      applied = Math.max(applied, sequence)
+      current = merged
+      publish(current)
+      return current
+    }
+  }
+}
+
+// Match the desktop updater's prefix rules before saving, including in browser preview.
+export function normalizeUpdateMirror(value: string | null): string | null {
+  const raw = value?.trim()
+  if (!raw) return null
+  if (/^https:\/\/[^/]/.test(raw) && !/[\\@?#\s]/.test(raw) && new TextEncoder().encode(raw).length <= 2048) {
+    try {
+      return new URL(raw).href.replace(/\/+$/, '')
+    } catch {
+      // Show the same guidance for malformed hosts and disallowed prefixes.
+    }
+  }
+  throw new Error('请填写有效的 HTTPS 镜像前缀，不要包含凭据、查询参数或片段。')
 }
 
 export const DEFAULT_CONFIG: AppConfig = {
@@ -780,6 +842,14 @@ export function getTranslatorDisplayName(
 
 export const ONBOARDING_STEPS = ['shortcuts', 'engine', 'try'] as const
 export type OnboardingStep = 0 | 1 | 2
+
+export function onboardingStorageFailure(action: 'skip' | 'tray' | 'capture', desktop: boolean, reason: string) {
+  const dismiss = !desktop && action === 'skip'
+  return {
+    dismiss,
+    message: dismiss ? '浏览器存储不可用，仅本次跳过引导，引导状态未保存。' : `保存引导状态失败：${reason}`,
+  }
+}
 
 export function nextOnboardingStep(step: OnboardingStep): OnboardingStep {
   return (step < 2 ? step + 1 : 2) as OnboardingStep

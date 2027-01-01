@@ -16,6 +16,8 @@ export interface DisplayMonitor extends Monitor {
 }
 
 export interface CaptureReadyPayload extends Frame {
+  requestId?: string
+  sequence?: number
   monitors?: DisplayMonitor[]
   mode?: CaptureMode
 }

@@ -1,3 +1,4 @@
+import { CaptureSession, requireCanvas, type CaptureTicket, type SelectionDrag } from '../engine/captureSession'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { FloatingToolbar, pickVisibleRect, type ToolbarRect } from '../components/FloatingToolbar'
 import { HistoryDrawer } from '../components/HistoryDrawer'
@@ -26,6 +27,7 @@ import {
   cancelScrollCapture,
   detectControlAt,
   finishScrollCapture,
+  loadHistoryFrame,
   startScrollCapture,
   stepScrollCapture,
 } from '../ipc/capture'
@@ -66,15 +68,6 @@ const HANDLES: { id: ResizeHandle; x: string; y: string; cursor: string }[] = [
   { id: 'w', x: '0%', y: '50%', cursor: 'ew-resize' },
 ]
 
-interface Session {
-  mode: 'create' | 'move' | 'resize'
-  handle: ResizeHandle | null
-  start: Point
-  origin: Rect | null
-  hover: Rect | null
-  moved: boolean
-}
-
 interface HoverSnap {
   rect: Rect
   title: string
@@ -95,30 +88,13 @@ type ScrollOpPhase = 'idle' | 'starting' | 'stepping' | 'finishing' | 'cancellin
 
 type StageMode = 'desktop' | 'contained'
 
-function frameFromUrl(): Frame | null {
-  const hashQuery = location.hash.split('?')[1] ?? ''
-  const searchParams = new URLSearchParams(location.search)
-  const hashParams = new URLSearchParams(hashQuery)
-  const get = (key: string) => searchParams.get(key) ?? hashParams.get(key)
-  const frameId = get('frameId')
-  const width = Number(get('w') ?? get('width'))
-  const height = Number(get('h') ?? get('height'))
-  if (!frameId || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null
-  const format = get('format')
-  return {
-    frameId,
-    bounds: { x: Number(get('x') ?? 0), y: Number(get('y') ?? 0), width, height },
-    format: format === 'rgba' || format === 'bmp' ? format : 'png',
-  }
-}
-
 async function loadImageFromFrame(frame: Frame): Promise<HTMLCanvasElement | HTMLImageElement> {
   if (frame.format === 'rgba') {
     const data = await readRgba(frame)
     const raster = document.createElement('canvas')
     raster.width = data.width
     raster.height = data.height
-    raster.getContext('2d')?.putImageData(data, 0, 0)
+    requireCanvas(raster, data.width, data.height).putImageData(data, 0, 0)
     return raster
   }
   const response = await fetch(frameUrl(frame))
@@ -292,14 +268,12 @@ export function CaptureView() {
   const baseRef = useRef<HTMLCanvasElement>(null)
   const loupeRef = useRef<MagnifierHandle>(null)
   const frameRef = useRef<Frame | null>(null)
-  const pendingFrameIdRef = useRef<string | null>(null)
-  const sessionFrameIdRef = useRef<string | null>(null)
+  const capture = useRef(new CaptureSession()).current
+  const historyGen = useRef(0)
   const loadSeqRef = useRef(0)
   const selectionRef = useRef<Rect | null>(null)
-  const rubberRef = useRef<Rect | null>(null)
   const hoverSnapRef = useRef<HoverSnap | null>(null)
   const targetsRef = useRef<Target[]>([])
-  const sessionRef = useRef<Session | null>(null)
   const sampleRef = useRef<LoupeSample | null>(null)
   const notifyRef = useRef<(message: string) => void>(() => {})
   const copyRef = useRef<() => Promise<void>>(async () => {})
@@ -423,13 +397,12 @@ export function CaptureView() {
       view.height = 0
     }
     busy.current = false
-    sessionRef.current = null
-    rubberRef.current = null
+    capture.cancelDrag()
     sampleRef.current = null
     targetsRef.current = []
     frameRef.current = null
-    pendingFrameIdRef.current = null
-    sessionFrameIdRef.current = null
+    historyGen.current += 1
+    setToast(null)
     scrollStateRef.current = null
     commitSelection(null, true)
     setRubber(null)
@@ -445,8 +418,8 @@ export function CaptureView() {
   }
 
   const loadStandaloneFrame = useCallback(
-    async (loaded: LoadedFrameResult, label: string, previewTitle: string) => {
-      const seq = ++loadSeqRef.current
+    async (owner: CaptureTicket, valid: () => boolean, loaded: LoadedFrameResult, label: string, previewTitle: string) => {
+      if (!capture.owns(owner) || !valid()) return
       clearUiaPending()
       clearScrollTimer()
       const nextFrame: Frame = {
@@ -454,10 +427,6 @@ export function CaptureView() {
         bounds: { x: 0, y: 0, width: Math.max(1, loaded.width), height: Math.max(1, loaded.height) },
         format: 'png',
       }
-      // Backend Capture::install has already swapped the active session frameId to loaded.frameId.
-      // Sync immediately before awaiting decode so Esc / pin / OCR capture_close always matches.
-      pendingFrameIdRef.current = nextFrame.frameId
-      sessionFrameIdRef.current = nextFrame.frameId
       setStatus('正在载入画面')
       const view = baseRef.current
       if (!view) return
@@ -466,7 +435,7 @@ export function CaptureView() {
         const image = isSyntheticPreview
           ? makeSyntheticLoadedCanvas(nextFrame.bounds.width, nextFrame.bounds.height, previewTitle)
           : await loadImageFromFrame(nextFrame)
-        if (seq !== loadSeqRef.current) return
+        if (!capture.owns(owner) || !valid()) return
         const width =
           image instanceof HTMLCanvasElement
             ? image.width
@@ -479,12 +448,25 @@ export function CaptureView() {
             : image instanceof HTMLImageElement
               ? image.naturalHeight
               : nextFrame.bounds.height
-        const finalW = width || nextFrame.bounds.width
-        const finalH = height || nextFrame.bounds.height
-        view.width = finalW
-        view.height = finalH
-        const ctx = view.getContext('2d', { willReadFrequently: true })
-        ctx?.drawImage(image, 0, 0)
+        const finalW = width
+        const finalH = height
+        const ctx = requireCanvas(view, width, height)
+        const next = await capture.replace(owner, nextFrame.frameId, async () => {
+          if (isTauri()) await call('capture_commit', { source: owner, frameId: nextFrame.frameId })
+        }, target => void closeTicket(target))
+        if (!capture.owns(next)) return
+        try {
+          view.width = width
+          view.height = height
+          ctx.drawImage(image, 0, 0)
+          requireCanvas(view, width, height)
+        } catch (error) {
+          void closeTicket(next)
+          throw error
+        }
+        busy.current = false
+        scrollOpRef.current = 'idle'
+        scrollStateRef.current = null
         const resolvedFrame: Frame = {
           frameId: nextFrame.frameId,
           bounds: { x: 0, y: 0, width: finalW, height: finalH },
@@ -498,13 +480,12 @@ export function CaptureView() {
         setHistoryOpen(false)
         updateHoverSnap(null)
         setRubber(null)
-        rubberRef.current = null
         commitSelection({ x: 0, y: 0, width: finalW, height: finalH }, true)
         setBaseReady(true)
         setStatus(null)
         notify(label)
       } catch (err) {
-        if (seq === loadSeqRef.current) {
+        if (capture.owns(owner) && valid()) {
           setStatus(null)
           notify(errorText(err))
         }
@@ -531,10 +512,10 @@ export function CaptureView() {
     }
 
     async function paintSource(source: CanvasImageSource | null, next: CaptureReadyPayload) {
+      const owner = { frameId: next.frameId, sequence: next.sequence ?? 1, requestId: next.requestId ?? 'preview' }
+      if (!capture.begin(owner)) return
       const seq = ++loadSeqRef.current
       clearStage('正在载入画面', false)
-      pendingFrameIdRef.current = next.frameId
-      sessionFrameIdRef.current = next.frameId
       if (next.monitors) setMonitors(next.monitors)
       const mode = next.mode ?? 'capture'
       captureModeRef.current = mode
@@ -542,27 +523,31 @@ export function CaptureView() {
       setStageMode('desktop')
 
       const view = baseRef.current
-      if (!view) return
       try {
+        if (!view) throw new Error('截屏画布未挂载')
         const image = source ?? await loadImageFromFrame(next)
         if (!alive || seq !== loadSeqRef.current) return
         const width = image instanceof HTMLCanvasElement ? image.width : image instanceof HTMLImageElement ? image.naturalWidth : next.bounds.width
         const height = image instanceof HTMLCanvasElement ? image.height : image instanceof HTMLImageElement ? image.naturalHeight : next.bounds.height
-        view.width = width || next.bounds.width
-        view.height = height || next.bounds.height
-        const ctx = view.getContext('2d', { willReadFrequently: true })
-        ctx?.drawImage(image, 0, 0)
+        if (width !== next.bounds.width || height !== next.bounds.height) throw new Error('截屏尺寸不匹配')
+        view.width = width
+        view.height = height
+        const ctx = requireCanvas(view, width, height)
+        ctx.drawImage(image, 0, 0)
+        requireCanvas(view, width, height)
         const nextFrame: Frame = { frameId: next.frameId, bounds: next.bounds, format: next.format }
         frameRef.current = nextFrame
         setFrame(nextFrame)
         commitSelection(null, true)
         setRubber(null)
-        rubberRef.current = null
         updateHoverSnap(null)
         setBaseReady(true)
         setStatus(null)
       } catch (error) {
-        if (alive && seq === loadSeqRef.current) setStatus(errorText(error))
+        if (alive && seq === loadSeqRef.current) {
+          setStatus(errorText(error))
+          if (isTauri()) void closeTicket(owner)
+        }
       }
     }
 
@@ -574,24 +559,35 @@ export function CaptureView() {
         if (alive) targetsRef.current = preview.targets
         return
       }
+      // Ignore partial subscriptions. A snapshot taken after both listeners attach
+      // fills the cold-start gap, while a newer ready/closed event wins any race.
+      let subscribed = false
       const readyOk = await subscribe('capture:ready', (next) => {
-        if (alive) void paintSource(null, next)
+        if (alive && subscribed) void paintSource(null, next)
       })
       if (!readyOk) return
       const closedOk = await subscribe('capture:closed', (payload) => {
-        if (!alive) return
-        if (payload.frameId && pendingFrameIdRef.current && payload.frameId !== pendingFrameIdRef.current) return
+        if (!alive || !subscribed) return
+        if (!capture.closed(payload)) return
         clearStage('等待截屏帧')
       })
       if (!closedOk) return
-      const initial = frameFromUrl()
-      if (initial) await paintSource(null, initial)
-      else setStatus('等待截屏帧')
+      subscribed = true
+      const seq = loadSeqRef.current
+      try {
+        const initial = await call('capture_get_session')
+        if (!alive) return
+        if (initial) await paintSource(null, initial)
+        else if (seq === loadSeqRef.current) setStatus('等待截屏帧')
+      } catch (error) {
+        if (alive && seq === loadSeqRef.current) setStatus(errorText(error))
+      }
     }
 
     void boot()
     return () => {
       alive = false
+      if (capture.current) capture.closed(capture.current)
       loadSeqRef.current += 1
       scrollGenRef.current += 1
       finishRequestedRef.current = false
@@ -606,23 +602,44 @@ export function CaptureView() {
   }, [engine])
 
   useEffect(() => {
-    const frameId = frame?.frameId
-    if (!frameId || !isTauri() || frameId === 'preview' || stageMode !== 'desktop') return
+    const owner = capture.current
+    if (!owner || owner.frameId !== frame?.frameId || !isTauri() || !baseReady || stageMode !== 'desktop') return
+    const canvas = baseRef.current
+    try {
+      requireCanvas(canvas, canvas?.width ?? 0, canvas?.height ?? 0)
+    } catch {
+      void closeTicket(owner)
+      return
+    }
     let alive = true
-    call('capture_detect_windows', { frameId })
-      .then((targets) => {
-        if (alive && frameRef.current?.frameId === frameId) targetsRef.current = targets
+    const acknowledge = () => {
+      if (capture.owns(owner)) void call('capture_input_ack', owner).catch(() => {})
+    }
+    const acceptNative = capture.nativeHandoff(owner)
+    void call('capture_present', owner)
+      .then(({ targets, selection: initial, timings }) => {
+        if (!alive || !capture.owns(owner)) return
+        targetsRef.current = targets
+        if (timings) window.addEventListener('keydown', acknowledge, { once: true, capture: true })
+        if (initial && acceptNative()) {
+          commitSelection(initial, true)
+          const mode = captureModeRef.current
+          if (mode !== 'capture') void ocrRef.current(mode, initial)
+        }
       })
       .catch(() => {
-        if (alive && frameRef.current?.frameId === frameId) targetsRef.current = []
+        if (alive && capture.owns(owner)) void closeTicket(owner)
       })
-    return () => { alive = false }
-  }, [frame, stageMode])
+    return () => {
+      alive = false
+      window.removeEventListener('keydown', acknowledge, true)
+    }
+  }, [frame, stageMode, baseReady])
 
   useEffect(() => {
     function runUiaProbe(point: Point) {
       const current = frameRef.current
-      if (!current || selectionRef.current || sessionRef.current || scrollStateRef.current || historyOpenRef.current || stageModeRef.current !== 'desktop') {
+      if (!current || selectionRef.current || capture.drag || scrollStateRef.current || historyOpenRef.current || stageModeRef.current !== 'desktop') {
         return
       }
       if (!isTauri() || current.frameId === 'preview') {
@@ -643,7 +660,7 @@ export function CaptureView() {
             seq !== uiaSeqRef.current ||
             frameRef.current?.frameId !== probeFrameId ||
             selectionRef.current ||
-            sessionRef.current ||
+            capture.drag ||
             scrollStateRef.current ||
             historyOpenRef.current
           ) {
@@ -670,7 +687,7 @@ export function CaptureView() {
         })
         .finally(() => {
           const queued = uiaPendingPointRef.current
-          if (queued && !selectionRef.current && !sessionRef.current) {
+          if (queued && !selectionRef.current && !capture.drag) {
             uiaPendingPointRef.current = null
             scheduleUiaProbe(queued)
           }
@@ -706,6 +723,7 @@ export function CaptureView() {
     }
 
     const onMove = (event: PointerEvent) => {
+      if (capture.drag && event.pointerId !== capture.drag.pointerId) return
       const root = rootRef.current
       const current = frameRef.current
       const view = baseRef.current
@@ -733,7 +751,7 @@ export function CaptureView() {
           loupeRef.current?.hide()
         }
       }
-      const session = sessionRef.current
+      const session = capture.drag
       if (!session) {
         if (!selectionRef.current && !scrollStateRef.current && !historyOpenRef.current && !overUi && stageModeRef.current === 'desktop') {
           // Provide immediate DWM fallback if no hover yet, then refine via 60ms-throttled UIA probe
@@ -753,7 +771,7 @@ export function CaptureView() {
       if (session.mode === 'create') {
         if (selectionRef.current) commitSelection(null, true)
         const next = clampRectInside(normalizeRect(session.start.x, session.start.y, point.x, point.y), bounds)
-        rubberRef.current = next
+        session.rubber = next
         setRubber(next)
         updateHoverSnap(null)
         return
@@ -764,33 +782,23 @@ export function CaptureView() {
       engine.bounds = next
       setSelection({ ...next })
     }
-    const onUp = () => {
-      const session = sessionRef.current
-      if (!session) return
-      sessionRef.current = null
-      if (session.mode !== 'create') return
-      const drawn = rubberRef.current
-      rubberRef.current = null
+    const unwatch = capture.watchDragEnd(window, (drag, cancelled) => {
       setRubber(null)
-      let committed: Rect | null = null
-      if (!session.moved) {
-        if (session.hover && session.hover.width > 1 && session.hover.height > 1) {
-          commitSelection(session.hover, true)
-          committed = session.hover
-        }
-      } else if (drawn && drawn.width >= 2 && drawn.height >= 2) {
-        commitSelection(drawn, true)
-        committed = drawn
-      }
-      if (committed && (captureModeRef.current === 'translate' || captureModeRef.current === 'ocr')) {
-        void ocrRef.current(captureModeRef.current, committed)
-      }
-    }
+      if (!cancelled) return
+      clearUiaPending()
+      updateHoverSnap(null)
+      sampleRef.current = null
+      loupeRef.current?.hide()
+      if (drag?.origin && drag.mode !== 'create') commitSelection(drag.origin, false)
+    }, (rect) => {
+      commitSelection(rect, true)
+      const mode = captureModeRef.current
+      if (mode !== 'capture') void ocrRef.current(mode, rect)
+    })
     window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
     return () => {
       window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
+      unwatch()
     }
   }, [engine])
 
@@ -806,8 +814,12 @@ export function CaptureView() {
       const typing = document.activeElement instanceof HTMLTextAreaElement || document.activeElement instanceof HTMLInputElement
       if (event.key === 'Escape') {
         event.preventDefault()
+        if (capture.committing) {
+          void closeTicket(capture.current)
+          return
+        }
         if (historyOpenRef.current) {
-          setHistoryOpen(false)
+          dismissHistory()
           return
         }
         if (scrollStateRef.current || scrollOpRef.current !== 'idle') {
@@ -918,7 +930,9 @@ export function CaptureView() {
     ) => {
       clearScrollTimer()
       const gen = expectedGen ?? scrollGenRef.current
-      if (gen !== scrollGenRef.current) return
+      const owner = capture.current
+      const valid = () => gen === scrollGenRef.current && scrollStateRef.current?.sessionId === sessionId
+      if (!owner || !valid()) return
       // If a step IPC is currently in flight, queue finish cleanly after the step settles
       if (scrollOpRef.current === 'stepping') {
         finishRequestedRef.current = true
@@ -950,27 +964,17 @@ export function CaptureView() {
             throw err
           }
         }
-        if (gen !== scrollGenRef.current) {
-          // If backend already swapped the active capture frame before Esc, keep sessionFrameId aligned
-          if (sessionFrameIdRef.current !== null) {
-            sessionFrameIdRef.current = result.frameId
-            pendingFrameIdRef.current = result.frameId
-          }
-          return
-        }
-        scrollStateRef.current = null
-        setScrollState(null)
-        if (scrollOpRef.current === 'finishing') scrollOpRef.current = 'idle'
-        busy.current = false
-        await loadStandaloneFrame(result, `长截屏完成（${result.width} × ${result.height}）`, '滚动长截屏拼接结果')
+        if (!valid() || !capture.owns(owner)) return
+        await loadStandaloneFrame(owner, valid, result, `长截屏完成（${result.width} × ${result.height}）`, '滚动长截屏拼接结果')
       } catch (err) {
-        if (gen !== scrollGenRef.current) return
-        scrollStateRef.current = null
-        setScrollState(null)
-        notify(errorText(err))
+        if (valid() && capture.owns(owner)) notify(errorText(err))
       } finally {
-        if (scrollOpRef.current === 'finishing') scrollOpRef.current = 'idle'
-        busy.current = false
+        if (valid() && capture.owns(owner)) {
+          scrollStateRef.current = null
+          setScrollState(null)
+          scrollOpRef.current = 'idle'
+          busy.current = false
+        }
       }
     },
     [loadStandaloneFrame, notify],
@@ -984,10 +988,10 @@ export function CaptureView() {
     setScrollState((prev) => (prev && prev.sessionId === active.sessionId ? { ...prev, stepping: true } : prev))
     try {
       const step = await stepScrollCapture(active.sessionId)
-      if (scrollOpRef.current === 'stepping') scrollOpRef.current = 'idle'
       if (gen !== scrollGenRef.current || !scrollStateRef.current || scrollStateRef.current.sessionId !== active.sessionId) {
         return
       }
+      scrollOpRef.current = 'idle'
       const shouldFinish = step.finished || finishRequestedRef.current
       finishRequestedRef.current = false
       setScrollState((prev) =>
@@ -1005,10 +1009,10 @@ export function CaptureView() {
         await finishScroll(active.sessionId, active.rect, step.frameId, step.totalHeight, gen)
       }
     } catch (err) {
-      if (scrollOpRef.current === 'stepping') scrollOpRef.current = 'idle'
       if (gen !== scrollGenRef.current || !scrollStateRef.current || scrollStateRef.current.sessionId !== active.sessionId) {
         return
       }
+      scrollOpRef.current = 'idle'
       finishRequestedRef.current = false
       setScrollState((prev) =>
         prev && prev.sessionId === active.sessionId
@@ -1032,7 +1036,8 @@ export function CaptureView() {
   async function beginScrollCapture() {
     const current = frameRef.current
     const regionRaw = selectionRef.current
-    if (!current || !regionRaw || busy.current || scrollStateRef.current || scrollOpRef.current !== 'idle') return
+    const owner = capture.current
+    if (!current || !owner || owner.frameId !== current.frameId || !regionRaw || busy.current || scrollStateRef.current || scrollOpRef.current !== 'idle') return
     const region = ipcRegion(regionRaw, current)
     const physicalRect: Rect = {
       x: current.bounds.x + region.x,
@@ -1045,7 +1050,7 @@ export function CaptureView() {
     finishRequestedRef.current = false
     busy.current = true
     try {
-      const session = await startScrollCapture(physicalRect)
+      const session = await startScrollCapture(physicalRect, owner)
       if (gen !== scrollGenRef.current) {
         // Cancelled / Esc / closed while startScrollCapture was in flight: clean up backend session immediately
         void cancelScrollCapture(session.sessionId).catch(() => {})
@@ -1068,16 +1073,23 @@ export function CaptureView() {
     } catch (err) {
       if (gen === scrollGenRef.current) notify(errorText(err))
     } finally {
-      if (scrollOpRef.current === 'starting') scrollOpRef.current = 'idle'
-      busy.current = false
+      if (capture.owns(owner) && gen === scrollGenRef.current) {
+        scrollOpRef.current = 'idle'
+        busy.current = false
+      }
     }
   }
 
   async function cancelActiveScroll(silent = false) {
+    if (capture.committing) return closeTicket(capture.current)
     const active = scrollStateRef.current
     const hadInFlight = scrollOpRef.current !== 'idle'
     // Invalidate generation immediately so any in-flight start/step/finish discards its late response
-    scrollGenRef.current += 1
+    const gen = ++scrollGenRef.current
+    const owner = capture.current
+    busy.current = false
+    scrollOpRef.current = 'idle'
+    setStatus(null)
     finishRequestedRef.current = false
     clearScrollTimer()
     scrollStateRef.current = null
@@ -1089,11 +1101,11 @@ export function CaptureView() {
     scrollOpRef.current = 'cancelling'
     try {
       await cancelScrollCapture(active.sessionId)
-      if (!silent) notify('已取消滚动长截屏')
+      if (!silent && gen === scrollGenRef.current && capture.owns(owner)) notify('已取消滚动长截屏')
     } catch (err) {
-      if (!silent) notify(errorText(err))
+      if (!silent && gen === scrollGenRef.current && capture.owns(owner)) notify(errorText(err))
     } finally {
-      if (scrollOpRef.current === 'cancelling') scrollOpRef.current = 'idle'
+      if (gen === scrollGenRef.current && capture.owns(owner)) scrollOpRef.current = 'idle'
     }
   }
   cancelScrollRef.current = cancelActiveScroll
@@ -1143,10 +1155,10 @@ export function CaptureView() {
     }
   }
 
-  function beginSession(mode: Session['mode'], event: { clientX: number; clientY: number }, handle: ResizeHandle | null) {
+  function beginSession(mode: SelectionDrag['mode'], event: Pick<PointerEvent, 'clientX' | 'clientY' | 'button' | 'pointerId'>, handle: ResizeHandle | null) {
     const current = frameRef.current
     const root = rootRef.current
-    if (!current || !root || scrollStateRef.current) return
+    if (!current || !root || scrollStateRef.current || event.button !== 0 || capture.drag) return
     clearUiaPending()
     const box = root.getBoundingClientRect()
     const start = {
@@ -1157,58 +1169,94 @@ export function CaptureView() {
       hoverSnapRef.current?.rect ??
       findDwmTarget(start, current)?.rect ??
       null
-    sessionRef.current = {
+    capture.beginDrag(event, {
       mode,
       handle,
       start,
       origin: selectionRef.current ? { ...selectionRef.current } : null,
       hover: hoverHit,
-      moved: false,
-    }
+    })
   }
 
-  async function closeCapture() {
-    if (scrollStateRef.current || scrollOpRef.current !== 'idle') {
-      await cancelActiveScroll(true)
-    }
-    const targetFrameId = sessionFrameIdRef.current ?? frameRef.current?.frameId ?? pendingFrameIdRef.current ?? ''
-    if (!isTauri() || targetFrameId === 'preview' || targetFrameId.startsWith('preview-')) {
+  async function closeTicket(ticket: CaptureTicket | null) {
+    if (!capture.owns(ticket)) return
+    if (!isTauri()) {
       commitSelection(null, true)
       setHistoryOpen(false)
       notify('已取消')
       return
     }
-    clearStage(null)
+    const target = capture.takeClose(ticket)
+    if (!target) return
+    // Suppress duplicate input immediately, but keep the canvas and its owner
+    // until either capture:closed or the command acknowledges the native hide.
     try {
-      await call('capture_close', { frameId: targetFrameId })
-    } catch (error) {
-      notify(errorText(error))
+      await call('capture_close', target)
+      if (capture.closed(target)) clearStage(null)
+    } catch {
+      if (capture.closeFailed(target)) {
+        busy.current = false
+        notify('未能隐藏截屏窗口，请再次按 Esc')
+      }
     }
   }
 
-  async function withSelection(task: (current: Frame, region: Rect, previewMode: boolean) => Promise<void>) {
+  async function closeCapture() {
+    const target = capture.current
+    if (!target) return
+    if (!capture.committing && (scrollStateRef.current || scrollOpRef.current !== 'idle')) await cancelActiveScroll(true)
+    await closeTicket(target)
+  }
+
+  async function withSelection(task: (current: Frame, region: Rect, previewMode: boolean, owner: CaptureTicket) => Promise<void>) {
     const current = frameRef.current
+    const owner = capture.current
     const region = selectionRef.current
-    if (!current || !region || busy.current) return
+    if (!owner || !current || current.frameId !== owner.frameId || !region || busy.current || scrollStateRef.current) return
     const previewMode = !isTauri() || current.frameId === 'preview' || current.frameId.startsWith('preview-')
     busy.current = true
     try {
-      await task(current, ipcRegion(region, current), previewMode)
+      await task(current, ipcRegion(region, current), previewMode, owner)
     } catch (error) {
-      notify(errorText(error))
+      if (capture.owns(owner)) notify(errorText(error))
     } finally {
-      busy.current = false
+      if (capture.owns(owner)) busy.current = false
+    }
+  }
+
+  function dismissHistory() {
+    historyGen.current += 1
+    historyOpenRef.current = false
+    setHistoryOpen(false)
+    setStatus(null)
+  }
+
+  async function selectHistory(item: HistoryItem) {
+    const owner = capture.current
+    if (!owner || owner.frameId !== frameRef.current?.frameId || busy.current || scrollStateRef.current) return
+    const gen = ++historyGen.current
+    const valid = () => historyGen.current === gen && historyOpenRef.current
+    busy.current = true
+    try {
+      const loaded = await loadHistoryFrame(item.id, owner)
+      if (!capture.owns(owner) || !valid()) return
+      await loadStandaloneFrame(owner, valid, loaded, `已载入历史截图（${loaded.width} × ${loaded.height}）`, `历史截图 · ${item.source}`)
+    } catch (error) {
+      if (capture.owns(owner) && valid()) notify(errorText(error))
+    } finally {
+      if (capture.owns(owner)) busy.current = false
     }
   }
 
   async function copySelection() {
-    await withSelection(async (current, region, previewMode) => {
+    await withSelection(async (current, region, previewMode, owner) => {
       const view = baseRef.current
       const beautifyActive = beautify.enabled
       const needsComposite = engine.items.length > 0 || beautifyActive
       if (previewMode) {
         if (view && typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
           const png = await exportCompositedPng(view, region, engine.items, beautifyActive ? beautify : null)
+          if (!capture.owns(owner)) return
           try {
             await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob(png) })])
             notify(beautifyActive ? '浏览器预览：已复制美化后的图像' : '浏览器预览：已复制到剪贴板')
@@ -1235,24 +1283,26 @@ export function CaptureView() {
             ),
           )
         : undefined
+      if (!capture.owns(owner)) return
       await call(
         'capture_save_clipboard',
         png
-          ? { frameId: current.frameId, region: exportRegion, pngBytes: png }
-          : { frameId: current.frameId, region },
+          ? { capture: owner, frameId: current.frameId, region: exportRegion, pngBytes: png }
+          : { capture: owner, frameId: current.frameId, region },
       )
-      notify(beautifyActive ? '已复制美化后的图像' : png ? '已复制标注后的图像' : '已复制到剪贴板')
+      if (capture.owns(owner)) notify(beautifyActive ? '已复制美化后的图像' : png ? '已复制标注后的图像' : '已复制到剪贴板')
     })
   }
 
   async function saveSelection() {
-    await withSelection(async (current, region, previewMode) => {
+    await withSelection(async (current, region, previewMode, owner) => {
       const view = baseRef.current
       const beautifyActive = beautify.enabled
       const needsComposite = engine.items.length > 0 || beautifyActive
       if (previewMode) {
         if (view) {
           const png = await exportCompositedPng(view, region, engine.items, beautifyActive ? beautify : null)
+          if (!capture.owns(owner)) return
           downloadPng(png, beautifyActive ? 'SnapInk_beautified.png' : 'SnapInk_preview.png')
           notify(beautifyActive ? '浏览器预览：已下载美化 PNG' : '浏览器预览：已下载 PNG')
           return
@@ -1275,18 +1325,19 @@ export function CaptureView() {
             ),
           )
         : undefined
+      if (!capture.owns(owner)) return
       const path = await call(
         'capture_save_file',
         png
-          ? { selection: { frameId: current.frameId, region: exportRegion }, format: 'png', pngBytes: png }
-          : { selection: { frameId: current.frameId, region }, format: 'png' },
+          ? { capture: owner, selection: { frameId: current.frameId, region: exportRegion }, format: 'png', pngBytes: png }
+          : { capture: owner, selection: { frameId: current.frameId, region }, format: 'png' },
       )
-      notify(`已保存 ${path}`)
+      if (capture.owns(owner)) notify(`已保存 ${path}`)
     })
   }
 
   async function pinSelection() {
-    await withSelection(async (current, region, previewMode) => {
+    await withSelection(async (current, region, previewMode, owner) => {
       const view = baseRef.current
       const beautifyActive = beautify.enabled
       const needsComposite = engine.items.length > 0 || beautifyActive
@@ -1294,6 +1345,7 @@ export function CaptureView() {
         if (view) {
           const pinId = `preview-${Date.now().toString(36)}`
           const png = await exportCompositedPng(view, region, engine.items, beautifyActive ? beautify : null)
+          if (!capture.owns(owner)) return
           await savePinImage({ pinId, png, frameId: current.frameId, region, width: region.width, height: region.height })
           notify('浏览器预览：已缓存贴图，可切换到 #pin 查看')
           return
@@ -1316,23 +1368,22 @@ export function CaptureView() {
             ),
           )
         : undefined
+      if (!capture.owns(owner)) return
       await call(
         'pin_create',
         png
-          ? { frameId: current.frameId, region: exportRegion, pngBytes: png }
-          : { frameId: current.frameId, region },
+          ? { capture: owner, frameId: current.frameId, region: exportRegion, pngBytes: png }
+          : { capture: owner, frameId: current.frameId, region },
       )
-      notify('已创建贴图')
-      const closeId = sessionFrameIdRef.current ?? current.frameId ?? ''
-      clearStage(null)
-      await call('capture_close', { frameId: closeId })
+      await closeTicket(owner)
     })
   }
 
   async function openSelectionInOcr(initialTab: 'ocr' | 'translate', explicitRegion?: Rect) {
     const current = frameRef.current
     const regionRaw = explicitRegion ?? selectionRef.current
-    if (!current || !regionRaw || busy.current) return
+    const owner = capture.current
+    if (!current || !owner || owner.frameId !== current.frameId || !regionRaw || busy.current || scrollStateRef.current) return
     const region = ipcRegion(regionRaw, current)
     const previewMode = !isTauri() || current.frameId === 'preview' || current.frameId.startsWith('preview-')
     const view = baseRef.current
@@ -1344,6 +1395,7 @@ export function CaptureView() {
         (previewMode || engine.items.length > 0) && view
           ? await exportCompositedPng(view, region, engine.items)
           : null
+      if (!capture.owns(owner)) return
       if (previewMode) {
         const previewFrameId = `ocr-${Date.now().toString(36)}`
         if (pngBytes) {
@@ -1372,6 +1424,7 @@ export function CaptureView() {
         pngBytes
           ? {
               frameId: current.frameId,
+              capture: owner,
               pngBytes: Array.from(pngBytes),
               x: originX,
               y: originY,
@@ -1382,6 +1435,7 @@ export function CaptureView() {
             }
           : {
               frameId: current.frameId,
+              capture: owner,
               rect: region,
               x: originX,
               y: originY,
@@ -1391,13 +1445,11 @@ export function CaptureView() {
               source: 'capture',
             },
       )
-      const closeId = sessionFrameIdRef.current ?? current.frameId ?? ''
-      clearStage(null)
-      await call('capture_close', { frameId: closeId })
+      await closeTicket(owner)
     } catch (error) {
-      notify(errorText(error))
+      if (capture.owns(owner)) notify(errorText(error))
     } finally {
-      busy.current = false
+      if (capture.owns(owner)) busy.current = false
     }
   }
 
@@ -1594,7 +1646,7 @@ export function CaptureView() {
           aria-pressed={historyOpen}
           title="打开截图历史抽屉"
           onPointerDown={(event) => event.stopPropagation()}
-          onClick={() => setHistoryOpen((prev) => !prev)}
+          onClick={() => historyOpenRef.current ? dismissHistory() : setHistoryOpen(true)}
         >
           <ToolIcon name="history" />
           <span>历史</span>
@@ -1778,7 +1830,7 @@ export function CaptureView() {
             aria-label="历史记录"
             title="截图历史"
             aria-pressed={historyOpen}
-            onClick={() => setHistoryOpen((prev) => !prev)}
+            onClick={() => historyOpenRef.current ? dismissHistory() : setHistoryOpen(true)}
           >
             <ToolIcon name="history" />
           </button>
@@ -1793,16 +1845,11 @@ export function CaptureView() {
       )}
 
       <HistoryDrawer
+        key={frame?.frameId}
         open={historyOpen}
-        onClose={() => setHistoryOpen(false)}
-        onNotify={notify}
-        onSelectFrame={(loaded: LoadedFrameResult, item: HistoryItem) => {
-          void loadStandaloneFrame(
-            loaded,
-            `已载入历史截图（${loaded.width} × ${loaded.height}）`,
-            `历史截图 · ${item.source}`,
-          )
-        }}
+        onClose={dismissHistory}
+        onNotify={(message) => { if (frame && capture.current?.frameId === frame.frameId) notify(message) }}
+        onSelectFrame={selectHistory}
       />
 
       {toast && <div className="toast glass">{toast}</div>}

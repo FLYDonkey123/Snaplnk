@@ -9,6 +9,8 @@ function Glyph({ children }: { children: ReactNode }) {
 }
 
 export function ToolIcon({ name }: { name: string }) {
+  if (name === 'info') return <Glyph><circle cx="8" cy="8" r="5.6" /><path d="M8 7.5v3.6M8 5h.01" /></Glyph>
+  if (name === 'bug') return <Glyph><rect x="4.5" y="5.5" width="7" height="8" rx="3.5" /><path d="M6 5.5V4.3a2 2 0 0 1 4 0v1.2M2 5l2.5 2M14 5l-2.5 2M2 9h2.5M14 9h-2.5M2 13l2.8-2M14 13l-2.8-2M8 10v3" /></Glyph>
   if (name === 'select') return <Glyph><path d="M4 2.5 12 8.2 8.4 8.8 10.2 13 8.6 13.7 6.8 9.5 4 11.8z" /></Glyph>
   if (name === 'rect') return <Glyph><rect x="2.5" y="3.5" width="11" height="9" rx="1" /></Glyph>
   if (name === 'ellipse') return <Glyph><ellipse cx="8" cy="8" rx="5.5" ry="4" /></Glyph>
