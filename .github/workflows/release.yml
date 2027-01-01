@@ -89,7 +89,14 @@ jobs:
             $install = Start-Process -FilePath $setup -ArgumentList '/silent', '/install' -PassThru -Wait -WindowStyle Hidden
             if ($install.ExitCode) { throw 'WebView2 preparation failed on the runner' }
           }
-      - name: Check NSIS size and prepare portable ZIP and latest.json
+      - name: Check NSIS size and prepare portable ZIP
+        shell: pwsh
+        run: |
+          # Run the extracted binaries without giving them the release token.
+          $sevenZip = (Get-Command 7z.exe -CommandType Application -ErrorAction Stop).Source
+          Write-Host "7-Zip $((Get-Item -LiteralPath $sevenZip).VersionInfo.ProductVersion)"
+          ./scripts/package-windows.ps1 -SevenZip $sevenZip -ExpectedRepository $env:GITHUB_REPOSITORY
+      - name: Prepare release notes and latest.json
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -97,18 +104,19 @@ jobs:
           $release = 'src-tauri/target/release'
           $name = "SnapInk_$($env:VERSION)_x64-setup.exe"
           $installer = Get-Item -LiteralPath "$release/bundle/nsis/$name" -ErrorAction Stop
-          $signature = (Get-Content -LiteralPath "$($installer.FullName).sig" -Raw -ErrorAction Stop).Trim()
-          if (!$signature) { throw 'Missing updater signature' }
-          # Enforce 10 MiB, inspect both payloads and verify their runtime checks before publishing.
-          ./scripts/package-windows.ps1 -ExpectedRepository $env:GITHUB_REPOSITORY
+          $signature = [IO.File]::ReadAllText("$($installer.FullName).sig").Trim()
+          if (!$signature -or $signature -match '\s') { throw 'Expected a single nonempty updater signature' }
+          [void][Convert]::FromBase64String($signature)
           $notes = gh api --method POST "repos/$env:GITHUB_REPOSITORY/releases/generate-notes" -f "tag_name=$env:GITHUB_REF_NAME" --jq .body
           if ($LASTEXITCODE) { throw 'Could not generate release notes' }
-          $notes = $notes -join [Environment]::NewLine
-          $notes | Set-Content "$release/notes.md" -Encoding utf8NoBOM
+          # Empty first-release notes must still produce a notes file and a JSON string.
+          $notes = ($notes -join [Environment]::NewLine).Trim()
+          if (!$notes) { $notes = "SnapInk $env:GITHUB_REF_NAME" }
+          Set-Content -LiteralPath "$release/notes.md" -Value $notes -Encoding utf8NoBOM
           $manifest = @{
             version = $env:VERSION
             notes = $notes
-            pub_date = [DateTimeOffset]::UtcNow.ToString('o')
+            pub_date = [DateTime]::UtcNow.ToString('o')
             platforms = @{
               'windows-x86_64' = @{
                 signature = $signature
@@ -116,20 +124,34 @@ jobs:
               }
             }
           }
-          $manifest | ConvertTo-Json -Depth 5 | Set-Content "$release/latest.json" -Encoding utf8NoBOM
+          $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath "$release/latest.json" -Encoding utf8NoBOM
       - name: Verify the final bytes, update manifest and signed version
+        shell: pwsh
         env:
           SNAPINK_RELEASE_DIR: ${{ github.workspace }}/src-tauri/target/release
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib verify_signed_release -- --ignored
+        run: |
+          # Cargo also exits successfully when a filter matches zero tests.
+          $result = cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- --ignored --exact updater::tests::verify_signed_release --color never
+          $code = $LASTEXITCODE
+          $result
+          if ($code -ne 0 -or !($result -match '^test result: ok\. 1 passed;')) {
+            throw 'Signed release verification did not pass exactly once'
+          }
       - name: Publish the verified assets together
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: '1'
         run: |
           $release = 'src-tauri/target/release'
           $installer = "$release/bundle/nsis/SnapInk_$($env:VERSION)_x64-setup.exe"
           $portable = "$release/SnapInk_$($env:VERSION)_x64-portable.zip"
-          $assets = @($installer, "$installer.sig", $portable, "$release/latest.json")
-          $flags = @('--verify-tag', '--title', "SnapInk $env:GITHUB_REF_NAME", '--notes-file', "$release/notes.md")
+          $assets = @($installer, "${installer}.sig", $portable, "$release/latest.json")
+          foreach ($path in $assets) {
+            $file = Get-Item -LiteralPath $path -ErrorAction Stop
+            if ($file.PSIsContainer -or !$file.Length) { throw "Invalid release asset $path" }
+          }
+          $flags = @('--repo', $env:GITHUB_REPOSITORY, '--verify-tag', '--title', "SnapInk $env:GITHUB_REF_NAME", '--notes-file', "$release/notes.md")
           if ($env:VERSION.Contains('-')) { $flags += '--prerelease' }
           gh release create $env:GITHUB_REF_NAME @flags @assets
+          if ($LASTEXITCODE) { throw 'GitHub release creation or asset upload failed' }
