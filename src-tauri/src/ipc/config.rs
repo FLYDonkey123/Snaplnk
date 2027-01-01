@@ -306,11 +306,13 @@ fn register(app: &AppHandle, action: &Action, key: Key) -> Reply<()> {
         Action::Ocr => "ocr",
         Action::Annotation => "annotation",
         Action::SelectionTranslate => "selectionTranslate",
+        Action::InputTranslate => "inputTranslate",
+        Action::PinClickThrough => "pinClickThrough",
     };
     app.global_shortcut()
         .on_shortcut(key, move |app, _, event| {
             if event.state() == ShortcutState::Pressed {
-                crate::windows::dispatch(app, label)
+                crate::windows::dispatch(app, label, super::capture::Trigger::Hotkey)
             }
         })
         .map_err(|_| {
@@ -392,6 +394,24 @@ impl Bindings {
     }
 }
 type ActiveBindings = std::sync::Mutex<Bindings>;
+
+pub(super) fn pin_exit_key(app: &AppHandle) -> Option<String> {
+    let store = app.try_state::<Store>()?;
+    let data = lock(&store).ok()?;
+    let shortcut = data
+        .settings
+        .settings
+        .shortcuts
+        .iter()
+        .find(|s| s.action == Action::PinClickThrough)?;
+    let key = parse_key(shortcut).ok()?;
+    let bindings = app.try_state::<ActiveBindings>()?;
+    let active = bindings.lock().ok()?;
+    active
+        .owned(&shortcut.action)
+        .contains(&key)
+        .then(|| shortcut.accelerator.clone())
+}
 
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     let store = Store::open(app.path().app_config_dir()?.join("config.json"));

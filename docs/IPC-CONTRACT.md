@@ -15,7 +15,7 @@
 | 命令 | input | 返回及语义 |
 |---|---|---|
 | capture_get_monitors | — | Monitor[] |
-| capture_start | {mode,monitorId?} | Frame，mode 取 capture、ocr、translate，省略显示器时重抓虚拟桌面 |
+| capture_start | {mode,monitorId?} | Frame，mode 取 capture、ocr、translate，省略显示器时抓取虚拟桌面，仅同模式全局热键重复触发时保留当前帧与选区。托盘与显式 IPC 均请求新帧，包括未指定 monitorId 的请求 |
 | capture_get_session | — | 仅限截屏窗口，返回当前 Frame 加 {requestId,sequence,monitors:Display[],mode}，无会话时返回 null |
 | capture_present | CaptureSource | {targets:Target[],selection:Rect或null,timings:boolean}，仅在有效画布完成解码后确认。selection 为冷启动原生拖选结果，相对帧原点 |
 | capture_commit | {source:CaptureSource,frameId} | —，只允许已呈现的源帧接纳对应候选帧，成功后保留 requestId 和 sequence，换用新 frameId |
@@ -27,7 +27,7 @@
 | capture_close | CaptureSource | —，仅限截屏窗口。拒绝缺失、空白、过期或不匹配的目标 |
 | pin_create | Selected | {pinId}，贴图独立持帧，pinId 同时为帧 ID |
 | pin_set_opacity | {pinId,opacity} | —，Windows 将有限数值限制到 0.15–1 |
-| pin_set_click_through | {pinId,enabled:boolean} | — |
+| pin_set_click_through | {pinId,enabled:boolean} | —，通知对应窗口 pin:click-through，载荷 {enabled,exitKey:string或null} |
 | pin_close | {pinId} | —，重复关闭安全 |
 | pin_toggle_all | — | boolean，切换后的期望可见状态。滚动截屏从遮挡到抓帧结束期间，显示请求延后，最后一次切换生效。无贴图时尝试从剪贴板创建 |
 
@@ -121,7 +121,9 @@ Windows 离线识字在解码前按提交顺序准入。最多 1 项处理、3 �
 
 ## 设置
 
-Shortcut = `{action:"capture"|"pin"|"annotation"|"translate"|"ocr"|"selectionTranslate",accelerator}`。Settings = `{language,saveDirectory:string|null,theme:"system"|"light"|"dark",shortcuts:Shortcut[],autostart:boolean,onboardingCompleted:boolean,autoCheckUpdate:boolean,updateMirrorUrl:string|null}`。旧配置保留既有绑定并补入 Alt+Q，缺少引导标记时视为已完成。默认开启启动检查，已配置仓库与签名公钥时才联网。
+inputTranslate 打开并聚焦 translate 窗口。pinClickThrough 优先解除所有已穿透贴图并聚焦，否则开启聚焦贴图的穿透，无焦点时选最新贴图。exitKey 仅在开启且注册成功时提供，缺失时可从托盘恢复。
+
+Shortcut = `{action:"capture"|"pin"|"annotation"|"translate"|"ocr"|"selectionTranslate"|"inputTranslate"|"pinClickThrough",accelerator}`。Settings = `{language,saveDirectory:string|null,theme:"system"|"light"|"dark",shortcuts:Shortcut[],autostart:boolean,onboardingCompleted:boolean,autoCheckUpdate:boolean,updateMirrorUrl:string|null}`。旧配置保留既有绑定，按顺序尾追加缺失的划词翻译 Alt+Q、输入翻译 Ctrl+Alt+I 和贴图穿透 Ctrl+Alt+P，已有绑定优先，缺少引导标记时视为已完成。默认开启启动检查，已配置仓库与签名公钥时才联网。
 
 | 命令 | input | 返回及语义 |
 |---|---|---|

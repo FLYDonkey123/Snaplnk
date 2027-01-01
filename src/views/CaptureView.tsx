@@ -1272,6 +1272,8 @@ export function CaptureView() {
           if (!capture.owns(owner)) return
           try {
             await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob(png) })])
+            if (!capture.owns(owner)) return
+            await closeTicket(owner)
             notify(beautifyActive ? '浏览器预览：已复制美化后的图像' : '浏览器预览：已复制到剪贴板')
             return
           } catch {
@@ -1303,7 +1305,7 @@ export function CaptureView() {
           ? { capture: owner, frameId: current.frameId, region: exportRegion, pngBytes: png }
           : { capture: owner, frameId: current.frameId, region },
       )
-      if (capture.owns(owner)) notify(beautifyActive ? '已复制美化后的图像' : png ? '已复制标注后的图像' : '已复制到剪贴板')
+      await closeTicket(owner)
     })
   }
 

@@ -1,14 +1,20 @@
 # SnapInk（瞬墨）
 
-Windows x64 上的托盘截屏、批注和翻译工具。**v0.3.0** 首次运行显示三步引导，之后从托盘或快捷键进入各项功能。
+Windows x64 上的托盘截屏、批注和翻译工具。**v0.3.1** 首次运行显示三步引导，之后从托盘或快捷键进入各项功能。
 
-从可信发布方的 GitHub Releases 选择 `SnapInk_0.3.0_x64-setup.exe` 按当前用户安装，或**完整解压** `SnapInk_0.3.0_x64-portable.zip` 后运行 `snapink.exe`。请保留同目录下的 `onnxruntime.dll` 和许可文件。便携版免安装，仍会使用系统应用数据目录和凭据管理器。要保持免安装方式，请下载新版 ZIP 替换程序，内置更新会启动 NSIS 安装器。
+从可信发布方的 GitHub Releases 选择 `SnapInk_0.3.1_x64-setup.exe` 按当前用户安装，或**完整解压** `SnapInk_0.3.1_x64-portable.zip` 后运行 `snapink.exe`。请保留同目录下的 `onnxruntime.dll` 和许可文件。便携版免安装，仍会使用系统应用数据目录和凭据管理器。要保持免安装方式，请下载新版 ZIP 替换程序，内置更新会启动 NSIS 安装器。
 
 ## 系统要求与启动检查
 
 - 支持 Windows 10 22H2（19045）或 Windows 11 的 x64 环境。界面需要 [Microsoft Edge WebView2 Evergreen](https://developer.microsoft.com/microsoft-edge/webview2/)，缺失时请安装 Evergreen x64 再启动。
 - 本地 OCR 使用 [微软 ONNX Runtime 1.24.2 CPU 版](https://github.com/microsoft/onnxruntime/releases/tag/v1.24.2)，无需 DirectML。若出现加载失败，请从微软[下载并安装或修复 Visual C++ v14 x64](https://aka.ms/vc14/vc_redist.x64.exe)，参见[官方运行库说明](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170)。程序包不捆绑 VC++、DirectML 或 WebView2 运行库。请勿从第三方 DLL 站点补文件。
 - NSIS 安装完成后和两种版本的主程序启动前都会检查环境。仅 OCR 组件不可用时，截图等功能仍可使用。可在程序目录的 PowerShell 执行 `(Start-Process .\snapink.exe -ArgumentList '--check-runtime' -Wait -PassThru).ExitCode` 静默检查。返回 `0` 表示通过，`10` 表示缺少 WebView2，`11` 表示 OCR 组件缺失或摘要不匹配，需完整解压或重装，`12` 表示组件无法加载，需检查系统与微软运行库。
+
+## v0.3.1 更新
+
+- 在「关于与更新」点击 MIT 开源许可，离线阅读主许可、第三方许可和声明。按 Esc 返回。
+- 重复按 F1 保留冻结画面和选区。点击复制或按 Enter、Ctrl+C 成功后自动退出，失败时保留选区。
+- 划词气泡可从顶栏、底栏和上下边框拖动，正文可选中复制。
 
 ## v0.3.0 新功能
 
@@ -32,6 +38,8 @@ Windows x64 上的托盘截屏、批注和翻译工具。**v0.3.0** 首次运行
 | Alt+T | 框选后进入截屏翻译，支持原图覆盖、对照阅读和译文贴图 |
 | Alt+O | 框选后识别文字 |
 | Alt+Q | 翻译当前应用中选中的文字，弹出划词气泡 |
+| Ctrl+Alt+I | 打开并聚焦输入翻译窗口 |
+| Ctrl+Alt+P | 有穿透贴图时全部恢复并聚焦，否则为当前聚焦的贴图开启穿透，无焦点时选最新一张 |
 
 贴图支持独立移动、调节透明度和鼠标穿透。批注支持透明背景、白板、黑板和带笔迹截屏。热键冲突时可通过托盘进入设置并更换组合键。登录时静默自启可在设置中开启。
 
@@ -105,7 +113,7 @@ npx tauri build --bundles nsis --config src-tauri/tauri.unsigned.conf.json -- --
 | Secret | `TAURI_SIGNING_PRIVATE_KEY` | `snapink.key` 的完整文本 |
 | Secret | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 生成密钥时设置的密码 |
 
-3. 使 `package.json`、`package-lock.json` 的顶层与 `packages[""]`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 与 Cargo.lock 根包版本一致。CI 和发布流程均执行 `scripts/check-release.mjs` 核对版本和随包许可。确认仓库已启用 Issues，默认分支包含 [.github/ISSUE_TEMPLATE](.github/ISSUE_TEMPLATE) 的两份表单。提交并推送代码，再推送匹配标签，如 `git tag v0.3.0` 和 `git push origin v0.3.0`。仓库须允许 Actions 写入 Releases。
+3. 使 `package.json`、`package-lock.json` 的顶层与 `packages[""]`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 与 Cargo.lock 根包版本一致。CI 和发布流程均执行 `scripts/check-release.mjs` 核对版本和随包许可。确认仓库已启用 Issues，默认分支包含 [.github/ISSUE_TEMPLATE](.github/ISSUE_TEMPLATE) 的两份表单。提交并推送代码，再推送匹配标签，如 `git tag v0.3.1` 和 `git push origin v0.3.1`。仓库须允许 Actions 写入 Releases。
 4. [release.yml](.github/workflows/release.yml) 在 Windows x64 上检查版本、Rust 许可、TypeScript、前端构建、Rust 格式与测试。随后 Tauri CLI 构建 NSIS，Tauri CLI 为安装包签名。流水线限制安装包不超过 10 MiB，生成 ZIP 与 `latest.json`，用所配公钥验证安装包和签名中的版本，再将安装包、`.sig`、便携 ZIP、清单一并发布。预发布标签不会替换稳定版更新源。
 
 Actions 自动注入当前 `github.repository`，不会加载本地无签名发行配置。本地可信构建可在编译前设置 `$env:SNAPINK_GITHUB_REPO = 'owner/repo'`，或在 [tauri.conf.json](src-tauri/tauri.conf.json) 指定完整的 GitHub Releases 更新清单端点。`plugins.updater.pubkey` 默认为空，构建变量 `SNAPINK_UPDATER_PUBKEY` 可覆写该槽位。仓库与公钥均在编译时确定，启动时的环境变量不能改写。`requireSignedVersion` 要求签名绑定发布版本。

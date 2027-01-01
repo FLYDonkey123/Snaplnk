@@ -228,18 +228,18 @@ mod tests {
         ] {
             assert!(serde_json::from_value::<Input>(bad.clone()).is_err());
             let mut with_version = bad;
-            with_version["expectedVersion"] = "0.3.0".into();
+            with_version["expectedVersion"] = "0.3.1".into();
             assert!(serde_json::from_value::<InstallInput>(with_version).is_err());
         }
         assert!(
             serde_json::from_value::<InstallInput>(json!({"requestId":check.request_id})).is_err()
         );
         let input = serde_json::from_value::<InstallInput>(json!({
-            "requestId":install.request_id, "expectedVersion":"0.3.0", "mirrorUrl":null
+            "requestId":install.request_id, "expectedVersion":"0.3.1", "mirrorUrl":null
         }))
         .unwrap();
         assert_eq!(input.request.request_id, install.request_id);
         assert_eq!(input.request.mirror_url, Some(None));
-        assert_eq!(input.expected_version, "0.3.0");
+        assert_eq!(input.expected_version, "0.3.1");
     }
 }

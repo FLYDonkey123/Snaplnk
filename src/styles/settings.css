@@ -1186,3 +1186,17 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.license-dialog {
+  width: min(680px, 92vw);
+  padding: 18px;
+  border: 1px solid var(--stroke);
+  border-radius: var(--radius);
+  color: var(--fg);
+  background: var(--bg-solid);
+  box-shadow: var(--shadow);
+}
+.license-dialog::backdrop { background: rgb(0 0 0 / 35%); }
+.license-dialog .about-text { margin-top: 12px; max-height: 62vh; }
+.license-dialog .btn:last-child { margin-left: auto; }
+.about-title button.badge { cursor: pointer; }

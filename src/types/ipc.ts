@@ -2,7 +2,7 @@
 export type FrameFormat = "rgba" | "png" | "bmp"
 export type CaptureMode = "capture" | "translate" | "ocr"
 export type AnnotationMode = "draw" | "passthrough"
-export type Action = "capture" | "pin" | "annotation" | "translate" | "ocr" | "selectionTranslate"
+export type Action = "capture" | "pin" | "annotation" | "translate" | "ocr" | "selectionTranslate" | "inputTranslate" | "pinClickThrough"
 export type ModelState = "missing" | "not_downloaded" | "downloading" | "ready" | "failed" | "error"
 export type OcrProfile = "mobile" | "server"
 export type ThemeMode = "system" | "light" | "dark"
@@ -475,6 +475,7 @@ export interface Events {
   "capture:closed": CaptureSource
   "pin:created": PinRef
   "pin:closed": PinRef
+  "pin:click-through": { enabled: boolean, exitKey: string | null }
   "annotation:mode": ModeChange
   "translation:chunk": StreamChunk
   "ocr:status": OcrStatus

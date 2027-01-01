@@ -302,6 +302,8 @@ export const ACTION_META: readonly { action: Action; label: string; defaultAccel
   { action: 'translate', label: '截屏翻译', defaultAccelerator: 'Alt+T' },
   { action: 'ocr', label: '截屏识字', defaultAccelerator: 'Alt+O' },
   { action: 'selectionTranslate', label: '划词翻译', defaultAccelerator: 'Alt+Q' },
+  { action: 'inputTranslate', label: '输入翻译', defaultAccelerator: 'Ctrl+Alt+I' },
+  { action: 'pinClickThrough', label: '贴图穿透', defaultAccelerator: 'Ctrl+Alt+P' },
 ]
 
 export const DEFAULT_SHORTCUTS: Shortcut[] = ACTION_META.map(({ action, defaultAccelerator }) => ({

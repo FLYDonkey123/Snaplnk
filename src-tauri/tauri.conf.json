@@ -1,6 +1,6 @@
 {
   "productName": "SnapInk",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "identifier": "app.snapink.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",

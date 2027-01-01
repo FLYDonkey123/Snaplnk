@@ -61,7 +61,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .text("annotation", "屏幕批注")
         .text("translate", "截屏翻译")
         .text("ocr", "截屏识字")
-        .text("input-translate", "输入翻译")
+        .text("inputTranslate", "输入翻译")
+        .text("pinClickThrough", "贴图穿透")
         .separator()
         .text("settings", "设置")
         .item(&updates)
@@ -77,7 +78,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or("missing application icon")?
                 .clone(),
         )
-        .on_menu_event(|app, event| windows::dispatch(app, event.id().as_ref()))
+        .on_menu_event(|app, event| {
+            windows::dispatch(app, event.id().as_ref(), ipc::capture::Trigger::Tray)
+        })
         .build(app)?;
     ipc::config::setup(app.handle())?;
     ipc::updater::schedule_auto_check(app.handle(), updates);

@@ -15,6 +15,7 @@ pub struct Pins(Mutex<PinList>);
 struct PinList {
     // Insertion order also determines the history position in the tray.
     ids: Vec<String>,
+    through: std::collections::HashSet<String>,
     // User intent, even while a scroll frame temporarily masks the HWNDs.
     hidden: bool,
     scroll: Option<DeferredShow>,
@@ -70,10 +71,54 @@ impl PinList {
             return false;
         };
         self.ids.remove(index);
+        self.through.remove(id);
         if self.ids.is_empty() {
             self.hidden = false;
         }
         true
+    }
+    fn targets(&self, focused: Option<String>) -> (bool, Vec<String>) {
+        if self.through.is_empty() {
+            (
+                true,
+                focused
+                    .or_else(|| self.ids.last().cloned())
+                    .into_iter()
+                    .collect(),
+            )
+        } else {
+            (
+                false,
+                self.ids
+                    .iter()
+                    .filter(|id| self.through.contains(*id))
+                    .cloned()
+                    .collect(),
+            )
+        }
+    }
+    fn set_through(
+        &mut self,
+        app: &AppHandle,
+        w: &WebviewWindow,
+        id: &str,
+        enabled: bool,
+    ) -> Reply<()> {
+        Native(app.clone())
+            .set_click_through(w, enabled)
+            .map_err(failure)?;
+        if enabled {
+            self.through.insert(id.to_owned());
+        } else {
+            self.through.remove(id);
+        }
+        let key = enabled.then(|| super::config::pin_exit_key(app)).flatten();
+        w.emit_to(
+            w.label(),
+            "pin:click-through",
+            serde_json::json!({"enabled":enabled,"exitKey":key}),
+        )
+        .map_err(failure)
     }
     fn window(&self, app: &AppHandle, id: &str) -> Reply<WebviewWindow> {
         if !self.ids.iter().any(|v| v == id) {
@@ -254,17 +299,14 @@ pub fn recall(app: &AppHandle, id: &str) -> Reply<()> {
     if pins.hidden {
         pins.visibility(app, true)?
     }
-    let result = Native(app.clone())
-        .set_click_through(&w, false)
-        .map_err(failure)
-        .and_then(|_| {
-            if let Some(scroll) = &mut pins.scroll {
-                scroll.focus = Some(id.to_owned());
-                Ok(())
-            } else {
-                w.set_focus().map_err(failure)
-            }
-        });
+    let result = pins.set_through(app, &w, id, false).and_then(|_| {
+        if let Some(scroll) = &mut pins.scroll {
+            scroll.focus = Some(id.to_owned());
+            Ok(())
+        } else {
+            w.set_focus().map_err(failure)
+        }
+    });
     if result.is_err() && pins.window(app, id).is_err() {
         cleanup(app, &mut pins, id);
         return Ok(());
@@ -315,6 +357,40 @@ impl Drop for ScrollPins {
             }
         }
     }
+}
+
+pub fn toggle_click_through(app: &AppHandle) -> Reply<()> {
+    let state = app.state::<Pins>();
+    let mut pins = state.0.lock().map_err(|_| busy())?;
+    let focused = pins
+        .ids
+        .iter()
+        .find(|id| {
+            pins.window(app, id)
+                .is_ok_and(|w| w.is_focused().unwrap_or(false))
+        })
+        .cloned();
+    let (enable, ids) = pins.targets(focused);
+    if pins.hidden && !ids.is_empty() {
+        pins.visibility(app, true)?;
+    }
+    let mut result = Ok(());
+    for id in ids {
+        let Ok(w) = pins.window(app, &id) else {
+            cleanup(app, &mut pins, &id);
+            continue;
+        };
+        if let Err(err) = pins.set_through(app, &w, &id, enable) {
+            result = Err(err);
+        } else if !enable {
+            if let Some(scroll) = &mut pins.scroll {
+                scroll.focus = Some(id);
+            } else if let Err(err) = w.set_focus() {
+                result = Err(failure(err));
+            }
+        }
+    }
+    result
 }
 
 pub fn toggle(app: &AppHandle) -> Reply<bool> {
@@ -371,11 +447,9 @@ pub async fn pin_set_opacity(app: AppHandle, input: Opacity) -> Reply<()> {
 #[tauri::command]
 pub async fn pin_set_click_through(app: AppHandle, input: ClickThrough) -> Reply<()> {
     let state = app.state::<Pins>();
-    let pins = state.0.lock().map_err(|_| busy())?;
+    let mut pins = state.0.lock().map_err(|_| busy())?;
     let w = pins.window(&app, &input.pin_id)?;
-    Native(app.clone())
-        .set_click_through(&w, input.enabled)
-        .map_err(failure)
+    pins.set_through(&app, &w, &input.pin_id, input.enabled)
 }
 #[tauri::command]
 pub async fn pin_close(app: AppHandle, input: PinRef) -> Reply<()> {
@@ -389,6 +463,18 @@ pub async fn pin_toggle_all(app: AppHandle) -> Reply<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn focused_or_newest_pin_then_recover_all() {
+        let mut pins = PinList::default();
+        pins.add("a".into());
+        pins.add("b".into());
+        assert_eq!(pins.targets(None), (true, vec!["b".into()]));
+        assert_eq!(pins.targets(Some("a".into())), (true, vec!["a".into()]));
+        pins.through.extend(pins.ids.clone());
+        assert_eq!(pins.targets(None), (false, pins.ids.clone()));
+        pins.remove("a");
+        assert_eq!(pins.through.len(), 1);
+    }
     #[cfg(windows)]
     #[test]
     #[ignore = "opens real WebView2 windows on an interactive Windows desktop"]

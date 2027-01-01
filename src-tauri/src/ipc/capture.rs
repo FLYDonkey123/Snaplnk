@@ -109,13 +109,49 @@ impl Session {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Trigger {
+    Hotkey,
+    Tray,
+    Ipc,
+}
+
 impl Capture {
-    // Reserve at the event source, before the blocking pool can reorder workers.
+    // Low two bits are the active mode (zero when idle). Publish mode and
+    // generation together before queuing a worker, without waiting on Wry.
+    pub(crate) fn request(&self, mode: &CaptureMode, trigger: Trigger) -> Option<u64> {
+        let tag = match mode {
+            CaptureMode::Capture => 1,
+            CaptureMode::Translate => 2,
+            CaptureMode::Ocr => 3,
+        };
+        self.latest
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |old| {
+                (trigger != Trigger::Hotkey || old & 3 != tag)
+                    .then_some(((old >> 2) + 1) << 2 | tag)
+            })
+            .ok()
+            .map(|old| (old >> 2) + 1)
+    }
+    // A missing monitor means the whole desktop, not a hotkey repeat.
+    fn reserve_ipc(&self, input: &CaptureStart) -> u64 {
+        self.request(&input.mode, Trigger::Ipc)
+            .expect("explicit requests always reserve a generation")
+    }
+    #[cfg(test)]
     pub fn reserve(&self) -> u64 {
-        self.latest.fetch_add(1, Ordering::SeqCst) + 1
+        self.request(&CaptureMode::Capture, Trigger::Ipc).unwrap()
+    }
+    fn finish(&self, sequence: u64) {
+        let _ = self
+            .latest
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |old| {
+                (old >> 2 == sequence).then_some(old & !3)
+            });
     }
     fn latest(&self, sequence: u64) -> bool {
-        self.latest.load(Ordering::SeqCst) == sequence
+        let value = self.latest.load(Ordering::SeqCst);
+        value >> 2 == sequence && value & 3 != 0
     }
     fn current(&self, session: &Session, source: &SourceRef) -> bool {
         session.matches(source) && self.latest(session.ready.sequence)
@@ -263,10 +299,25 @@ pub(crate) fn cancel_pending(app: &AppHandle, sequence: u64) {
 
 #[cfg(test)]
 pub fn start(app: &AppHandle, input: CaptureStart) -> Reply<Frame> {
-    start_at(app, input, Instant::now(), app.state::<Capture>().reserve())
+    let sequence = app.state::<Capture>().reserve_ipc(&input);
+    start_at(app, input, Instant::now(), sequence)
 }
 
 pub fn start_at(
+    app: &AppHandle,
+    input: CaptureStart,
+    started: Instant,
+    sequence: u64,
+) -> Reply<Frame> {
+    let state = app.state::<Capture>();
+    let result = open_reserved(app, input, started, sequence);
+    if result.is_err() {
+        state.finish(sequence);
+    }
+    result
+}
+
+fn open_reserved(
     app: &AppHandle,
     input: CaptureStart,
     started: Instant,
@@ -349,7 +400,6 @@ fn grab(
 ) -> Reply<Frame> {
     let native = Native(app.clone());
     let store = app.state::<FrameStore>();
-    let replacing = active.is_some();
     let mut pending = Pending::default();
     #[cfg(windows)]
     {
@@ -358,9 +408,13 @@ fn grab(
     // Retire A before any fallible work on B. Drop the native preview before
     // flushing the compositor, even when the previous editor never presented.
     release(app, take_after_hide(active, || hide_capture(app))?);
-    if replacing {
-        native.flush_desktop().map_err(failure)?;
+    // Preview Drop joins its thread. Recheck the editor even after a quick
+    // close/reopen with no active session, then wait for composition.
+    #[cfg(windows)]
+    if let Some(window) = app.get_webview_window("capture") {
+        Native::verify_hidden(&window).map_err(failure)?;
     }
+    native.flush_desktop().map_err(failure)?;
     let monitors = native.displays().map_err(failure)?;
     let pixels = match input.monitor_id {
         Some(id) => {
@@ -412,6 +466,8 @@ fn grab(
 
 fn attach(app: &AppHandle, state: &Capture, frame: &Frame) -> Reply<()> {
     let window = windows::obtain(app, "capture").map_err(failure)?;
+    #[cfg(windows)]
+    Native::protect_capture(&window);
     let mut active = state.session.lock().map_err(|_| busy())?;
     let Some(session) = active.as_mut() else {
         idle_if_created(app);
@@ -631,6 +687,7 @@ fn take_after_hide(
 }
 fn release(app: &AppHandle, active: Option<Session>) {
     if let Some(session) = active {
+        app.state::<Capture>().finish(session.ready.sequence);
         app.state::<Capture>().displayed.store(0, Ordering::SeqCst);
         let current = session.source();
         let store = app.state::<FrameStore>();
@@ -646,7 +703,7 @@ fn release(app: &AppHandle, active: Option<Session>) {
 #[tauri::command]
 pub async fn capture_start(app: AppHandle, input: CaptureStart) -> Reply<Frame> {
     let started = Instant::now();
-    let seq = app.state::<Capture>().reserve();
+    let seq = app.state::<Capture>().reserve_ipc(&input);
     blocking(move || start_at(&app, input, started, seq)).await
 }
 #[tauri::command]
@@ -701,6 +758,48 @@ mod tests {
             Ok(Some(_))
         ));
         assert!(active.is_none());
+    }
+    #[test]
+    fn tray_and_desktop_ipc_refresh_same_mode_without_waiting() {
+        let state = Capture::default();
+        let _held = state.session.lock().unwrap();
+        let input = CaptureStart {
+            mode: CaptureMode::Capture,
+            monitor_id: None,
+        };
+        assert_eq!(state.request(&input.mode, Trigger::Hotkey), Some(1));
+        assert_eq!(state.request(&input.mode, Trigger::Tray), Some(2));
+        assert_eq!(state.request(&input.mode, Trigger::Tray), Some(3));
+        assert_eq!(state.reserve_ipc(&input), 4);
+        assert_eq!(state.reserve_ipc(&input), 5);
+        assert_eq!(state.request(&input.mode, Trigger::Hotkey), None);
+        assert!(state.latest(5));
+    }
+    #[test]
+    fn duplicate_hotkeys_never_wait_or_supersede_a_live_generation() {
+        let state = Capture::default();
+        let _held = state.session.lock().unwrap();
+        let first = state
+            .request(&CaptureMode::Capture, Trigger::Hotkey)
+            .unwrap();
+        for _ in 0..100 {
+            assert_eq!(state.request(&CaptureMode::Capture, Trigger::Hotkey), None);
+            assert!(state.latest(first));
+        }
+        let second = state
+            .request(&CaptureMode::Translate, Trigger::Hotkey)
+            .unwrap();
+        assert_eq!(second, first + 1);
+        state.finish(first);
+        assert_eq!(
+            state.request(&CaptureMode::Translate, Trigger::Hotkey),
+            None
+        );
+        state.finish(second);
+        assert_eq!(
+            state.request(&CaptureMode::Translate, Trigger::Hotkey),
+            Some(second + 1)
+        );
     }
     #[test]
     fn bootstrap_deadline_does_not_close_active_input() {

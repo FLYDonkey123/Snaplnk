@@ -328,7 +328,7 @@ pub(crate) fn tray_lifetime(_: &AppHandle, event: tauri::RunEvent) {
     }
 }
 
-pub fn dispatch(app: &AppHandle, action: &str) {
+pub(crate) fn dispatch(app: &AppHandle, action: &str, trigger: capture::Trigger) {
     let started = std::time::Instant::now();
     if action == "check-update" {
         crate::ipc::updater::tray_check(app.clone());
@@ -357,25 +357,34 @@ pub fn dispatch(app: &AppHandle, action: &str) {
     }
     if matches!(
         action,
-        "capture" | "pin" | "translate" | "ocr" | "annotation"
+        "capture" | "pin" | "pinClickThrough" | "translate" | "ocr" | "annotation"
     ) || action.starts_with("pin-")
     {
         let app = app.clone();
-        let sequence = match action {
-            "capture" | "translate" | "ocr" => app.state::<capture::Capture>().reserve(),
-            _ => 0,
+        let mode = match action {
+            "translate" => Some(CaptureMode::Translate),
+            "ocr" => Some(CaptureMode::Ocr),
+            "capture" => Some(CaptureMode::Capture),
+            _ => None,
+        };
+        let request = if let Some(mode) = mode {
+            let Some(sequence) = app.state::<capture::Capture>().request(&mode, trigger) else {
+                return;
+            };
+            Some((mode, sequence))
+        } else {
+            None
         };
         let action = action.to_owned();
         tauri::async_runtime::spawn_blocking(move || {
             let result = match action.as_str() {
                 "annotation" => annotation::toggle(&app).map(|_| ()),
+                "pinClickThrough" => pins::toggle_click_through(&app),
                 "pin" => pins::toggle(&app).map(|_| ()),
                 id if id.starts_with("pin-") => pins::recall(&app, &id[4..]),
-                other => {
-                    let mode = match other {
-                        "translate" => CaptureMode::Translate,
-                        "ocr" => CaptureMode::Ocr,
-                        _ => CaptureMode::Capture,
+                _ => {
+                    let Some((mode, sequence)) = request else {
+                        return;
                     };
                     capture::start_at(
                         &app,
@@ -395,7 +404,7 @@ pub fn dispatch(app: &AppHandle, action: &str) {
         });
         return;
     }
-    if matches!(action, "input-translate" | "settings") {
+    if matches!(action, "inputTranslate" | "settings") {
         let app = app.clone();
         let action = action.to_owned();
         tauri::async_runtime::spawn_blocking(move || {
@@ -428,7 +437,7 @@ fn activate(app: &AppHandle, action: &str) -> tauri::Result<()> {
             app.exit(0);
             return Ok(());
         }
-        "input-translate" => "translate",
+        "inputTranslate" => "translate",
         "settings" => action,
         _ => return Ok(()),
     };

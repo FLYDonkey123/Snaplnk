@@ -43,7 +43,96 @@ use windows_sys::Win32::{
 
 pub struct Native(pub tauri::AppHandle);
 
+fn supports_exclusion(major: u32, build: u32) -> bool {
+    major > 10 || (major == 10 && build >= 19041)
+}
+
+// Affinity is an extra safeguard. Hidden-window checks and DwmFlush
+// remain mandatory even when Windows confirms the requested affinity.
+fn try_exclusion(
+    set: impl FnOnce() -> bool,
+    read: impl FnOnce() -> Option<u32>,
+    warn: impl FnOnce(&str),
+) {
+    if !set() {
+        warn("SetWindowDisplayAffinity failed");
+    } else {
+        match read() {
+            Some(WDA_EXCLUDEFROMCAPTURE) => (),
+            Some(_) => warn("unexpected capture affinity"),
+            None => warn("GetWindowDisplayAffinity failed"),
+        }
+    }
+}
+
+fn exclude_capture(hwnd: HWND) {
+    use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlGetVersion(version: *mut OSVERSIONINFOW) -> i32;
+    }
+    unsafe {
+        let mut version = OSVERSIONINFOW::default();
+        version.dwOSVersionInfoSize = size_of::<OSVERSIONINFOW>() as u32;
+        // Older systems interpret 0x11 as monitor-only, yielding a black box.
+        if RtlGetVersion(&mut version) != 0
+            || !supports_exclusion(version.dwMajorVersion, version.dwBuildNumber)
+        {
+            return;
+        }
+        try_exclusion(
+            || SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0,
+            || {
+                let mut affinity = 0;
+                (GetWindowDisplayAffinity(hwnd, &mut affinity) != 0).then_some(affinity)
+            },
+            |reason| eprintln!("SnapInk warning: {reason}, relying on hide and DWM flush"),
+        );
+    }
+}
+
+#[test]
+fn affinity_failures_warn_and_continue_attachment() {
+    for (set, read, expected) in [
+        (false, None, Some("SetWindowDisplayAffinity failed")),
+        (true, None, Some("GetWindowDisplayAffinity failed")),
+        (true, Some(0), Some("unexpected capture affinity")),
+        (true, Some(WDA_EXCLUDEFROMCAPTURE), None),
+    ] {
+        let mut warning = None;
+        try_exclusion(
+            || set,
+            || {
+                assert!(set);
+                read
+            },
+            |reason| warning = Some(reason.to_owned()),
+        );
+        assert_eq!(warning.as_deref(), expected);
+    }
+}
+
+#[test]
+fn exclusion_requires_windows_2004() {
+    assert!(!supports_exclusion(10, 18363));
+    assert!(supports_exclusion(10, 19041));
+    assert!(supports_exclusion(10, 22631));
+}
+
 impl Native {
+    pub fn protect_capture(window: &WebviewWindow) {
+        match window.hwnd() {
+            Ok(hwnd) => exclude_capture(hwnd.0 as HWND),
+            Err(err) => eprintln!("SnapInk warning: cannot query capture HWND for affinity: {err}"),
+        }
+    }
+    pub fn verify_hidden(window: &WebviewWindow) -> Result<()> {
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as HWND;
+        if unsafe { IsWindowVisible(hwnd) } != 0 {
+            return Err("capture overlay still visible".into());
+        }
+        Ok(())
+    }
     pub fn open_github(url: &reqwest::Url) -> Result<()> {
         // Pass only the canonical URL to the registered browser, never a command line.
         if !url.as_str().starts_with("https://github.com/")

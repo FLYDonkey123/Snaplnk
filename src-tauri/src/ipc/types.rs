@@ -33,6 +33,8 @@ pub enum Action {
     Translate,
     Ocr,
     SelectionTranslate,
+    InputTranslate,
+    PinClickThrough,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]

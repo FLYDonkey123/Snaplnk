@@ -1,4 +1,7 @@
 import { useEffect, useReducer, useRef, useState } from 'react'
+import mit from '../../LICENSE?raw'
+import licenses from '../../THIRD_PARTY_LICENSES.md?url'
+import notices from '../../src-tauri/THIRD_PARTY_NOTICES.txt?url'
 import type { AppSettings, SettingsUpdateInput } from '../engine/configModel'
 import { formatBytes } from '../engine/ocrSession'
 import {
@@ -114,7 +117,7 @@ export function AboutSettings({ active, loaded, settings, syncSettings, notify }
         <div className="about-meta-row">
           <div className="about-title">
             <h3 className="card-title">{SNAPINK_NAME}</h3>
-            <span className="badge accent">MIT 开源许可</span>
+            <LicenseViewer />
           </div>
           <button
             type="button"
@@ -184,6 +187,47 @@ export function AboutSettings({ active, loaded, settings, syncSettings, notify }
       <FeedbackCard notify={notify} />
     </div>
   )
+}
+
+const documents = [
+  { label: 'MIT', url: '' },
+  { label: '第三方许可', url: licenses },
+  { label: '第三方声明', url: notices },
+]
+
+function LicenseViewer() {
+  const trigger = useRef<HTMLButtonElement>(null)
+  const dialog = useRef<HTMLDialogElement>(null)
+  const [index, select] = useState(0)
+  const [body, setBody] = useState('')
+  useEffect(() => {
+    if (!index) return
+    const controller = new AbortController()
+    void fetch(documents[index].url, { signal: controller.signal })
+      .then(response => {
+        if (!response.ok) throw new Error()
+        return response.text()
+      })
+      .then(text => { if (!controller.signal.aborted) setBody(text) })
+      .catch(() => { if (!controller.signal.aborted) setBody('无法读取本地许可文件') })
+    return () => controller.abort()
+  }, [index])
+
+  return <>
+    <button type="button" className="badge accent" ref={trigger} aria-haspopup="dialog"
+      onClick={() => dialog.current?.showModal()}>MIT 开源许可</button>
+    <dialog ref={dialog} className="license-dialog" aria-label="开源许可"
+      onClose={() => { select(0); setBody(''); trigger.current?.focus() }}>
+      <div className="action-row">
+        {documents.map(({ label }, i) => (
+          <button key={label} type="button" aria-pressed={index === i} className={index === i ? 'btn primary' : 'btn'}
+            onClick={() => { if (i !== index) { setBody(''); select(i) } }}>{label}</button>
+        ))}
+        <button type="button" className="btn" onClick={() => dialog.current?.close()}>关闭</button>
+      </div>
+      <pre key={index} className="about-text" tabIndex={0}>{index ? body || '正在读取…' : mit}</pre>
+    </dialog>
+  </>
 }
 
 function UpdateStatus({ state, onInstall, disabled }: {

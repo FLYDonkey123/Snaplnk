@@ -421,14 +421,14 @@ mod tests {
     #[test]
     fn only_the_exact_confirmed_release_can_start_downloading() {
         let check =
-            |version: Option<&str>| confirmed(version.map(String::from), "0.3.0", String::as_str);
-        assert_eq!(check(Some("0.3.0")).unwrap(), "0.3.0");
+            |version: Option<&str>| confirmed(version.map(String::from), "0.3.1", String::as_str);
+        assert_eq!(check(Some("0.3.1")).unwrap(), "0.3.1");
         for version in [
             None,
             Some("0.2.9"),
-            Some("0.3.1"),
-            Some("0.3.0-beta.1"),
-            Some("0.3.0+other"),
+            Some("0.3.2"),
+            Some("0.3.1-beta.1"),
+            Some("0.3.1+other"),
         ] {
             assert_eq!(check(version), Err(VERSION_CHANGED));
         }
@@ -438,11 +438,11 @@ mod tests {
     async fn early_failures_emit_one_error_for_their_own_request_and_never_download() {
         let lock = tokio::sync::Mutex::new(());
         for (busy, expected, recheck, message) in [
-            (true, "0.3.0", Ok(None), "已有安装任务正在进行。"),
+            (true, "0.3.1", Ok(None), "已有安装任务正在进行。"),
             (false, " ", Ok(None), VERSION_CHANGED),
-            (false, "0.3.0", Ok(None), VERSION_CHANGED),
-            (false, "0.3.0", Err(NETWORK_ERROR), NETWORK_ERROR),
-            (false, "0.3.0", Err(UNCONFIGURED), UNCONFIGURED),
+            (false, "0.3.1", Ok(None), VERSION_CHANGED),
+            (false, "0.3.1", Err(NETWORK_ERROR), NETWORK_ERROR),
+            (false, "0.3.1", Err(UNCONFIGURED), UNCONFIGURED),
         ] {
             let _other = busy.then(|| lock.try_lock().unwrap());
             let id = uuid::Uuid::new_v4().to_string();

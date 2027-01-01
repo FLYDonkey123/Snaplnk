@@ -218,6 +218,8 @@ impl Default for General {
             (Action::Translate, "Alt+T"),
             (Action::Ocr, "Alt+O"),
             (Action::SelectionTranslate, SELECTION_KEY),
+            (Action::InputTranslate, "Ctrl+Alt+I"),
+            (Action::PinClickThrough, "Ctrl+Alt+P"),
         ]
         .into_iter()
         .map(|(action, key)| Shortcut {
@@ -287,16 +289,16 @@ fn read(path: &Path) -> io::Result<Data> {
     if legacy {
         data.settings.settings.onboarding_completed = true;
     }
-    // Append last: a legacy owner of Alt+Q always gets first registration.
+    // Registration is ordered. Preserve legacy owners of reused defaults.
     let shortcuts = &mut data.settings.settings.shortcuts;
-    if !shortcuts
-        .iter()
-        .any(|s| s.action == Action::SelectionTranslate)
-    {
-        shortcuts.push(Shortcut {
-            action: Action::SelectionTranslate,
-            accelerator: SELECTION_KEY.into(),
-        });
+    for key in General::default().settings.shortcuts {
+        if matches!(
+            key.action,
+            Action::SelectionTranslate | Action::InputTranslate | Action::PinClickThrough
+        ) && !shortcuts.iter().any(|s| s.action == key.action)
+        {
+            shortcuts.push(key);
+        }
     }
     data.config.validate().map_err(io::Error::other)?;
     Ok(data)
@@ -305,6 +307,26 @@ fn read(path: &Path) -> io::Result<Data> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_keys_win_and_new_defaults_append_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut data = Data::default();
+        data.settings.settings.shortcuts.truncate(6);
+        data.settings.settings.shortcuts[0].accelerator = "Ctrl+Alt+P".into();
+        fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let mut migrated = read(&path).unwrap();
+        let keys = &mut migrated.settings.settings.shortcuts;
+        assert!(keys[..6] == data.settings.settings.shortcuts);
+        assert!(keys[6].action == Action::InputTranslate && keys[6].accelerator == "Ctrl+Alt+I");
+        assert!(keys[7].action == Action::PinClickThrough && keys[7].accelerator == "Ctrl+Alt+P");
+        keys[7].accelerator = "Alt+J".into();
+        fs::write(&path, serde_json::to_vec(&migrated).unwrap()).unwrap();
+        assert!(
+            read(&path).unwrap().settings.settings.shortcuts
+                == migrated.settings.settings.shortcuts
+        );
+    }
     #[test]
     fn legacy_update_preferences_default_on_and_retain_opt_out() {
         let dir = tempfile::tempdir().unwrap();

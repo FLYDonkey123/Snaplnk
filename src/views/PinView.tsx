@@ -1,5 +1,6 @@
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import type { Events } from '../types/ipc'
 import { ToolIcon } from '../components/icons'
 import { clamp } from '../engine/annotationEngine'
 import { frameUrl } from '../frame'
@@ -113,13 +114,13 @@ export function PinView() {
     }, 900)
   }
 
-  function notify(message: string) {
+  function notify(message: string, duration = 2200) {
     setToast(message)
     if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current)
     toastTimerRef.current = window.setTimeout(() => {
       setToast((current) => (current === message ? null : current))
       toastTimerRef.current = null
-    }, 2200)
+    }, duration)
   }
 
   useEffect(() => {
@@ -210,11 +211,17 @@ export function PinView() {
   }, [params, reloadTick])
 
   useEffect(() => {
-    const syncInteractive = () => {
-      setClickThrough((active) => (active ? false : active))
-    }
-    window.addEventListener('focus', syncInteractive)
-    return () => window.removeEventListener('focus', syncInteractive)
+    if (!isTauri()) return
+    const listener = getCurrentWindow().listen<Events['pin:click-through']>(
+      'pin:click-through', ({ payload: { enabled, exitKey } }) => {
+        setClickThrough(enabled)
+        if (enabled) {
+          notify(exitKey ? '已开启鼠标穿透，按 ' + exitKey + ' 退出' : '已开启鼠标穿透，可从托盘贴图历史恢复', 4600)
+        } else {
+          notify('已关闭鼠标穿透')
+        }
+      })
+    return () => { void listener.then(stop => stop()) }
   }, [])
 
   useEffect(() => {
@@ -372,15 +379,13 @@ export function PinView() {
     if (isTauri() && pinId) {
       try {
         await call('pin_set_click_through', { pinId, enabled: next })
-        setClickThrough(next)
-        notify(next ? '已开启鼠标穿透，可从托盘贴图历史恢复' : '已关闭鼠标穿透')
       } catch (err) {
         notify(errorText(err))
       }
       return
     }
     setClickThrough(next)
-    notify(next ? '浏览器预览：已模拟开启鼠标穿透' : '浏览器预览：已关闭鼠标穿透')
+    notify(next ? '浏览器预览：已模拟开启鼠标穿透（默认 Ctrl+Alt+P 退出）' : '浏览器预览：已关闭鼠标穿透', next ? 4600 : 2200)
   }
 
   async function openPinInOcr(initialTab: 'ocr' | 'translate') {
@@ -504,9 +509,6 @@ export function PinView() {
       ref={rootRef}
       className={`pin-root${menu ? ' menu-open' : ''}${clickThrough ? ' click-through' : ''}`}
       onContextMenu={onContextMenu}
-      onPointerEnter={() => {
-        if (clickThrough && isTauri()) setClickThrough(false)
-      }}
     >
       <div
         className="pin-card"

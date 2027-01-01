@@ -374,6 +374,7 @@ impl SurfaceWindow {
                 return Err(last_error());
             }
             let view = Self(hwnd);
+            exclude_capture(hwnd);
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
             if IsWindowVisible(hwnd) == 0 || !matches_bounds(hwnd, bounds) {

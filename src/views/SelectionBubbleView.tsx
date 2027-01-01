@@ -360,9 +360,9 @@ export function SelectionBubbleView() {
   return (
     <div className="bubble-shell">
       <div className="bubble-card glass" role="dialog" aria-label="划词翻译">
-        <header className="bubble-topbar" data-tauri-drag-region>
+        <header className="bubble-topbar" data-tauri-drag-region="deep">
           <div className="bubble-controls">
-            <select
+            <select data-tauri-drag-region="false"
               className="bubble-select bubble-engine-select"
               aria-label="翻译引擎"
               title={`当前引擎：${activeDisplay.label}`}
@@ -388,7 +388,7 @@ export function SelectionBubbleView() {
               )}
             </select>
 
-            <select
+            <select data-tauri-drag-region="false"
               className="bubble-select bubble-lang-select"
               aria-label="目标语种"
               value={targetLang}
@@ -401,7 +401,7 @@ export function SelectionBubbleView() {
           </div>
 
           <div className="bubble-actions">
-            <button
+            <button data-tauri-drag-region="false"
               type="button"
               className="icon-btn"
               aria-label="复制译文"
@@ -411,7 +411,7 @@ export function SelectionBubbleView() {
             >
               <ToolIcon name="copy" />
             </button>
-            <button
+            <button data-tauri-drag-region="false"
               type="button"
               className="icon-btn"
               aria-label="展开到翻译窗"
@@ -421,7 +421,7 @@ export function SelectionBubbleView() {
             >
               <ToolIcon name="expand" />
             </button>
-            <button
+            <button data-tauri-drag-region="false"
               type="button"
               className="icon-btn"
               aria-label="关闭气泡"
@@ -488,7 +488,7 @@ export function SelectionBubbleView() {
           )}
         </div>
 
-        <footer className="bubble-footer">
+        <footer className="bubble-footer" data-tauri-drag-region="deep">
           <span className="bubble-footer-meta">
             {activeDisplay.label} · {languageLabel(targetLang)}
           </span>

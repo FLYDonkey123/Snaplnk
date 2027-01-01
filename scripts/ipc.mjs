@@ -6,7 +6,7 @@ const enums = {
   FrameFormat: 'Rgba Png Bmp',
   CaptureMode: 'Capture Translate Ocr',
   AnnotationMode: 'Draw Passthrough',
-  Action: 'Capture Pin Annotation Translate Ocr',
+  Action: 'Capture Pin Annotation Translate Ocr SelectionTranslate InputTranslate PinClickThrough',
   ModelState: 'Missing Downloading Ready Failed',
   ErrorCode: 'InvalidInput NotFound Unsupported Conflict Unauthorized Cancelled Internal',
 }

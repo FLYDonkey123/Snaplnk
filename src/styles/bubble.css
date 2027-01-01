@@ -8,7 +8,7 @@
   background: transparent;
 }
 
-.bubble-card {
+.bubble-card.glass {
   width: min(360px, 100%);
   max-height: calc(100vh - 12px);
   display: flex;
@@ -16,14 +16,25 @@
   border-radius: 12px;
   overflow: hidden;
   border: 1px solid var(--stroke-strong);
+  border-block: 0;
 }
+
+.bubble-topbar, .bubble-footer {
+  flex-shrink: 0;
+  cursor: grab;
+  user-select: none;
+}
+.bubble-topbar:active, .bubble-footer:active { cursor: grabbing; }
+.bubble-topbar select, .bubble-topbar button { cursor: pointer; }
+.bubble-output, .bubble-source { user-select: text; }
 
 .bubble-topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 6px 8px;
+  padding: 10px 8px;
+  border-top: 1px solid var(--stroke-strong);
   border-bottom: 1px solid var(--stroke);
   background: rgba(128, 128, 128, 0.04);
 }
@@ -127,6 +138,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-height: 28px;
+  border-bottom: 1px solid var(--stroke-strong);
   padding: 5px 11px;
   border-top: 1px solid var(--stroke);
   font-size: 10px;
