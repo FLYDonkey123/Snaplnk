@@ -40,7 +40,7 @@ import {
   subscribeBubbleSession,
 } from '../ipc/bubble'
 import { errorText } from '../ipc/client'
-import { getConfig, hasSecret, saveConfig } from '../ipc/config'
+import { getSettings, getConfig, hasSecret, saveConfig } from '../ipc/config'
 import {
   cancelTranslateStream,
   startTranslateStream,
@@ -54,6 +54,7 @@ export function SelectionBubbleView() {
   const [secretStatus, setSecretStatus] = useState<Record<string, boolean>>({})
   const [translator, setTranslator] = useState<ActiveTranslator>(() => ({ ...DEFAULT_ACTIVE_TRANSLATOR }))
   const [targetLang, setTargetLang] = useState<TargetLanguageCode>('zh-CN')
+  const [selectionKey, setSelectionKey] = useState("划词快捷键")
   const [bubble, setBubble] = useState<BubbleSessionGuardState>(createInitialBubbleState)
   const [toast, setToast] = useState<string | null>(null)
 
@@ -162,6 +163,7 @@ export function SelectionBubbleView() {
       }
       bubbleRef.current = result.state
       setBubble(result.state)
+      void getSettings().then(s => setSelectionKey(s.shortcuts.find(k => k.action === 'selectionTranslate')?.accelerator || '划词快捷键')).catch(() => {})
       if (result.state.sessionId && result.state.sourceText.trim()) {
         void runTranslation(result.state.sessionId, result.state.sessionSeq, result.state.sourceText)
       }
@@ -440,7 +442,7 @@ export function SelectionBubbleView() {
         )}
 
         <div className="bubble-output" aria-live="polite">
-          {stream.error ? (
+          {bubble.notice ? <span role="status">{bubble.notice}</span> : stream.error ? (
             <div className="bubble-error" role="alert">
               <div className="bubble-error-msg">
                 <ToolIcon name="alert" />
@@ -483,7 +485,7 @@ export function SelectionBubbleView() {
             </span>
           ) : (
             <span className="bubble-placeholder">
-              选中任意文本按 Alt+Q 即可极速翻译
+              选中任意文本按 {selectionKey} 即可极速翻译
             </span>
           )}
         </div>

@@ -86,6 +86,7 @@ impl Models {
                 return Err("提供方 ID 为空、重复或过长");
             }
             endpoint(&p.base_url)?;
+            crate::llm::extra(p.extra_body_json.as_deref())?;
         }
         if [&self.active_id, &self.vision_id]
             .into_iter()
@@ -139,7 +140,7 @@ impl Default for Models {
             (
                 "deepseek",
                 "https://api.deepseek.com/v1",
-                "deepseek-chat",
+                "deepseek-v4-flash",
                 None,
             ),
             (
@@ -180,6 +181,8 @@ impl Default for Models {
                         id: id.into(),
                         base_url: url.into(),
                         model: model.into(),
+                        disable_thinking: None,
+                        extra_body_json: None,
                     },
                     vision_model: vision.map(String::from),
                 })
@@ -291,12 +294,16 @@ fn read(path: &Path) -> io::Result<Data> {
     }
     // Registration is ordered. Preserve legacy owners of reused defaults.
     let shortcuts = &mut data.settings.settings.shortcuts;
+    let mut seen = Vec::new();
+    shortcuts.retain(|s| {
+        if seen.contains(&s.action) {
+            return false;
+        }
+        seen.push(s.action.clone());
+        true
+    });
     for key in General::default().settings.shortcuts {
-        if matches!(
-            key.action,
-            Action::SelectionTranslate | Action::InputTranslate | Action::PinClickThrough
-        ) && !shortcuts.iter().any(|s| s.action == key.action)
-        {
+        if !shortcuts.iter().any(|s| s.action == key.action) {
             shortcuts.push(key);
         }
     }
@@ -307,6 +314,20 @@ fn read(path: &Path) -> io::Result<Data> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_and_repeated_actions_normalize_without_resetting_other_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        let mut data = Data::default();
+        let keys = &mut data.settings.settings.shortcuts;
+        keys.truncate(1);
+        keys.push(keys[0].clone());
+        keys[0].accelerator = "Alt+K".into();
+        fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let items = read(&path).unwrap().settings.settings.shortcuts;
+        assert_eq!(items.len(), 8);
+        assert_eq!(items[0].accelerator, "Alt+K");
+    }
     #[test]
     fn legacy_keys_win_and_new_defaults_append_once() {
         let dir = tempfile::tempdir().unwrap();

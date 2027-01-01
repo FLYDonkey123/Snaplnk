@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { createServer } from 'vite'
 
 const read = path => readFileSync(path, 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
 const json = path => JSON.parse(read(path))
@@ -10,6 +11,19 @@ const manifest = json('package.json')
 const lock = json('package-lock.json')
 const config = json('src-tauri/tauri.conf.json')
 const app = packages.find(p => p.id === resolve.root)
+// Check the actual exports used by Settings and About, even before dist exists.
+const vite = await createServer({
+  configFile: false,
+  server: { middlewareMode: true, watch: null, hmr: false },
+  optimizeDeps: { noDiscovery: true },
+})
+try {
+  const ui = await vite.ssrLoadModule('/src/engine/updaterSession.ts')
+  assert.equal(ui.SNAPINK_VERSION, manifest.version, 'Frontend version mismatch')
+  assert.equal(ui.SNAPINK_NAME, `SnapInk（瞬墨）v${manifest.version}`, 'Frontend display name mismatch')
+} finally {
+  await vite.close()
+}
 for (const [source, version] of Object.entries({
   'package-lock.json': lock.version,
   'package-lock.json packages[""]': lock.packages[''].version,

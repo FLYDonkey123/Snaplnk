@@ -14,6 +14,8 @@ use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 #[serde(rename_all = "camelCase")]
 pub struct BubbleSession {
     session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notice: Option<String>,
     text: String,
     x: i32,
     y: i32,
@@ -141,12 +143,22 @@ pub async fn trigger(app: AppHandle) -> Reply<()> {
         return Ok(());
     };
     let native = Native(app.clone());
-    let Some(text) = blocking(move || native.selected_text().map_err(failure)).await? else {
-        return Ok(());
+    let (text, notice) = match blocking(move || Ok(native.selected_text())).await? {
+        Ok(Some(text)) => (text, None),
+        Ok(None) => return Ok(()),
+        Err(reason) => (
+            String::new(),
+            Some(if reason.starts_with("剪贴板") {
+                reason
+            } else {
+                "无法安全读取剪贴板，请稍后重试。".into()
+            }),
+        ),
     };
     present(&app, "bubble", move |app, window, owner| {
         let bounds = Native(app.clone()).place_bubble(&window).map_err(failure)?;
         let session = BubbleSession {
+            notice,
             session_id: uuid::Uuid::new_v4().to_string(),
             text,
             x: bounds.x,
@@ -195,6 +207,7 @@ mod tests {
             state.bubble = Some((
                 id,
                 BubbleSession {
+                    notice: None,
                     session_id: id.to_string(),
                     text: "选词".into(),
                     x: -1600,

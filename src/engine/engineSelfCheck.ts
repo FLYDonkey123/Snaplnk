@@ -1,3 +1,4 @@
+import { version as currentVersion } from '../../package.json'
 import type {
   BlockTranslationRequest,
   ConnectionProbe,
@@ -1182,7 +1183,6 @@ function checkUpdateAndFeedback(): void {
     assert(rejected, 'm4 invalid mirror cannot be saved')
   }
 
-  const currentVersion = '0.3.1'
   const { requestId: checkId } = createCheckInput(mirrorUrl)
   const checking = updateReducer({ status: 'idle' }, { type: 'check', requestId: checkId })
   assert(checking.status === 'checking' && updateReducer(checking, { type: 'install', requestId: checkId }) === checking,
@@ -1388,12 +1388,12 @@ function checkUpdateAndFeedback(): void {
   const report: Diagnostics & { apiKey: string; clipboard: string } = {
     appVersion: currentVersion, os: 'windows', arch: 'x86_64', activeTranslator: 'bing', ocrProfile: 'mobile',
     monitors: [{ width: 1920, height: 1080, scaleFactor: 1.25 }],
-    markdown: '### SnapInk 0.3.1\n- Display: 1920 × 1080 @ 125%\n',
+    markdown: `### SnapInk ${currentVersion}\n- Display: 1920 × 1080 @ 125%\n`,
     apiKey: 'sentinel-key', clipboard: 'sentinel-text',
   }
   const preview = diagnosticMarkdown(report)
   assert(
-    SNAPINK_NAME === 'SnapInk（瞬墨）v0.3.1' && preview === report.markdown.trim() && !preview.includes('sentinel') &&
+    SNAPINK_NAME === `SnapInk（瞬墨）v${currentVersion}` && preview === report.markdown.trim() && !preview.includes('sentinel') &&
       diagnosticMarkdown({ ...report, markdown: ' ' }) === '',
     'm4 diagnostic preview and copy use only redacted Markdown, never raw metadata or personal content',
   )

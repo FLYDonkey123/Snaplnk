@@ -1,3 +1,4 @@
+import { useShortcutRecorder } from '../components/useShortcutRecorder'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { AboutSettings } from '../components/AboutSettings'
 import { OnboardingModal } from '../components/OnboardingModal'
@@ -13,7 +14,7 @@ import {
   DEFAULT_SETTINGS,
   DEFAULT_SYSTEM_PROMPT,
   encodeTranslatorValue,
-  formatKeyToAccelerator,
+  canDisableThinking, extraError, modelCandidates,
   getTraditionalPreset,
   getTranslatorDisplayName,
   hasEndpointOriginChanged,
@@ -66,7 +67,7 @@ import {
   subscribeSettingsEvents,
   testLlmConnection,
   updateSettings,
-  updateShortcut,
+  listModels,
 } from '../ipc/config'
 import {
   cancelOcrModelDownload,
@@ -121,9 +122,8 @@ export function SettingsView() {
   const [engineSaving, setEngineSaving] = useState<Record<string, boolean>>({})
   const [engineTestResults, setEngineTestResults] = useState<Record<string, TestResult>>({})
 
-  const [recordingAction, setRecordingAction] = useState<Action | null>(null)
-  const [shortcutConflict, setShortcutConflict] = useState<string | null>(null)
-  const [conflictActions, setConflictActions] = useState<Set<Action>>(() => new Set())
+  const [fetched, setFetched] = useState<Record<string, string[]>>({})
+  const [fetching, setFetching] = useState(false)
   const [saveDirDraft, setSaveDirDraft] = useState('')
   const [ocrModels, setOcrModels] = useState<Record<OcrProfile, OcrModelInfo>>(createDefaultOcrModelMap)
   const [ocrBusyMap, setOcrBusyMap] = useState<Record<OcrProfile, boolean>>({ mobile: false, server: false })
@@ -133,7 +133,6 @@ export function SettingsView() {
 
   useEffect(() => {
     mainRef.current?.scrollTo(0, 0)
-    setRecordingAction(null)
   }, [tab])
 
   // An unrelated settings:changed event must not erase an unsaved directory.
@@ -244,17 +243,8 @@ export function SettingsView() {
 
     const unsubscribe = subscribeSettingsEvents({
       // Broadcast snapshots have no revision and may themselves arrive late.
-      onSettingsChanged: () => { if (alive) void refreshSettings() },
-      onShortcutConflict: (conflict) => {
-        if (!alive) return
-        const actionName = ACTION_META.find((item) => item.action === conflict.action)?.label ?? conflict.action
-        setConflictActions((prev) => {
-          const next = new Set(prev)
-          next.add(conflict.action)
-          return next
-        })
-        setShortcutConflict(`快捷键 ${conflict.accelerator}（${actionName}）与其他程序冲突，已保留原绑定`)
-      },
+      onSettingsChanged: () => { if (alive) { void refreshSettings(); void recorder.refresh() } },
+      onShortcutConflict: () => { if (alive) void recorder.refresh() },
     })
 
     const unsubscribeOcr = subscribeOcrDownloadProgress((update) => {
@@ -282,25 +272,6 @@ export function SettingsView() {
     }
   }, [])
 
-  useEffect(() => {
-    if (!recordingAction) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      event.preventDefault()
-      event.stopPropagation()
-      if (event.key === 'Escape') {
-        setRecordingAction(null)
-        return
-      }
-      const accelerator = formatKeyToAccelerator(event)
-      if (!accelerator) return
-      const targetAction = recordingAction
-      setRecordingAction(null)
-      void commitShortcut(targetAction, accelerator)
-    }
-    window.addEventListener('keydown', onKeyDown, true)
-    return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [recordingAction])
-
   const selectedProvider = useMemo(
     () => config.providers.find((item) => item.id === selectedId) ?? config.providers[0] ?? null,
     [config.providers, selectedId],
@@ -326,6 +297,22 @@ export function SettingsView() {
     (settingsLoaded &&
       !onboardingDismissed &&
       shouldShowOnboarding(settings, location.search, location.hash))
+
+  const recorder = useShortcutRecorder(tab + String(onboardingOpen), notify)
+  const { action: recordingAction, start: setRecordingAction, failure: shortcutConflict, report: setShortcutConflict, errors: conflictActions } = recorder
+  const shortcuts = recorder.rows.length ? recorder.rows : settings.shortcuts
+  const jsonError = extraError(selectedProvider?.extraBodyJson)
+  const modelScope = selectedProvider ? JSON.stringify([selectedProvider.id, selectedProvider.baseUrl]) : ''
+  async function fetchModels() {
+    if (!selectedProvider || fetching) return
+    setFetching(true)
+    try {
+      const ids = await listModels({ providerId: selectedProvider.id, baseUrl: selectedProvider.baseUrl.trim(), apiKey: apiKeyDraft.trim() || undefined })
+      setFetched(prev => ({ ...prev, [modelScope]: ids }))
+      notify('已获取 ' + ids.length + ' 个模型，请从候选列表选择')
+    } catch (e) { notify(errorText(e) + '，仍可手动填写') }
+    finally { setFetching(false) }
+  }
 
   function updateExtended(updater: (prev: ExtendedConfigMeta) => ExtendedConfigMeta) {
     setMeta((prev) => {
@@ -379,6 +366,7 @@ export function SettingsView() {
   }
 
   async function handleSetActiveTranslator(target: ActiveTranslator, showToast = true) {
+    if (target.kind === 'llm' && target.id !== selectedProvider?.id) selectProvider(target.id)
     const nextEngines =
       target.kind === 'traditional'
         ? mergeTraditionalEngines(config.engines).map((item) =>
@@ -572,6 +560,8 @@ export function SettingsView() {
         providerId: selectedProvider.id,
         baseUrl: selectedProvider.baseUrl.trim(),
         model: selectedProvider.model.trim(),
+        disableThinking: selectedProvider.disableThinking ?? false,
+        extraBodyJson: selectedProvider.extraBodyJson ?? '',
         ...(trimmedKey ? { apiKey: trimmedKey } : {}),
       })
       setTestResult({ status: 'ok', latencyMs })
@@ -631,6 +621,8 @@ export function SettingsView() {
   }
 
   async function handleSlotChange(slot: 'text' | 'vlm', providerId: string | null) {
+    const editor = providerId ?? (slot === 'vlm' ? config.activeId : null)
+    if (editor && editor !== selectedProvider?.id) selectProvider(editor)
     const nextConfig: AppConfig =
       slot === 'text'
         ? { ...config, activeId: providerId }
@@ -652,36 +644,6 @@ export function SettingsView() {
       notify('已更新默认目标语言')
     } catch (error) {
       notify(errorText(error))
-    }
-  }
-
-  async function commitShortcut(action: Action, accelerator: string): Promise<boolean> {
-    setShortcutConflict(null)
-    try {
-      await updateShortcut({ action, accelerator })
-      setSettings((prev) => ({
-        ...prev,
-        shortcuts: prev.shortcuts.map((item) =>
-          item.action === action ? { action, accelerator } : item,
-        ),
-      }))
-      setConflictActions((prev) => {
-        if (!prev.has(action)) return prev
-        const next = new Set(prev)
-        next.delete(action)
-        return next
-      })
-      notify(`快捷键已更新为 ${accelerator}`)
-      return true
-    } catch (error) {
-      const reason = errorText(error)
-      setConflictActions((prev) => {
-        const next = new Set(prev)
-        next.add(action)
-        return next
-      })
-      setShortcutConflict(`快捷键 ${accelerator} 设置失败（${reason}），已保留原绑定`)
-      return false
     }
   }
 
@@ -1346,10 +1308,11 @@ export function SettingsView() {
                           <div className="field">
                             <label htmlFor="provider-model">文本 Model</label>
                             <input
+                              list="model-options"
                               id="provider-model"
                               className="ui-input"
                               value={selectedProvider.model}
-                              placeholder="deepseek-chat"
+                              placeholder="deepseek-v4-flash / ep-… / qwen3:8b"
                               onChange={(event) => patchSelectedProvider({ model: event.target.value })}
                             />
                           </div>
@@ -1357,6 +1320,7 @@ export function SettingsView() {
                           <div className="field">
                             <label htmlFor="provider-vision-model">视觉 Model（可选）</label>
                             <input
+                              list="model-options"
                               id="provider-vision-model"
                               className="ui-input"
                               value={selectedProvider.visionModel ?? ''}
@@ -1368,6 +1332,36 @@ export function SettingsView() {
                           </div>
                         </div>
 
+                        <datalist id="model-options">
+                          {[...new Set([...(fetched[modelScope] ?? []), ...modelCandidates(selectedProvider)])].map(name =>
+                            <option key={name} value={name} />)}
+                        </datalist>
+                        <div className="field">
+                          <button type="button" className="btn" disabled={fetching} onClick={() => void fetchModels()}>
+                            {fetching ? '获取中…' : '获取模型列表'}
+                          </button>
+                          <span className="field-hint">可手填模型名、方舟 ep-ID 或 Ollama 标签。获取列表使用当前服务地址与密钥。</span>
+                          {['deepseek-chat', 'deepseek-reasoner'].includes(selectedProvider.model) &&
+                            <span className="field-hint">旧别名建议迁移至 deepseek-v4-flash，可按需切换思考模式。</span>}
+                          <label>
+                            <input type="checkbox" disabled={!canDisableThinking(selectedProvider)}
+                              checked={canDisableThinking(selectedProvider) && Boolean(selectedProvider.disableThinking)}
+                              onChange={event => patchSelectedProvider({ disableThinking: event.target.checked })} />
+                            关闭思考（翻译提速）
+                          </label>
+                          <span className="field-hint">{canDisableThinking(selectedProvider)
+                            ? '仅对支持切换的模型生效，优先于附加参数中的同名字段。'
+                            : '当前模型强制推理、不支持切换或接口能力未核实。'}</span>
+                          <details>
+                            <summary>自定义附加请求参数（JSON）</summary>
+                            <textarea className="ui-input" rows={4} aria-label="自定义附加请求参数（JSON）"
+                              placeholder={'{"temperature": 0.2}'} value={selectedProvider.extraBodyJson ?? ''}
+                              aria-invalid={Boolean(jsonError)}
+                              onChange={event => patchSelectedProvider({ extraBodyJson: event.target.value })} />
+                            <span className="field-hint">参数将明文保存，请勿填写密钥。</span>
+                          </details>
+                          {jsonError && <span className="badge error" role="alert">{jsonError}</span>}
+                        </div>
                         <div className="field">
                           <div className="field-label-row">
                             <label htmlFor="provider-api-key">API Key</label>
@@ -1446,7 +1440,7 @@ export function SettingsView() {
                           <button
                             type="button"
                             className="btn primary"
-                            disabled={savingProvider}
+                            disabled={savingProvider || Boolean(jsonError)}
                             onClick={() => void persistConfigAndSecret(true)}
                           >
                             <ToolIcon name="save" />
@@ -1457,7 +1451,7 @@ export function SettingsView() {
                             <button
                               type="button"
                               className="btn"
-                              disabled={savingProvider}
+                              disabled={savingProvider || Boolean(jsonError)}
                               onClick={() =>
                                 void handleSetActiveTranslator({ kind: 'llm', id: selectedProvider.id })
                               }
@@ -1470,7 +1464,7 @@ export function SettingsView() {
                           <button
                             type="button"
                             className="btn"
-                            disabled={testResult.status === 'testing' || savingProvider}
+                            disabled={testResult.status === 'testing' || savingProvider || Boolean(jsonError)}
                             onClick={() => void handleTestConnection()}
                           >
                             <ToolIcon name="sparkles" />
@@ -1530,7 +1524,7 @@ export function SettingsView() {
               <div className="shortcut-list">
                 {ACTION_META.map(({ action, label, defaultAccelerator }) => {
                   const current =
-                    settings.shortcuts.find((item) => item.action === action)?.accelerator ?? defaultAccelerator
+                    shortcuts.find((item) => item.action === action)?.accelerator ?? defaultAccelerator
                   const recording = recordingAction === action
                   const conflicted = conflictActions.has(action)
                   return (
@@ -1538,13 +1532,13 @@ export function SettingsView() {
                       <div>
                         <div className="shortcut-name">
                           <span>{label}</span>
-                          {conflicted && <span className="badge error">冲突</span>}
+                          {conflicted && <span className="badge error">{conflictActions.get(action)}</span>}
                         </div>
                         <span className="field-hint">默认 {defaultAccelerator}</span>
                       </div>
                       <div className="shortcut-controls">
                         <span className={`kbd-pill${recording ? ' recording' : ''}`}>
-                          {recording ? '请按下快捷键…' : current}
+                          {recording ? recorder.hint : current}
                         </span>
                         <button
                           type="button"
@@ -1806,15 +1800,14 @@ export function SettingsView() {
 
       <OnboardingModal
         open={onboardingOpen}
-        shortcuts={settings.shortcuts}
-        conflictActions={conflictActions}
+        shortcuts={shortcuts}
+        recorder={recorder}
         conflictBanner={shortcutConflict}
         errorMessage={onboardingError ?? (previewReadFailed ? '无法读取浏览器设置。可选择「跳过引导」，仅本次生效。' : null)}
         config={config}
         meta={meta}
         secretStatus={secretStatus}
         selectedTranslator={activeTranslator}
-        onUpdateShortcut={commitShortcut}
         onSelectTranslator={(translator) => handleSetActiveTranslator(translator, false)}
         onFinish={handleFinishOnboarding}
       />

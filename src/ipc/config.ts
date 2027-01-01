@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import {
   DEFAULT_CONFIG,
+  extraError,
   extractOrigin,
   getTraditionalPreset,
   isTraditionalEngineId,
@@ -15,7 +16,7 @@ import {
   type ProbeInput,
   type SettingsUpdateInput,
 } from '../engine/configModel'
-import type { Shortcut } from '../types/ipc'
+import type { BindingStatus, Shortcut } from '../types/ipc'
 import { call, isTauri } from './client'
 
 const PREVIEW_CONFIG_KEY = 'snapink.preview.config'
@@ -90,10 +91,16 @@ export async function saveConfig(config: AppConfig): Promise<void> {
     region: item.region?.trim() ? item.region.trim() : null,
     customEndpoint: item.customEndpoint?.trim() ? item.customEndpoint.trim() : null,
   }))
+  for (const p of config.providers) {
+    const issue = extraError(p.extraBodyJson)
+    if (issue) throw new Error(issue)
+  }
   const providers = config.providers.map((item) => ({
     id: item.id,
     baseUrl: item.baseUrl.trim(),
     model: item.model.trim(),
+    disableThinking: item.disableThinking,
+    extraBodyJson: item.extraBodyJson,
     visionModel: item.visionModel?.trim() ? item.visionModel.trim() : null,
   }))
   const activeTranslator = sanitizeActiveTranslator({
@@ -149,7 +156,7 @@ export async function deleteSecret(providerId: string): Promise<void> {
 
 export async function testLlmConnection(probe: ProbeInput): Promise<number> {
   const targetId = (probe.engineId ?? probe.providerId ?? '').trim()
-  const payload: ProbeInput = {}
+  const payload: ProbeInput = { disableThinking: probe.disableThinking, extraBodyJson: probe.extraBodyJson }
   if (probe.providerId !== undefined && probe.providerId.trim()) payload.providerId = probe.providerId.trim()
   if (probe.engineId !== undefined && probe.engineId.trim()) payload.engineId = probe.engineId.trim()
   if (probe.baseUrl !== undefined) payload.baseUrl = probe.baseUrl.trim()
@@ -307,4 +314,18 @@ export function subscribeSettingsEvents(handlers: SettingsEventHandlers): () => 
     alive = false
     for (const off of unlisteners.splice(0)) off()
   }
+}
+
+export async function listModels(input: ProbeInput) {
+  if (!isTauri()) throw new Error('预览模式不连接模型服务，可手动填写')
+  return invoke<string[]>('llm_list_models', { input })
+}
+
+export async function recording(enabled: boolean) {
+  if (isTauri()) await invoke('shortcut_recording', { input: { enabled } })
+}
+
+export async function bindingStatus(): Promise<BindingStatus[]> {
+  if (isTauri()) return invoke('shortcut_status')
+  return previewSettings().shortcuts.map(s => ({ ...s, bound: true, actual: [s.accelerator], error: null }))
 }

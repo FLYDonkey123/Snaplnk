@@ -1,7 +1,8 @@
 import type { Diagnostics, UpdateCheckResult, UpdaterInput, UpdaterInstallInput, UpdaterProgress } from '../types/ipc'
+import { version } from '../../package.json'
 import { normalizeProgress } from './ocrSession'
 
-export const SNAPINK_VERSION = '0.3.1'
+export const SNAPINK_VERSION = version
 export const SNAPINK_NAME = `SnapInk（瞬墨）v${SNAPINK_VERSION}`
 
 export type UpdateState =

@@ -6,6 +6,7 @@ export interface BubbleSessionGuardState {
   sessionId: string | null
   sessionSeq: number
   pushSeq: number
+  notice?: string
   sourceText: string
   x: number
   y: number
@@ -66,7 +67,8 @@ export function acceptBubbleSession(
       sessionId: incoming.sessionId,
       sessionSeq: current.sessionSeq + 1,
       pushSeq: source === 'push' ? current.pushSeq + 1 : current.pushSeq,
-      sourceText: incoming.text ?? '',
+      notice: incoming.notice,
+      sourceText: incoming.notice ? '' : incoming.text ?? '',
       x: Number.isFinite(incoming.x) ? incoming.x : 0,
       y: Number.isFinite(incoming.y) ? incoming.y : 0,
       stream: createInitialStreamState(),

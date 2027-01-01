@@ -41,6 +41,8 @@ export interface SettingsUpdateInput extends Preferences {
 }
 
 export interface ProbeInput {
+  disableThinking?: boolean
+  extraBodyJson?: string
   providerId?: string
   engineId?: string
   baseUrl?: string
@@ -228,7 +230,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     key: 'deepseek',
     label: 'DeepSeek',
     baseUrl: 'https://api.deepseek.com/v1',
-    defaultModel: 'deepseek-chat',
+    defaultModel: 'deepseek-v4-flash',
     requiresApiKey: true,
     hint: '高性价比通用与代码翻译',
   },
@@ -387,7 +389,7 @@ export const DEFAULT_CONFIG: AppConfig = {
     {
       id: 'deepseek',
       baseUrl: 'https://api.deepseek.com/v1',
-      model: 'deepseek-chat',
+      model: 'deepseek-v4-flash',
       visionModel: null,
     },
     {
@@ -497,31 +499,74 @@ export function mergeShortcutsWithDefaults(shortcuts: readonly Shortcut[]): Shor
   }))
 }
 
+const functionKey = /^F(?:[1-9]|1\d|2[0-4])$/
+const namedKey = /^(?:Space|Tab|Backspace|Enter|Delete|Insert|Home|End|PageUp|PageDown|Arrow(?:Up|Down|Left|Right)|Minus|Equal|Comma|Period|Slash|Backslash|Semicolon|Quote|Backquote|BracketLeft|BracketRight)$/
+const keypad = /^Numpad(?:[0-9]|Add|Subtract|Multiply|Divide|Decimal|Enter)$/
+
 export function formatKeyToAccelerator(event: {
   key: string
+  code?: string
+  location?: number
+  getModifierState?: (key: string) => boolean
   ctrlKey?: boolean
   altKey?: boolean
   shiftKey?: boolean
   metaKey?: boolean
 }): string | null {
-  const raw = event.key
-  if (!raw || ['Control', 'Shift', 'Alt', 'Meta'].includes(raw)) return null
+  if (event.key === 'AltGraph' || event.getModifierState?.('AltGraph')) return null
+  const code = event.code
+  let name: string
+  if (code && code !== 'Unidentified') {
+    if (/^Key[A-Z]$/.test(code)) name = code.slice(3)
+    else if (/^Digit[0-9]$/.test(code)) name = code.slice(5)
+    else if (functionKey.test(code) || namedKey.test(code) || keypad.test(code)) name = code
+    else return null
+  } else {
+    if (event.location === 3) return null
+    name = event.key === ' ' ? 'Space' : event.key
+    if (/^[a-z0-9]$/i.test(name)) name = name.toUpperCase()
+    else if (!functionKey.test(name) && !namedKey.test(name)) return null
+  }
   const parts: string[] = []
   if (event.ctrlKey) parts.push('Ctrl')
   if (event.altKey) parts.push('Alt')
   if (event.shiftKey) parts.push('Shift')
   if (event.metaKey) parts.push('Super')
+  if (!parts.length && !functionKey.test(name)) return null
+  return [...parts, name].join('+')
+}
 
-  let keyName = raw
-  if (raw === ' ') keyName = 'Space'
-  else if (raw.length === 1) keyName = raw.toUpperCase()
-  else if (/^F\d{1,2}$/i.test(raw)) keyName = raw.toUpperCase()
-  else if (raw === 'Escape') return null
-
-  const isFunctionKey = /^F\d{1,2}$/.test(keyName)
-  if (!isFunctionKey && parts.length === 0) return null
-  parts.push(keyName)
-  return parts.join('+')
+const switchable: Record<string, string[]> = {
+  'api.deepseek.com': ['deepseek-v4-flash', 'deepseek-v4-pro'],
+  'open.bigmodel.cn': ['glm-4.5', 'glm-4.5-air', 'glm-4.5-flash', 'glm-4.6', 'glm-4.7'],
+  'ark.cn-beijing.volces.com': ['doubao-seed-1-6-250615', 'doubao-seed-1-6-flash-250715', 'doubao-seed-1-6-251015'],
+  'dashscope.aliyuncs.com': ['qwen3-235b-a22b', 'qwen3-30b-a3b', 'qwen3-32b', 'qwen3-14b', 'qwen3-8b', 'qwen3-4b', 'qwen3-1.7b', 'qwen3-0.6b', 'qwen-plus', 'qwen-turbo'],
+}
+function modelHost(base: string) {
+  try { return new URL(base).hostname.replace(/^dashscope-intl\./, 'dashscope.') } catch { return '' }
+}
+export function canDisableThinking(p: ModelProvider) {
+  const host = modelHost(p.baseUrl)
+  return Object.hasOwn(switchable, host) && [p.model, p.visionModel].some(m => switchable[host].includes(m?.trim() ?? ''))
+}
+export function modelCandidates(p: ModelProvider) {
+  const host = modelHost(p.baseUrl)
+  const preset = PROVIDER_PRESETS.find(item => modelHost(item.baseUrl) === host)
+  const extra = host === 'dashscope.aliyuncs.com' ? ['qwen-vl-plus', 'qwen3-vl-plus', 'qwen-max']
+    : host === 'open.bigmodel.cn' ? ['glm-4.5v', 'glm-4v-plus']
+    : ['localhost', '127.0.0.1'].includes(host) ? ['qwen3:8b', 'llama3.2:latest'] : []
+  return [...(Object.hasOwn(switchable, host) ? switchable[host] : []), ...extra, preset?.defaultModel, preset?.vlmModel].filter((s): s is string => Boolean(s))
+}
+export function extraError(raw?: string) {
+  if (!raw?.trim()) return ''
+  if (new TextEncoder().encode(raw).length > 65536) return '附加参数超过 64 KiB'
+  try {
+    const obj = JSON.parse(raw)
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+      return ['messages', 'stream', 'model'].some(k => Object.hasOwn(obj, k)) ? '不能覆盖 messages、stream 或 model' : ''
+    }
+  } catch { /* incomplete draft */ }
+  return '请填写有效的 JSON 对象'
 }
 
 export function isThemeMode(value: unknown): value is ThemeMode {

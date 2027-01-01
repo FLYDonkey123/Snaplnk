@@ -10,7 +10,8 @@ use ::windows::Win32::{
     },
     UI::Accessibility::{
         CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
-        TreeScope_Children, UIA_BoundingRectanglePropertyId, UIA_WindowControlTypeId,
+        IUIAutomationTextPattern, TreeScope_Children, UIA_BoundingRectanglePropertyId,
+        UIA_TextPatternId, UIA_WindowControlTypeId,
     },
 };
 use std::{
@@ -23,9 +24,9 @@ use windows_sys::Win32::{
     Graphics::{Dwm::*, Gdi::*},
     System::{
         DataExchange::{
-            CloseClipboard, CountClipboardFormats, EmptyClipboard, GetClipboardData,
+            CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
             GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
-            OpenClipboard, SetClipboardData,
+            OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
         },
         Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE},
         Ole::CF_UNICODETEXT,
@@ -34,7 +35,7 @@ use windows_sys::Win32::{
         HiDpi::*,
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-            KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_C, VK_F24,
+            KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_C,
             VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
         },
         WindowsAndMessaging::*,
@@ -1205,43 +1206,107 @@ impl OpenedClipboard {
         }
     }
 
-    fn backup(&self) -> Result<Option<TextBackup>> {
-        // Don't send Ctrl+C if a non-text clipboard (e.g. an image or files)
-        // would be irreversibly lost. A genuinely empty clipboard is restorable.
-        let Some(text) = self.text()? else {
-            return Ok((unsafe { CountClipboardFormats() } == 0).then(|| TextBackup(null_mut())));
-        };
+    fn backup(&self) -> Result<Vec<(u32, TextBackup)>> {
         unsafe {
-            // Prepare the restore buffer before displacing any clipboard contents.
-            let backup = TextBackup(GlobalAlloc(GMEM_MOVEABLE, text.len() * size_of::<u16>()));
-            if backup.0.is_null() {
-                return Err(last_error());
+            let png = RegisterClipboardFormatW(windows_sys::w!("PNG"));
+            let mime = RegisterClipboardFormatW(windows_sys::w!("image/png"));
+            let mut formats = Vec::new();
+            let mut id = 0;
+            loop {
+                SetLastError(0);
+                id = EnumClipboardFormats(id);
+                if id == 0 {
+                    if GetLastError() != 0 {
+                        return Err(last_error());
+                    }
+                    break;
+                }
+                formats.push(id);
             }
-            let ptr = GlobalLock(backup.0).cast::<u16>();
-            if ptr.is_null() {
-                return Err(last_error());
-            }
-            std::ptr::copy_nonoverlapping(text.as_ptr(), ptr, text.len());
-            GlobalUnlock(backup.0);
-            Ok(Some(backup))
+            let mut remaining = 32 * 1024 * 1024;
+            backup_formats(&formats, [png, mime])?
+                .into_iter()
+                .map(|format| {
+                    let data = GetClipboardData(format);
+                    if data.is_null() {
+                        return Err(last_error());
+                    }
+                    Ok((format, duplicate_memory(data, &mut remaining)?))
+                })
+                .collect()
         }
     }
 
-    fn restore(&self, mut backup: TextBackup) -> Result<()> {
+    fn restore(&self, backup: Vec<(u32, TextBackup)>) -> Result<()> {
         unsafe {
             if EmptyClipboard() == 0 {
                 return Err(last_error());
             }
-            if !backup.0.is_null() {
-                if SetClipboardData(TEXT_FORMAT, backup.0).is_null() {
-                    return Err(last_error());
-                }
-                // SetClipboardData transferred ownership to the system.
-                backup.0 = null_mut();
-            }
+            restore_formats(backup, |format, data| {
+                !SetClipboardData(format, data).is_null()
+            })
         }
-        Ok(())
     }
+}
+
+const SPECIAL: &str = "剪贴板包含文件或特殊格式，无法无损备份。请先保存内容后再划词。";
+const LARGE: &str = "剪贴板内容超过 32 MiB，无法无损备份。请先保存内容后再划词。";
+fn backup_formats(formats: &[u32], png: [u32; 2]) -> Result<Vec<u32>> {
+    // Windows synthesizes CF_BITMAP from DIB and ANSI/OEM text from Unicode.
+    let mut result = vec![];
+    for &id in formats {
+        match id {
+            2 if formats.contains(&8) || formats.contains(&17) => continue,
+            1 | 7 | 16 if formats.contains(&TEXT_FORMAT) => continue,
+            8 | 17 | TEXT_FORMAT => {}
+            _ if png.contains(&id) => {}
+            _ => return Err(SPECIAL.into()),
+        }
+        result.push(id);
+    }
+    Ok(result)
+}
+unsafe fn duplicate_memory(data: HGLOBAL, remaining: &mut usize) -> Result<TextBackup> {
+    let size = GlobalSize(data);
+    if size == 0 {
+        return Err(SPECIAL.into());
+    }
+    *remaining = remaining.checked_sub(size).ok_or(LARGE)?;
+    let backup = TextBackup(GlobalAlloc(GMEM_MOVEABLE, size));
+    if backup.0.is_null() {
+        return Err(last_error());
+    }
+    let src = GlobalLock(data);
+    if src.is_null() {
+        return Err(last_error());
+    }
+    let dst = GlobalLock(backup.0);
+    if !dst.is_null() {
+        std::ptr::copy_nonoverlapping(src.cast::<u8>(), dst.cast::<u8>(), size);
+        GlobalUnlock(backup.0);
+    }
+    GlobalUnlock(data);
+    if dst.is_null() {
+        return Err(SPECIAL.into());
+    }
+    Ok(backup)
+}
+fn restore_formats(
+    backup: Vec<(u32, TextBackup)>,
+    mut set: impl FnMut(u32, HGLOBAL) -> bool,
+) -> Result<()> {
+    let mut failed = false;
+    for (id, mut data) in backup {
+        if set(id, data.0) {
+            data.0 = null_mut()
+        } else {
+            failed = true
+        }
+    }
+    if failed {
+        return Err("剪贴板恢复不完整，请检查原内容。".into());
+    }
+    Ok(())
 }
 
 struct TextBackup(HGLOBAL);
@@ -1253,6 +1318,8 @@ impl Drop for TextBackup {
     }
 }
 
+// Unassigned virtual key, outside the bindable set (including F24).
+const MASK_KEY: u16 = 0xe8;
 fn copy_keys(down: impl Fn(u16) -> bool) -> Vec<INPUT> {
     let key = |code, release| INPUT {
         r#type: INPUT_KEYBOARD,
@@ -1287,7 +1354,7 @@ fn copy_keys(down: impl Fn(u16) -> bool) -> Vec<INPUT> {
         .iter()
         .any(|&vk| matches!(vk, VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN))
     {
-        keys.extend([key(VK_F24, false), key(VK_F24, true)]);
+        keys.extend([key(MASK_KEY, false), key(MASK_KEY, true)]);
     }
     keys.extend(held.into_iter().map(|vk| key(vk, true)));
     keys.extend([
@@ -1360,22 +1427,66 @@ fn wait_for_copy<C>(
     }
 }
 
+fn automation_selection() -> Option<String> {
+    unsafe {
+        let status = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _com = if status.is_ok() {
+            Some(ComScope)
+        } else if status == RPC_E_CHANGED_MODE {
+            None
+        } else {
+            return None;
+        };
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+            .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
+            .ok()?;
+        if let Ok(client) = uia.cast::<IUIAutomation2>() {
+            let _ = client.SetConnectionTimeout(200);
+            let _ = client.SetTransactionTimeout(200);
+        }
+        let focus = uia.GetFocusedElement().ok()?;
+        if focus.CurrentIsPassword().ok()?.as_bool() {
+            return Some(String::new());
+        }
+        let pattern: IUIAutomationTextPattern =
+            focus.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+        let ranges = pattern.GetSelection().ok()?;
+        let count = ranges.Length().ok()?;
+        if !(1..=64).contains(&count) {
+            return None;
+        }
+        let mut parts = vec![];
+        let mut remaining = 1048576;
+        for i in 0..count {
+            let text = ranges.GetElement(i).ok()?.GetText(remaining + 1).ok()?;
+            remaining -= text.len() as i32;
+            if remaining < 0 {
+                return None;
+            }
+            parts.push(text.to_string());
+        }
+        let text = parts.join("\n");
+        (!text.trim().is_empty()).then_some(text)
+    }
+}
+
+fn selection_backup(clipboard: Option<OpenedClipboard>) -> Result<(Vec<(u32, TextBackup)>, u32)> {
+    let clipboard = clipboard.ok_or("剪贴板正被其他程序占用，请稍后重试。")?;
+    let backup = clipboard.backup()?;
+    Ok((backup, unsafe { GetClipboardSequenceNumber() }))
+}
+
 fn read_selection(owner: HWND) -> Result<Option<String>> {
     let focus = unsafe { GetForegroundWindow() };
     if focus.is_null() || owns_window(focus) {
         return Ok(None);
     }
+    if let Some(text) = automation_selection() {
+        return Ok((!text.is_empty() && unsafe { GetForegroundWindow() } == focus).then_some(text));
+    }
     let mut target_pid = 0;
     unsafe { GetWindowThreadProcessId(focus, &mut target_pid) };
-    let (backup, sequence) = {
-        let Some(clipboard) = OpenedClipboard::open(owner) else {
-            return Ok(None);
-        };
-        let Some(backup) = clipboard.backup()? else {
-            return Ok(None);
-        };
-        (backup, unsafe { GetClipboardSequenceNumber() })
-    };
+    let (backup, sequence) = selection_backup(OpenedClipboard::open(owner))?;
     let keys = copy_keys(|vk| unsafe { GetAsyncKeyState(i32::from(vk)) < 0 });
     unsafe {
         if target_pid == 0
@@ -1388,7 +1499,7 @@ fn read_selection(owner: HWND) -> Result<Option<String>> {
         let sent = SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32);
         if sent != keys.len() as u32 {
             // A partial injection must not leave a synthetic key held down.
-            if sent == 1 && keys[0].Anonymous.ki.wVk == VK_F24 {
+            if sent == 1 && keys[0].Anonymous.ki.wVk == MASK_KEY {
                 SendInput(1, keys[1..].as_ptr(), size_of::<INPUT>() as i32);
             } else if sent as usize > keys.len() - 4 {
                 SendInput(
@@ -1508,6 +1619,41 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
+    fn initial_clipboard_contention_returns_visible_notice() {
+        assert_eq!(
+            selection_backup(None).err().as_deref(),
+            Some("剪贴板正被其他程序占用，请稍后重试。")
+        );
+    }
+
+    #[test]
+    fn image_memory_round_trip_and_unsupported_formats() {
+        assert_eq!(
+            backup_formats(&[17, 8, 2, 50000], [50000, 50001]).unwrap(),
+            [17, 8, 50000]
+        );
+        assert_eq!(
+            backup_formats(&[15, 13], [50000, 50001]).unwrap_err(),
+            SPECIAL
+        );
+        unsafe {
+            let data = TextBackup(GlobalAlloc(GMEM_MOVEABLE, 8));
+            GlobalLock(data.0).cast::<u64>().write(0xabcdef1234567890);
+            GlobalUnlock(data.0);
+            assert!(duplicate_memory(data.0, &mut 7).err().unwrap() == LARGE);
+            let copy = duplicate_memory(data.0, &mut 64).unwrap();
+            drop(data);
+            restore_formats(vec![(17, copy)], |id, mem| {
+                let owner = TextBackup(mem);
+                assert_eq!(id, 17);
+                assert_eq!(GlobalLock(owner.0).cast::<u64>().read(), 0xabcdef1234567890);
+                GlobalUnlock(owner.0);
+                true
+            })
+            .unwrap();
+        }
+    }
+    #[test]
     fn contended_clipboard_restores_after_read_deadline_without_late_translation() {
         for (busy_ms, expect_read) in [(40, true), (200, false), (850, false), (4000, false)] {
             let now = Cell::new(Duration::ZERO);
@@ -1609,8 +1755,8 @@ mod tests {
         assert_eq!(
             keys,
             [
-                (VK_F24, false),
-                (VK_F24, true),
+                (MASK_KEY, false),
+                (MASK_KEY, true),
                 (VK_LMENU, true),
                 (VK_RSHIFT, true),
                 (VK_LCONTROL, false),
@@ -1636,8 +1782,8 @@ mod tests {
                 .map(|input| unsafe { input.Anonymous.ki })
                 .collect();
             assert_eq!(keys.len(), 2 + held.len() + 4);
-            assert_eq!((keys[0].wVk, keys[0].dwFlags), (VK_F24, 0));
-            assert_eq!((keys[1].wVk, keys[1].dwFlags), (VK_F24, KEYEVENTF_KEYUP));
+            assert_eq!((keys[0].wVk, keys[0].dwFlags), (MASK_KEY, 0));
+            assert_eq!((keys[1].wVk, keys[1].dwFlags), (MASK_KEY, KEYEVENTF_KEYUP));
             assert!(keys[2..2 + held.len()]
                 .iter()
                 .all(|key| held.contains(&key.wVk) && key.dwFlags & KEYEVENTF_KEYUP != 0));
@@ -1646,7 +1792,7 @@ mod tests {
         assert_eq!(keys.len(), 6);
         assert!(keys
             .iter()
-            .all(|input| unsafe { input.Anonymous.ki.wVk } != VK_F24));
+            .all(|input| unsafe { input.Anonymous.ki.wVk } != MASK_KEY));
     }
     #[test]
     fn bubble_reapplies_target_pixels_after_dpi_resize_and_checks_the_result() {

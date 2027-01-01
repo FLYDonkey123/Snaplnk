@@ -1,8 +1,7 @@
+import type { ShortcutRecorder } from './useShortcutRecorder'
 import { useEffect, useMemo, useState } from 'react'
 import {
   ACTION_META,
-  detectShortcutDuplicates,
-  formatKeyToAccelerator,
   getTranslatorDisplayName,
   inferProviderLabel,
   nextOnboardingStep,
@@ -19,14 +18,13 @@ import { ToolIcon } from './icons'
 export interface OnboardingModalProps {
   open: boolean
   shortcuts: readonly Shortcut[]
-  conflictActions: ReadonlySet<Action>
+  recorder: ShortcutRecorder
   conflictBanner: string | null
   errorMessage?: string | null
   config: AppConfig
   meta: ExtendedConfigMeta
   secretStatus: Readonly<Record<string, boolean>>
   selectedTranslator: ActiveTranslator
-  onUpdateShortcut: (action: Action, accelerator: string) => Promise<boolean>
   onSelectTranslator: (translator: ActiveTranslator) => Promise<void>
   onFinish: (action: 'capture' | 'tray' | 'skip') => Promise<void>
 }
@@ -40,19 +38,18 @@ const STEP_META: readonly { title: string; subtitle: string }[] = [
 export function OnboardingModal({
   open,
   shortcuts,
-  conflictActions,
+  recorder,
   conflictBanner,
   errorMessage,
   config,
   meta,
   secretStatus,
   selectedTranslator,
-  onUpdateShortcut,
   onSelectTranslator,
   onFinish,
 }: OnboardingModalProps) {
   const [step, setStep] = useState<OnboardingStep>(0)
-  const [recordingAction, setRecordingAction] = useState<Action | null>(null)
+  const { action: recordingAction, start: setRecordingAction, errors: conflictActions } = recorder
   const [submitting, setSubmitting] = useState(false)
 
   useEffect(() => {
@@ -63,26 +60,7 @@ export function OnboardingModal({
     }
   }, [open])
 
-  useEffect(() => {
-    if (!open || !recordingAction) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      event.preventDefault()
-      event.stopPropagation()
-      if (event.key === 'Escape') {
-        setRecordingAction(null)
-        return
-      }
-      const accelerator = formatKeyToAccelerator(event)
-      if (!accelerator) return
-      const target = recordingAction
-      setRecordingAction(null)
-      void onUpdateShortcut(target, accelerator)
-    }
-    window.addEventListener('keydown', onKeyDown, true)
-    return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [open, recordingAction, onUpdateShortcut])
-
-  const duplicateActions = useMemo(() => detectShortcutDuplicates(shortcuts), [shortcuts])
+  useEffect(() => { if (open) recorder.cancel() }, [step, open])
 
   const captureShortcut = useMemo(
     () => shortcuts.find((item) => item.action === 'capture')?.accelerator ?? 'F1',
@@ -99,6 +77,7 @@ export function OnboardingModal({
   if (!open) return null
 
   async function handleFinish(action: 'capture' | 'tray' | 'skip') {
+    recorder.cancel()
     if (submitting) return
     setSubmitting(true)
     try {
@@ -168,7 +147,7 @@ export function OnboardingModal({
                 <p>默认热键已自动注册，若与其他软件冲突会高亮提醒，可点击「修改」当场替换。</p>
               </div>
 
-              {(conflictBanner || conflictActions.size > 0 || duplicateActions.size > 0) && (
+              {(conflictBanner || conflictActions.size > 0) && (
                 <div className="alert-banner" role="alert">
                   <span className="alert-banner-main">
                     <ToolIcon name="alert" />
@@ -184,7 +163,7 @@ export function OnboardingModal({
                   const current =
                     shortcuts.find((item) => item.action === action)?.accelerator ?? defaultAccelerator
                   const recording = recordingAction === action
-                  const hasConflict = conflictActions.has(action) || duplicateActions.has(action)
+                  const hasConflict = conflictActions.has(action)
                   return (
                     <div
                       key={action}
@@ -193,13 +172,13 @@ export function OnboardingModal({
                       <div className="onboarding-shortcut-info">
                         <div className="shortcut-name">
                           <span>{label}</span>
-                          {hasConflict && <span className="badge error">冲突</span>}
+                          {hasConflict && <span className="badge error">{conflictActions.get(action)}</span>}
                         </div>
                         <span className="field-hint">默认 {defaultAccelerator}</span>
                       </div>
                       <div className="shortcut-controls">
                         <span className={`kbd-pill${recording ? ' recording' : ''}`}>
-                          {recording ? '按下新组合键…' : current}
+                          {recording ? recorder.hint : current}
                         </span>
                         <button
                           type="button"

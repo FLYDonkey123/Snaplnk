@@ -136,6 +136,8 @@ export interface ModeChange {
 }
 
 export interface Provider {
+  disableThinking?: boolean
+  extraBodyJson?: string
   id: string
   baseUrl: string
   model: string
@@ -172,6 +174,8 @@ export interface ProviderRef {
 }
 
 export interface ConnectionProbe {
+  disableThinking?: boolean
+  extraBodyJson?: string
   providerId?: string
   engineId?: string
   baseUrl?: string
@@ -270,6 +274,7 @@ export interface OcrRecognizeResult {
 }
 
 export interface BubbleSession {
+  notice?: string
   sessionId: string
   text: string
   x: number
@@ -466,6 +471,9 @@ export interface Commands {
   updater_install: { input: UpdaterInstallInput, result: void }
   diagnostics_collect: { input: void, result: Diagnostics }
   feedback_open_issue: { input: FeedbackInput | void, result: { url: string } }
+  shortcut_status: { input: void, result: BindingStatus[] }
+  shortcut_recording: { input: { enabled: boolean }, result: void }
+  llm_list_models: { input: ConnectionProbe, result: string[] }
   shortcut_update: { input: Shortcut, result: void }
   autostart_set: { input: Switch, result: void }
 }
@@ -486,4 +494,10 @@ export interface Events {
   "settings:changed": Settings
   "updater:progress": UpdaterProgress
   "shortcut:conflict": Shortcut
+}
+
+export interface BindingStatus extends Shortcut {
+  bound: boolean
+  actual: string[]
+  error: 'invalid' | 'duplicate' | 'reserved' | 'systemOccupied' | 'rollbackFailed' | 'paused' | null
 }

@@ -168,6 +168,10 @@ pub struct ModeChange {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Provider {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_body_json: Option<String>,
     pub id: String,
     pub base_url: String,
     pub model: String,
@@ -258,6 +262,7 @@ pub struct Settings {
     #[serde(default)]
     pub onboarding_completed: bool,
     pub autostart: bool,
+    #[serde(default)]
     pub shortcuts: Vec<Shortcut>,
     pub language: String,
     pub save_directory: Option<String>,

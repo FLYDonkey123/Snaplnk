@@ -25,6 +25,8 @@ pub struct Probe {
     custom_endpoint: Option<String>,
     base_url: Option<String>,
     model: Option<String>,
+    disable_thinking: Option<bool>,
+    extra_body_json: Option<String>,
     api_key: Option<String>,
 }
 fn resolve(app: &AppHandle, input: Probe) -> Reply<(Connection, String)> {
@@ -68,6 +70,17 @@ fn resolve(app: &AppHandle, input: Probe) -> Reply<(Connection, String)> {
         Connection {
             url,
             model: model.into(),
+            disable: input
+                .disable_thinking
+                .or_else(|| saved.and_then(|p| p.disable_thinking))
+                .unwrap_or(false),
+            extra: crate::llm::extra(
+                input
+                    .extra_body_json
+                    .as_deref()
+                    .or_else(|| saved.and_then(|p| p.extra_body_json.as_deref())),
+            )
+            .map_err(invalid)?,
             key,
         },
         config.system_prompt,
@@ -130,6 +143,13 @@ fn probe_route(app: &AppHandle, mut probe: Probe, testing: bool) -> Reply<Route>
     }
     let (connection, prompt) = resolve(app, probe)?;
     Ok(Route::Llm(connection, prompt))
+}
+
+#[tauri::command]
+pub async fn llm_list_models(app: AppHandle, mut input: Probe) -> Reply<Vec<String>> {
+    input.model = Some("list".into());
+    input.extra_body_json = Some(String::new());
+    resolve(&app, input)?.0.models().await
 }
 
 #[tauri::command]

@@ -42,13 +42,145 @@ fn status(code: u16) -> IpcError {
         _ => fail(&format!("模型服务返回 HTTP {code}")),
     }
 }
+type Params = serde_json::Map<String, Value>;
+pub fn extra(raw: Option<&str>) -> Result<Params, &'static str> {
+    let Some(raw) = raw.filter(|v| !v.trim().is_empty()) else {
+        return Ok(Params::new());
+    };
+    if raw.len() > 65536 {
+        return Err("附加参数超过 64 KiB");
+    }
+    let Value::Object(params) =
+        serde_json::from_str(raw).map_err(|_| "附加参数必须为 JSON 对象")?
+    else {
+        return Err("附加参数必须为 JSON 对象");
+    };
+    if ["model", "stream", "messages"]
+        .iter()
+        .any(|k| params.contains_key(*k))
+    {
+        return Err("附加参数不能覆盖 model、stream 或 messages");
+    }
+    Ok(params)
+}
+
+#[derive(Default)]
+struct LeadingThink {
+    prefix: String,
+    thinking: bool,
+    visible: bool,
+}
+impl LeadingThink {
+    fn push(&mut self, part: &str) -> String {
+        if self.visible {
+            return part.to_owned();
+        }
+        self.prefix.push_str(part);
+        loop {
+            if self.thinking {
+                if let Some(end) = self.prefix.find("</think>") {
+                    self.prefix.drain(..end + 8);
+                    self.thinking = false;
+                } else {
+                    // Keep only a possible split closing tag.
+                    let keep = (1..8)
+                        .rev()
+                        .find(|&n| self.prefix.ends_with(&"</think>"[..n]))
+                        .unwrap_or(0);
+                    self.prefix.drain(..self.prefix.len() - keep);
+                    return String::new();
+                }
+            }
+            let start = self.prefix.trim_start();
+            if "<think>".starts_with(start) && start.len() < 7 {
+                if start.is_empty() {
+                    self.prefix.clear()
+                }
+                return String::new();
+            }
+            if let Some(rest) = start.strip_prefix("<think>") {
+                self.prefix = rest.to_string();
+                self.thinking = true;
+            } else {
+                self.visible = true;
+                return std::mem::take(&mut self.prefix);
+            }
+        }
+    }
+}
+fn visible(text: &str) -> Reply<String> {
+    let output = LeadingThink::default().push(text);
+    if output.trim().is_empty() {
+        return Err(fail("模型未返回译文"));
+    }
+    Ok(output.trim().to_owned())
+}
+
 pub struct Connection {
+    pub disable: bool,
+    pub extra: Params,
     pub url: Url,
     pub model: String,
     pub key: Option<String>,
 }
 impl Connection {
+    fn body(&self, mut body: Value) -> Value {
+        body.as_object_mut().unwrap().extend(self.extra.clone());
+        if self.disable {
+            match (self.url.host_str().unwrap_or(""), self.model.as_str()) {
+                ("api.deepseek.com", "deepseek-v4-flash" | "deepseek-v4-pro")
+                | (
+                    "open.bigmodel.cn",
+                    "glm-4.5" | "glm-4.5-air" | "glm-4.5-flash" | "glm-4.6" | "glm-4.7",
+                )
+                | (
+                    "ark.cn-beijing.volces.com",
+                    "doubao-seed-1-6-250615"
+                    | "doubao-seed-1-6-flash-250715"
+                    | "doubao-seed-1-6-251015",
+                ) => body["thinking"] = json!({"type":"disabled"}),
+                (
+                    "dashscope.aliyuncs.com" | "dashscope-intl.aliyuncs.com",
+                    "qwen3-235b-a22b" | "qwen3-30b-a3b" | "qwen3-32b" | "qwen3-14b" | "qwen3-8b"
+                    | "qwen3-4b" | "qwen3-1.7b" | "qwen3-0.6b" | "qwen-plus" | "qwen-turbo",
+                ) => body["enable_thinking"] = json!(false),
+                _ => {}
+            }
+        }
+        body
+    }
     async fn send(&self, body: Value, seconds: u64) -> Reply<Response> {
+        self.request(Some(self.body(body)), seconds).await
+    }
+    pub async fn models(&self) -> Reply<Vec<String>> {
+        let mut response = self.request(None, 20).await?;
+        let mut data = vec![];
+        while let Some(chunk) = response.chunk().await.map_err(network)? {
+            if data.len() + chunk.len() > MAX_EVENT {
+                return Err(fail("模型列表过大"));
+            }
+            data.extend_from_slice(&chunk);
+        }
+        let json: Value = serde_json::from_slice(&data).map_err(|_| fail("无法解析模型列表"))?;
+        let mut ids: Vec<String> = json["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["id"].as_str())
+            .filter(|id| {
+                !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+            })
+            .take(2000)
+            .map(str::to_owned)
+            .collect();
+        ids.sort();
+        ids.dedup();
+        if ids.is_empty() {
+            return Err(fail("未获取到模型，可手动填写"));
+        }
+        Ok(ids)
+    }
+    async fn request(&self, body: Option<Value>, seconds: u64) -> Reply<Response> {
         let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
@@ -60,7 +192,16 @@ impl Connection {
             builder = builder.no_proxy();
         }
         let client = builder.build().map_err(network)?;
-        let mut request = client.post(self.url.clone()).json(&body);
+        let mut request = if let Some(body) = body {
+            client.post(self.url.clone()).json(&body)
+        } else {
+            let mut url = self.url.clone();
+            url.set_path(&format!(
+                "{}/models",
+                self.url.path().trim_end_matches("/chat/completions")
+            ));
+            client.get(url)
+        };
         if let Some(key) = &self.key {
             request = request.bearer_auth(key)
         }
@@ -74,9 +215,9 @@ impl Connection {
         let started = Instant::now();
         let body = json!({
             "model":self.model, "messages":[{"role":"user","content":"Reply OK"}],
-            "max_tokens":4, "stream":false
+            "max_tokens":2048, "stream":false
         });
-        let mut response = self.send(body, 25).await?;
+        let mut response = self.send(body, 60).await?;
         let mut buffer = Vec::new();
         while let Some(bytes) = response.chunk().await.map_err(network)? {
             if buffer.len() + bytes.len() > MAX_EVENT {
@@ -89,6 +230,11 @@ impl Connection {
         if !result["error"].is_null() || !result["choices"][0]["message"].is_object() {
             return Err(fail("模型测试失败，请检查服务地址和模型名称"));
         }
+        visible(
+            result["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or_default(),
+        )?;
         Ok(started.elapsed().as_millis().min(u32::MAX as u128) as u32)
     }
     pub async fn translate(
@@ -130,6 +276,7 @@ struct Sse {
     data: String,
     done: bool,
     finished: bool,
+    filter: LeadingThink,
     content: bool,
 }
 impl Sse {
@@ -182,8 +329,11 @@ impl Sse {
             .as_str()
             .filter(|s| !s.is_empty())
         {
-            self.content = true;
-            emit(delta.to_owned())?;
+            let delta = self.filter.push(delta);
+            if !delta.is_empty() {
+                self.content |= !delta.trim().is_empty();
+                emit(delta)?;
+            }
         }
         if choice["finish_reason"].is_string() {
             self.finished = true;
@@ -205,6 +355,90 @@ impl Sse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn list_models_uses_versioned_path_and_bearer() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = crate::config::endpoint(&format!("http://{}/v1", server.local_addr().unwrap()))
+            .unwrap();
+        let thread = std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut bytes = [0; 4096];
+            let n = socket.read(&mut bytes).unwrap();
+            let request = String::from_utf8_lossy(&bytes[..n]).to_lowercase();
+            assert!(request.starts_with("get /v1/models "));
+            assert!(request.contains("authorization: bearer test-key"));
+            let body = r#"{"data":[{"id":"a"},{"id":"a"},{"id":"b"}]}"#;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+        let client = Connection {
+            url,
+            model: "".into(),
+            key: Some("test-key".into()),
+            disable: false,
+            extra: Params::new(),
+        };
+        assert_eq!(client.models().await.ok().unwrap(), ["a", "b"]);
+        thread.join().unwrap();
+    }
+    #[test]
+    fn thinking_and_extras() {
+        for bad in [
+            "[]",
+            "null",
+            "{",
+            "{\"stream\":false}",
+            "{\"messages\":[]}",
+            "{\"model\":1}",
+        ] {
+            assert!(extra(Some(bad)).is_err())
+        }
+        for (host, model, field) in [
+            ("api.deepseek.com", "deepseek-v4-flash", "thinking"),
+            ("open.bigmodel.cn", "glm-4.5", "thinking"),
+            (
+                "ark.cn-beijing.volces.com",
+                "doubao-seed-1-6-250615",
+                "thinking",
+            ),
+            ("dashscope.aliyuncs.com", "qwen3-32b", "enable_thinking"),
+            ("api.deepseek.com", "deepseek-reasoner", ""),
+            ("example.org", "glm-4.5", ""),
+        ] {
+            let c = Connection {
+                url: crate::config::endpoint(&format!("https://{host}")).unwrap(),
+                model: model.into(),
+                key: None,
+                disable: true,
+                extra: extra(Some(r#"{"temperature":0.2}"#)).unwrap(),
+            };
+            let b = c.body(json!({}));
+            assert_eq!(b["temperature"], 0.2);
+            if field.is_empty() {
+                assert_eq!(b.as_object().unwrap().len(), 1)
+            } else {
+                assert!(b.get(field).is_some())
+            }
+        }
+        for bad in ["", "  ", "<think>secret", "<think>secret</think>"] {
+            assert!(visible(bad).is_err())
+        }
+        let mut f = LeadingThink::default();
+        let out: String = " <think>秘密</think>答案<think>"
+            .chars()
+            .map(|c| f.push(&c.to_string()))
+            .collect();
+        assert_eq!(out, "答案<think>");
+    }
     #[tokio::test]
     async fn loopback_completion_and_stream() {
         use std::{
@@ -263,6 +497,8 @@ mod tests {
         let client = Connection {
             url,
             model: "local".into(),
+            disable: false,
+            extra: Params::new(),
             key: None,
         };
         assert!(client.test().await.is_ok());
@@ -332,11 +568,10 @@ impl Connection {
         if !value["error"].is_null() {
             return Err(fail("模型调用失败"));
         }
-        value["choices"][0]["message"]["content"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| fail("模型未返回文本"))
+        visible(
+            value["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or_default(),
+        )
     }
 }

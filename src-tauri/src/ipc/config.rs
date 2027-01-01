@@ -116,6 +116,16 @@ fn merge_config(old: &Models, input: serde_json::Value) -> Reply<Models> {
     }
     for (index, item) in next.providers.iter_mut().enumerate() {
         let raw = &input["providers"][index];
+        if let Some(previous) = old.find(&item.provider.id) {
+            if raw.get("disableThinking").is_none() {
+                item.provider.disable_thinking = previous.provider.disable_thinking;
+            }
+            if raw.get("extraBodyJson").is_none() {
+                item.provider
+                    .extra_body_json
+                    .clone_from(&previous.provider.extra_body_json);
+            }
+        }
         if raw.get("visionModel").is_none() && raw.get("vlmModel").is_none() {
             item.vision_model = old
                 .find(&item.provider.id)
@@ -197,7 +207,9 @@ fn enabled(app: &AppHandle) -> Reply<bool> {
 #[tauri::command]
 pub async fn settings_get(app: AppHandle, store: State<'_, Store>) -> Reply<General> {
     let mut general = lock(&store)?.settings.clone();
-    general.settings.autostart = enabled(&app)?;
+    if let Ok(value) = enabled(&app) {
+        general.settings.autostart = value;
+    }
     Ok(general)
 }
 #[derive(serde::Deserialize)]
@@ -242,7 +254,9 @@ pub async fn settings_update(
     if let Some(enabled) = input.auto_check_update {
         next.settings.settings.auto_check_update = enabled;
     }
-    next.settings.settings.autostart = enabled(&app)?;
+    if let Ok(value) = enabled(&app) {
+        next.settings.settings.autostart = value;
+    }
     if let Some(done) = input.onboarding_completed {
         next.settings.settings.onboarding_completed = done;
     }
@@ -289,7 +303,23 @@ fn conflict(app: &AppHandle, s: &Shortcut) -> IpcError {
     }
 }
 fn parse_key(s: &Shortcut) -> Reply<Key> {
-    s.accelerator.parse().map_err(|_| invalid("快捷键格式无效"))
+    let key: Key = s
+        .accelerator
+        .trim()
+        .parse()
+        .map_err(|_| invalid("快捷键格式无效"))?;
+    let name = format!("{:?}", key.key);
+    let function = name
+        .strip_prefix('F')
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=24).contains(&n));
+    if (key.mods.is_empty() && !function) || name == "NumpadEqual" {
+        return Err(invalid("请使用 F1–F24 或支持的组合键"));
+    }
+    if key == "Ctrl+C".parse::<Key>().unwrap() {
+        return Err(invalid("Ctrl+C 为划词取词保留，请更换组合键"));
+    }
+    Ok(key)
 }
 
 fn reserved(shortcuts: &[Shortcut], action: &Action, key: Key) -> bool {
@@ -309,9 +339,10 @@ fn register(app: &AppHandle, action: &Action, key: Key) -> Reply<()> {
         Action::InputTranslate => "inputTranslate",
         Action::PinClickThrough => "pinClickThrough",
     };
+    let epoch = EPOCH.load(Ordering::SeqCst);
     app.global_shortcut()
         .on_shortcut(key, move |app, _, event| {
-            if event.state() == ShortcutState::Pressed {
+            if event.state() == ShortcutState::Pressed && accepts(epoch) {
                 crate::windows::dispatch(app, label, super::capture::Trigger::Hotkey)
             }
         })
@@ -393,7 +424,128 @@ impl Bindings {
         Ok(())
     }
 }
-type ActiveBindings = std::sync::Mutex<Bindings>;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+static PAUSED: AtomicBool = AtomicBool::new(false);
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+fn accepts(epoch: u64) -> bool {
+    !PAUSED.load(Ordering::SeqCst) && epoch == EPOCH.load(Ordering::SeqCst)
+}
+#[derive(Default)]
+struct Registry {
+    bindings: Bindings,
+    rollback: Vec<Action>,
+}
+type ActiveBindings = std::sync::Mutex<Registry>;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BindingStatus {
+    #[serde(flatten)]
+    shortcut: Shortcut,
+    bound: bool,
+    actual: Vec<String>,
+    error: Option<&'static str>,
+}
+
+fn snapshot(keys: &[Shortcut], registry: &Registry, paused: bool) -> Vec<BindingStatus> {
+    keys.iter()
+        .map(|s| {
+            let owned = registry.bindings.owned(&s.action);
+            let key = parse_key(s);
+            let bound = key.as_ref().is_ok_and(|k| owned.contains(k));
+            let error = if registry.rollback.contains(&s.action) {
+                Some("rollbackFailed")
+            } else if bound {
+                None
+            } else if let Ok(k) = key {
+                if reserved(keys, &s.action, k) {
+                    Some("duplicate")
+                } else if paused {
+                    Some("paused")
+                } else {
+                    Some("systemOccupied")
+                }
+            } else if s.accelerator.parse::<Key>().ok() == "Ctrl+C".parse::<Key>().ok() {
+                Some("reserved")
+            } else {
+                Some("invalid")
+            };
+            BindingStatus {
+                shortcut: s.clone(),
+                bound,
+                actual: owned.iter().map(ToString::to_string).collect(),
+                error,
+            }
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub async fn shortcut_status(app: AppHandle) -> Reply<Vec<BindingStatus>> {
+    let store = app.state::<Store>();
+    let data = lock(&store)?;
+    let state = app.state::<ActiveBindings>();
+    let registry = state
+        .lock()
+        .map_err(|_| internal("无法读取热键状态".into()))?;
+    Ok(snapshot(
+        &data.settings.settings.shortcuts,
+        &registry,
+        PAUSED.load(Ordering::SeqCst),
+    ))
+}
+
+fn unregister(app: &AppHandle, k: Key) -> Reply<()> {
+    app.global_shortcut()
+        .unregister(k)
+        .map_err(|_| internal("无法释放快捷键".into()))
+}
+pub(crate) fn recording(app: &AppHandle, pause: bool) -> Reply<()> {
+    let store = app.state::<Store>();
+    let data = lock(&store)?;
+    let state = app.state::<ActiveBindings>();
+    let mut registry = state
+        .lock()
+        .map_err(|_| internal("无法读取热键状态".into()))?;
+    if PAUSED.load(Ordering::SeqCst) == pause {
+        return Ok(());
+    }
+    if pause {
+        PAUSED.store(true, Ordering::SeqCst);
+        for (_, k) in registry.bindings.0.clone() {
+            if let Err(e) = registry.bindings.release(k, &mut |k| unregister(app, k)) {
+                restore_keys(app, &mut registry, &data.settings.settings.shortcuts);
+                return Err(e);
+            }
+        }
+        EPOCH.fetch_add(1, Ordering::SeqCst);
+    } else {
+        restore_keys(app, &mut registry, &data.settings.settings.shortcuts);
+    }
+    Ok(())
+}
+fn restore_keys(app: &AppHandle, registry: &mut Registry, keys: &[Shortcut]) {
+    for s in keys {
+        if let Ok(k) = parse_key(s) {
+            if !registry.bindings.0.iter().any(|(_, old)| *old == k) {
+                let _ = registry
+                    .bindings
+                    .bind(&s.action, k, &mut |key| register(app, &s.action, key));
+            }
+        }
+    }
+    registry.rollback.retain(|action| {
+        !keys.iter().any(|s| {
+            s.action == *action
+                && parse_key(s).is_ok_and(|k| registry.bindings.owned(action) == [k])
+        })
+    });
+    PAUSED.store(false, Ordering::SeqCst);
+}
+#[tauri::command]
+pub async fn shortcut_recording(app: AppHandle, input: Switch) -> Reply<()> {
+    recording(&app, input.enabled)
+}
 
 pub(super) fn pin_exit_key(app: &AppHandle) -> Option<String> {
     let store = app.try_state::<Store>()?;
@@ -408,6 +560,7 @@ pub(super) fn pin_exit_key(app: &AppHandle) -> Option<String> {
     let bindings = app.try_state::<ActiveBindings>()?;
     let active = bindings.lock().ok()?;
     active
+        .bindings
         .owned(&shortcut.action)
         .contains(&key)
         .then(|| shortcut.accelerator.clone())
@@ -439,7 +592,10 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
             eprintln!("SnapInk: {}", e.message)
         }
     }
-    app.manage(ActiveBindings::new(bindings));
+    app.manage(ActiveBindings::new(Registry {
+        bindings,
+        ..Default::default()
+    }));
     app.manage(store);
     Ok(())
 }
@@ -453,7 +609,7 @@ pub async fn shortcut_update(
     let mut data = lock(&store)?;
     let key = parse_key(&input)?;
     if reserved(&data.settings.settings.shortcuts, &input.action, key) {
-        return Err(conflict(&app, &input));
+        return Err(invalid("与 SnapInk 其他功能快捷键重复"));
     }
     let mut next = data.clone();
     let slot = next
@@ -464,28 +620,37 @@ pub async fn shortcut_update(
         .find(|s| s.action == input.action)
         .ok_or_else(|| invalid("未配置该快捷键动作"))?;
     let state = app.state::<ActiveBindings>();
-    let mut bindings = state
+    let mut registry = state
         .lock()
         .map_err(|_| internal("无法读取热键状态".into()))?;
+    if PAUSED.load(Ordering::SeqCst) {
+        return Err(invalid("请先结束录入"));
+    }
+    let bindings = &mut registry.bindings;
     if bindings.owned(&input.action) == [key] && parse_key(slot).ok() == Some(key) {
         return Ok(());
     }
     let action = input.action.clone();
     *slot = input;
-    next.settings.settings.autostart = enabled(&app)?;
-    bindings.replace(
+
+    let before = bindings.owned(&action);
+    let change = bindings.replace(
         &action,
         key,
         |k| register(&app, &action, k),
-        |k| {
-            app.global_shortcut()
-                .unregister(k)
-                .map_err(|_| internal("无法释放快捷键".into()))
-        },
+        |k| unregister(&app, k),
         || save(&store, &mut data, next),
-    )?;
+    );
+    if let Err(e) = change {
+        if bindings.owned(&action) != before {
+            registry.rollback.push(action);
+            return Err(internal(format!("{}，回滚失败，请查看实际绑定", e.message)));
+        }
+        return Err(e);
+    }
+    registry.rollback.retain(|a| a != &action);
     let result = data.settings.clone();
-    drop(bindings);
+    drop(registry);
     drop(data);
     changed(&app, &result);
     Ok(())
@@ -527,6 +692,38 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn status_distinguishes_invalid_reserved_duplicate_and_rollback() {
+        let mut keys = General::default().settings.shortcuts;
+        keys[1].accelerator = "F1".into();
+        keys[2].accelerator = "Ctrl+C".into();
+        keys[3].accelerator = "A".into();
+        let mut reg = Registry::default();
+        reg.bindings.0.push((Action::Capture, key("F1")));
+        reg.rollback.push(Action::Ocr);
+        let rows = snapshot(&keys, &reg, false);
+        assert!(rows[0].bound);
+        assert_eq!(rows[1].error, Some("duplicate"));
+        assert_eq!(rows[2].error, Some("reserved"));
+        assert_eq!(rows[3].error, Some("invalid"));
+        assert_eq!(rows[4].error, Some("rollbackFailed"));
+        assert_eq!(rows[5].error, Some("systemOccupied"));
+        assert!(!accepts(u64::MAX));
+    }
+    #[test]
+    fn old_client_preserves_thinking_and_custom_json() {
+        let mut old = Models::default();
+        let mut input = serde_json::to_value(&old).unwrap();
+        let p = &mut old.providers[0].provider;
+        p.disable_thinking = Some(true);
+        p.extra_body_json = Some("{}".into());
+        assert!(
+            merge_config(&old, input.clone()).ok().unwrap().providers[0].provider
+                == old.providers[0].provider
+        );
+        input["providers"][0]["extraBodyJson"] = "[]".into();
+        assert!(merge_config(&old, input).is_err());
+    }
     #[test]
     fn legacy_save_preserves_active_ocr_profile() {
         let old = Models {

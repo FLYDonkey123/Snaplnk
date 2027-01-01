@@ -243,6 +243,19 @@ fn obtain_page(app: &AppHandle, label: &str, query: &str) -> tauri::Result<Webvi
         .map_err(|_| std::io::Error::other("窗口状态不可用"))?
         .created(label);
     window.on_window_event(move |event| {
+        if id == "settings"
+            && matches!(
+                event,
+                WindowEvent::Destroyed
+                    | WindowEvent::CloseRequested { .. }
+                    | WindowEvent::Focused(false)
+            )
+        {
+            let app = handle.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = crate::ipc::config::recording(&app, false);
+            });
+        }
         if matches!(event, WindowEvent::Destroyed) {
             let state = timers(&handle);
             if !state

@@ -1,4 +1,4 @@
-# SnapInk 0.3.0 IPC
+# SnapInk 0.3.2 IPC
 
 以 [Tauri 注册表](../src-tauri/src/lib.rs) 和 [Rust 命令实现](../src-tauri/src/ipc/) 为准。通过 `@tauri-apps/api/core` 调用 `invoke("capture_get_monitors")` 或 `invoke("capture_start", { input: { mode: "ocr" } })`。表内只列 input 内部字段，— 代表不传参数或返回 null。问号表示可省略，Rust Option 也接受 null。默认枚举和字段使用 camelCase。旧的 scripts/ipc.mjs 未覆盖所有扩展，不能直接用它覆盖现有类型。
 
@@ -69,7 +69,7 @@ State = `{active:boolean,mode:"draw"|"passthrough",visible:boolean,board:"transp
 
 ## 模型、密钥和输入翻译
 
-Models = `{providers:[{id,baseUrl,model,visionModel?:string|null}],activeId:string|null,visionId?:string|null,targetLanguage,systemPrompt?,engines?:Engine[],activeTranslator?:Translator|null,ocrProfile?:Profile}`。
+Models = `{providers:[{id,baseUrl,model,visionModel?:string|null,disableThinking?:boolean,extraBodyJson?:string}],activeId:string|null,visionId?:string|null,targetLanguage,systemPrompt?,engines?:Engine[],activeTranslator?:Translator|null,ocrProfile?:Profile}`。
 
 - Engine = `{id,kind:"bing"|"google"|"tencent"|"baidu"|"youdao"|"deepl",enabled:boolean,appId?,region?,customEndpoint?}`。Translator = `{kind:"traditional"|"llm",id}`。Profile 取 `mobile`（默认）或 `server`。引擎和提供方 ID 须唯一。
 - 读取配置会解析有效翻译器，LLM 缺少凭据时优先回退至已启用的 Bing，再选其他可用免密引擎。保存兼容 vlmProviderId、vlmModel。省略引擎、活动翻译器、OCR 档位、视觉字段或提示词时尽量保留旧值，显式 null 清除视觉选择。服务地址须为 HTTPS 或本机 HTTP，不含凭据、查询、片段。LLM 地址自动补齐 /chat/completions。
@@ -82,13 +82,16 @@ Models = `{providers:[{id,baseUrl,model,visionModel?:string|null}],activeId:stri
 | secret_set | {providerId,apiKey} | —，先保存提供方，密钥按 ID 和服务来源存入系统凭据库 |
 | secret_has | {providerId} | boolean |
 | secret_delete | {providerId} | — |
-| llm_test_connection | {engineId?,providerId?,baseUrl?,model?,apiKey?,appId?,region?,customEndpoint?} | 毫秒数，临时覆盖不写盘 |
+| llm_list_models | {providerId,baseUrl?,apiKey?} | 模型 ID 数组。按服务前缀 GET models，禁重定向，草稿密钥优先，已存凭据仅同源使用。响应上限 1 MiB |
+| llm_test_connection | {engineId?,providerId?,baseUrl?,model?,disableThinking?,extraBodyJson?,apiKey?,appId?,region?,customEndpoint?} | 毫秒数，临时覆盖不写盘 |
 | llm_translate_stream | {requestId,engineId?,providerId?,text,targetLanguage,systemPrompt?} | —，启动后返回，同窗口新流取消旧流，同一活动 ID 不可重复 |
 | llm_cancel_stream | {requestId} | —，仅影响调用窗口的对应流 |
 
+保存省略 disableThinking 或 extraBodyJson 时保留旧值，空字符串清除附加参数。仅接受 64 KiB 以内的 JSON 对象，禁止 messages、stream、model。支持的模型优先应用关闭思考开关。过滤开头的思考块，无译文时报告错误。
+
 ## 划词气泡
 
-Alt+Q 触发系统选区复制。成功后建立 Bubble = `{sessionId,text,x,y}`，坐标为屏幕物理像素。会话与窗口实例绑定，关闭时清除预填数据并取消该窗口的翻译流。冷启动时先订阅事件，再读取当前会话，按 sessionId 去重。
+划词热键先读取 UIA 选区，必要时备份剪贴板并模拟复制。无法安全备份时 notice 说明原因，text 为空，不发起翻译。Bubble = `{sessionId,text,x,y,notice?:string}`，坐标为屏幕物理像素。会话与窗口实例绑定，关闭时清除预填数据并取消该窗口的翻译流。冷启动时先订阅事件，再读取当前会话，按 sessionId 去重。
 
 | 命令 | input | 返回及语义 |
 |---|---|---|
@@ -123,12 +126,14 @@ Windows 离线识字在解码前按提交顺序准入。最多 1 项处理、3 �
 
 inputTranslate 打开并聚焦 translate 窗口。pinClickThrough 优先解除所有已穿透贴图并聚焦，否则开启聚焦贴图的穿透，无焦点时选最新贴图。exitKey 仅在开启且注册成功时提供，缺失时可从托盘恢复。
 
-Shortcut = `{action:"capture"|"pin"|"annotation"|"translate"|"ocr"|"selectionTranslate"|"inputTranslate"|"pinClickThrough",accelerator}`。Settings = `{language,saveDirectory:string|null,theme:"system"|"light"|"dark",shortcuts:Shortcut[],autostart:boolean,onboardingCompleted:boolean,autoCheckUpdate:boolean,updateMirrorUrl:string|null}`。旧配置保留既有绑定，按顺序尾追加缺失的划词翻译 Alt+Q、输入翻译 Ctrl+Alt+I 和贴图穿透 Ctrl+Alt+P，已有绑定优先，缺少引导标记时视为已完成。默认开启启动检查，已配置仓库与签名公钥时才联网。
+Shortcut = `{action:"capture"|"pin"|"annotation"|"translate"|"ocr"|"selectionTranslate"|"inputTranslate"|"pinClickThrough",accelerator}`。Settings = `{language,saveDirectory:string|null,theme:"system"|"light"|"dark",shortcuts:Shortcut[],autostart:boolean,onboardingCompleted:boolean,autoCheckUpdate:boolean,updateMirrorUrl:string|null}`。旧配置保留既有绑定，按动作保留首项并尾追加所有缺失的默认键，已有绑定优先，缺少引导标记时视为已完成。默认开启启动检查，已配置仓库与签名公钥时才联网。
 
 | 命令 | input | 返回及语义 |
 |---|---|---|
 | settings_get | — | Settings，包含系统自启状态 |
 | settings_update | {language?,saveDirectory?,theme?,onboardingCompleted?,autoCheckUpdate?,updateMirrorUrl?} | Settings，省略字段保留原值。目录或镜像传 null 清除，镜像空字符串也恢复直连。成功后广播完整设置 |
+| shortcut_recording | {enabled:boolean} | 串行暂停或恢复应用热键 |
+| shortcut_status | — | {action,accelerator,bound,actual:string[],error}[]。error 为 null、invalid、reserved、duplicate、systemOccupied、rollbackFailed 或 paused。冲突事件可能仅针对候选键，展示以快照为准 |
 | shortcut_update | Shortcut | —，已配置的重复组合会被拒绝 |
 | autostart_set | {enabled:boolean} | —，更改登录自启 |
 
