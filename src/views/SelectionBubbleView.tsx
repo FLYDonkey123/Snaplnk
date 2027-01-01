@@ -40,7 +40,7 @@ import {
   subscribeBubbleSession,
 } from '../ipc/bubble'
 import { errorText } from '../ipc/client'
-import { getSettings, getConfig, hasSecret, saveConfig } from '../ipc/config'
+import { watchBubbleOpacity, getSettings, getConfig, hasSecret, saveConfig } from '../ipc/config'
 import {
   cancelTranslateStream,
   startTranslateStream,
@@ -49,6 +49,8 @@ import {
 import type { BubbleSession } from '../types/ipc'
 
 export function SelectionBubbleView() {
+  const [opacity, setOpacity] = useState(100)
+  useEffect(() => watchBubbleOpacity(setOpacity), [])
   const [config, setConfig] = useState<AppConfig>(() => structuredClone(DEFAULT_CONFIG))
   const [meta, setMeta] = useState<ExtendedConfigMeta>(() => readExtendedMeta())
   const [secretStatus, setSecretStatus] = useState<Record<string, boolean>>({})
@@ -360,7 +362,7 @@ export function SelectionBubbleView() {
   const { stream, sourceText } = bubble
 
   return (
-    <div className="bubble-shell">
+    <div className="bubble-shell" style={{ opacity: opacity / 100 }}>
       <div className="bubble-card glass" role="dialog" aria-label="划词翻译">
         <header className="bubble-topbar" data-tauri-drag-region="deep">
           <div className="bubble-controls">
@@ -384,7 +386,7 @@ export function SelectionBubbleView() {
               {llmOptions.length > 0 && (
                 <optgroup label="大模型">
                   {llmOptions.map((opt) => (
-                    <option key={opt.value} value={opt.value}>{opt.shortLabel}</option>
+                    <option key={opt.value} value={opt.value} title={opt.label}>{opt.shortLabel}</option>
                   ))}
                 </optgroup>
               )}

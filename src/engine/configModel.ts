@@ -230,7 +230,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     key: 'deepseek',
     label: 'DeepSeek',
     baseUrl: 'https://api.deepseek.com/v1',
-    defaultModel: 'deepseek-v4-flash',
+    defaultModel: 'deepseek-flash',
     requiresApiKey: true,
     hint: '高性价比通用与代码翻译',
   },
@@ -389,7 +389,7 @@ export const DEFAULT_CONFIG: AppConfig = {
     {
       id: 'deepseek',
       baseUrl: 'https://api.deepseek.com/v1',
-      model: 'deepseek-v4-flash',
+      model: 'deepseek-flash',
       visionModel: null,
     },
     {
@@ -405,6 +405,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   systemPrompt: '',
   engines: structuredClone(DEFAULT_TRADITIONAL_ENGINES),
   activeTranslator: { ...DEFAULT_ACTIVE_TRANSLATOR },
+  bubbleOpacity: 100,
   ocrProfile: 'mobile',
 }
 
@@ -537,7 +538,7 @@ export function formatKeyToAccelerator(event: {
 }
 
 const switchable: Record<string, string[]> = {
-  'api.deepseek.com': ['deepseek-v4-flash', 'deepseek-v4-pro'],
+  'api.deepseek.com': ['deepseek-flash', 'deepseek-v4-pro'],
   'open.bigmodel.cn': ['glm-4.5', 'glm-4.5-air', 'glm-4.5-flash', 'glm-4.6', 'glm-4.7'],
   'ark.cn-beijing.volces.com': ['doubao-seed-1-6-250615', 'doubao-seed-1-6-flash-250715', 'doubao-seed-1-6-251015'],
   'dashscope.aliyuncs.com': ['qwen3-235b-a22b', 'qwen3-30b-a3b', 'qwen3-32b', 'qwen3-14b', 'qwen3-8b', 'qwen3-4b', 'qwen3-1.7b', 'qwen3-0.6b', 'qwen-plus', 'qwen-turbo'],
@@ -545,6 +546,16 @@ const switchable: Record<string, string[]> = {
 function modelHost(base: string) {
   try { return new URL(base).hostname.replace(/^dashscope-intl\./, 'dashscope.') } catch { return '' }
 }
+export function normalizeBubbleOpacity(value?: number) {
+  return Number.isFinite(value) ? Math.min(100, Math.max(40, Math.round(value!))) : 100
+}
+
+export function canonicalModel(baseUrl: string, model: string) {
+  return modelHost(baseUrl) === 'api.deepseek.com' &&
+    ['deepseek-v4-flash', 'deepseek-chat', 'deepseek-reasoner'].includes(model.trim())
+    ? 'deepseek-flash' : model
+}
+
 export function canDisableThinking(p: ModelProvider) {
   const host = modelHost(p.baseUrl)
   return Object.hasOwn(switchable, host) && [p.model, p.visionModel].some(m => switchable[host].includes(m?.trim() ?? ''))

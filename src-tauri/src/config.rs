@@ -23,6 +23,8 @@ pub struct Model {
 pub struct Models {
     #[serde(default)]
     pub ocr_profile: OcrProfile,
+    #[serde(default = "full_opacity")]
+    pub bubble_opacity: u8,
     #[serde(default = "presets")]
     pub engines: Vec<TranslatorEngineConfig>,
     #[serde(default)]
@@ -55,7 +57,27 @@ impl Default for ActiveTranslator {
         }
     }
 }
+fn full_opacity() -> u8 {
+    100
+}
 impl Models {
+    pub fn normalize(&mut self) {
+        self.bubble_opacity = self.bubble_opacity.clamp(40, 100);
+        for entry in &mut self.providers {
+            let p = &mut entry.provider;
+            if service_url(&p.base_url).is_ok_and(|url| url.host_str() == Some("api.deepseek.com"))
+            {
+                for model in std::iter::once(&mut p.model).chain(entry.vision_model.iter_mut()) {
+                    if matches!(
+                        model.trim(),
+                        "deepseek-chat" | "deepseek-reasoner" | "deepseek-v4-flash"
+                    ) {
+                        *model = "deepseek-flash".into();
+                    }
+                }
+            }
+        }
+    }
     pub fn engine(&self, id: &str) -> Option<&TranslatorEngineConfig> {
         self.engines.iter().find(|e| e.id == id)
     }
@@ -140,7 +162,7 @@ impl Default for Models {
             (
                 "deepseek",
                 "https://api.deepseek.com/v1",
-                "deepseek-v4-flash",
+                "deepseek-flash",
                 None,
             ),
             (
@@ -172,6 +194,7 @@ impl Default for Models {
         ];
         Self {
             ocr_profile: OcrProfile::default(),
+            bubble_opacity: full_opacity(),
             engines: crate::translators::presets(),
             active_translator: Some(ActiveTranslator::default()),
             providers: presets
@@ -307,6 +330,7 @@ fn read(path: &Path) -> io::Result<Data> {
             shortcuts.push(key);
         }
     }
+    data.config.normalize();
     data.config.validate().map_err(io::Error::other)?;
     Ok(data)
 }

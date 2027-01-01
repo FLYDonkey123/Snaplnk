@@ -492,35 +492,15 @@ export interface OverlayTextLayout {
   truncated?: boolean
 }
 
-function clampLineWithEllipsis(line: string, maxUnits: number): string {
-  const ellipsis = '…'
-  const ellipsisUnits = 0.85
-  const budget = Math.max(0.5, maxUnits - ellipsisUnits)
-  let out = ''
-  let used = 0
-  for (const ch of Array.from(line.trimEnd())) {
-    const w = charVisualUnits(ch)
-    if (used + w > budget) break
-    out += ch
-    used += w
-  }
-  return `${out.trimEnd()}${ellipsis}`
-}
-
-/**
- * Compute adaptive font size and multi-line wrapped layout so translated text
- * fits cleanly inside either a single-line box or an aggregated paragraph box.
- * Scales down to a smaller floor (7px) for long translations and adds an ellipsis
- * if text still exceeds the box height to prevent silent clipping.
- */
+// At the readability floor the view can expand vertically. Preserve all text.
 export function computeOverlayFontSize(
   text: string,
   boxWidth: number,
   boxHeight: number,
 ): OverlayTextLayout {
   const clean = text.trim()
-  const safeW = Math.max(16, boxWidth - 8)
-  const safeH = Math.max(12, boxHeight - 6)
+  const safeW = Math.max(1, boxWidth - 8)
+  const safeH = Math.max(1, boxHeight - 4)
   if (!clean) return { fontSize: 12, lineHeight: 15, lines: [], truncated: false }
 
   // Prevent short translations in tall merged paragraph boxes from inflating to giant headline size
@@ -535,7 +515,7 @@ export function computeOverlayFontSize(
     const lineHeight = Math.max(size + 1, Math.round(size * (size <= 9 ? 1.16 : 1.24)))
     const maxUnits = safeW / size
     const lines = wrapTextByUnits(clean, maxUnits)
-    if (lines.length * lineHeight <= safeH + 1) {
+    if (lines.length * lineHeight <= safeH) {
       return { fontSize: size, lineHeight, lines, truncated: false }
     }
   }
@@ -543,14 +523,7 @@ export function computeOverlayFontSize(
   const lineHeight = Math.max(minFont + 1, Math.round(minFont * 1.15))
   const maxUnits = safeW / minFont
   const allLines = wrapTextByUnits(clean, maxUnits)
-  const maxVisibleLines = Math.max(1, Math.floor((safeH + 1) / lineHeight))
-  if (allLines.length <= maxVisibleLines) {
-    return { fontSize: minFont, lineHeight, lines: allLines, truncated: false }
-  }
-  const visible = allLines.slice(0, maxVisibleLines)
-  const lastIdx = visible.length - 1
-  visible[lastIdx] = clampLineWithEllipsis(visible[lastIdx] ?? '', maxUnits)
-  return { fontSize: minFont, lineHeight, lines: visible, truncated: true }
+  return { fontSize: minFont, lineHeight, lines: allLines, truncated: false }
 }
 
 /**
@@ -667,12 +640,14 @@ export async function exportOverlayPng(
 
     const layout = computeOverlayFontSize(text, bw, bh)
     ctx.fillStyle = block.fgColor || contrastColor(block.bgColor || '#ffffff')
-    ctx.font = `500 ${layout.fontSize}px "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif`
-    ctx.textBaseline = 'top'
+    ctx.textBaseline = 'middle'
     const totalH = layout.lines.length * layout.lineHeight
-    const startY = y + Math.max(2, (bh - totalH) / 2)
+    const step = Math.min(layout.lineHeight, bh / layout.lines.length)
+    const size = totalH > bh ? step * 0.8 : layout.fontSize
+    ctx.font = `500 ${size}px "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif`
+    const startY = y + Math.max(0, (bh - totalH) / 2) + step / 2
     layout.lines.forEach((line, idx) => {
-      ctx.fillText(line, x + 4, startY + idx * layout.lineHeight, Math.max(10, bw - 8))
+      ctx.fillText(line, x + 4, startY + idx * step, Math.max(10, bw - 8))
     })
     ctx.restore()
   }

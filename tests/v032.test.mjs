@@ -17,7 +17,7 @@ test('physical codes, IME, symbols and controlled fallbacks', () => {
 })
 
 test('model host and capability guard, JSON core fields', () => {
-  const p = { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-v4-flash' }
+  const p = { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-flash' }
   assert.ok(canDisableThinking(p))
   assert.ok(modelCandidates(p).includes(p.model))
   assert.equal(canDisableThinking({ ...p, model: 'deepseek-reasoner' }), false)

@@ -14,7 +14,7 @@ import {
   DEFAULT_SETTINGS,
   DEFAULT_SYSTEM_PROMPT,
   encodeTranslatorValue,
-  canDisableThinking, extraError, modelCandidates,
+  canonicalModel, canDisableThinking, extraError, modelCandidates,
   getTraditionalPreset,
   getTranslatorDisplayName,
   hasEndpointOriginChanged,
@@ -61,7 +61,7 @@ import {
   getConfig,
   getSettings,
   hasSecret,
-  saveConfig,
+  saveConfig, saveBubbleOpacity,
   setAutostart,
   setSecret,
   subscribeSettingsEvents,
@@ -89,6 +89,7 @@ interface TestResult {
 }
 
 export function SettingsView() {
+  const opacityWrites = useRef(Promise.resolve())
   const [tab, setTab] = useState<NavTab>('models')
   const mainRef = useRef<HTMLElement>(null)
   const [engineTab, setEngineTab] = useState<EngineSubTab>('traditional')
@@ -210,6 +211,7 @@ export function SettingsView() {
           systemPrompt: loadedConfig.systemPrompt ?? '',
           engines,
           activeTranslator: loadedConfig.activeTranslator ?? null,
+          bubbleOpacity: loadedConfig.bubbleOpacity,
           ocrProfile: normalizeOcrProfile(loadedConfig.ocrProfile),
         }
         activeOcrProfileRef.current = normalized.ocrProfile
@@ -1312,8 +1314,9 @@ export function SettingsView() {
                               id="provider-model"
                               className="ui-input"
                               value={selectedProvider.model}
-                              placeholder="deepseek-v4-flash / ep-… / qwen3:8b"
+                              placeholder="deepseek-flash / ep-… / qwen3:8b"
                               onChange={(event) => patchSelectedProvider({ model: event.target.value })}
+                              onBlur={event => patchSelectedProvider({ model: canonicalModel(selectedProvider.baseUrl, event.target.value) })}
                             />
                           </div>
 
@@ -1333,7 +1336,7 @@ export function SettingsView() {
                         </div>
 
                         <datalist id="model-options">
-                          {[...new Set([...(fetched[modelScope] ?? []), ...modelCandidates(selectedProvider)])].map(name =>
+                          {[...new Set([...(fetched[modelScope] ?? []).map(name => canonicalModel(selectedProvider.baseUrl, name)), ...modelCandidates(selectedProvider)])].map(name =>
                             <option key={name} value={name} />)}
                         </datalist>
                         <div className="field">
@@ -1341,8 +1344,6 @@ export function SettingsView() {
                             {fetching ? '获取中…' : '获取模型列表'}
                           </button>
                           <span className="field-hint">可手填模型名、方舟 ep-ID 或 Ollama 标签。获取列表使用当前服务地址与密钥。</span>
-                          {['deepseek-chat', 'deepseek-reasoner'].includes(selectedProvider.model) &&
-                            <span className="field-hint">旧别名建议迁移至 deepseek-v4-flash，可按需切换思考模式。</span>}
                           <label>
                             <input type="checkbox" disabled={!canDisableThinking(selectedProvider)}
                               checked={canDisableThinking(selectedProvider) && Boolean(selectedProvider.disableThinking)}
@@ -1515,6 +1516,20 @@ export function SettingsView() {
               </div>
             </div>
 
+            <section className="settings-card glass">
+              <label className="card-title-row">
+                <span className="card-title">划词窗口透明度</span>
+                <input type="range" aria-label="划词窗口透明度" min={40} max={100}
+                  value={config.bubbleOpacity ?? 100}
+                  onChange={event => {
+                    const bubbleOpacity = event.currentTarget.valueAsNumber
+                    setConfig(prev => ({ ...prev, bubbleOpacity }))
+                    opacityWrites.current = opacityWrites.current.then(() => saveBubbleOpacity(bubbleOpacity))
+                      .catch(error => notify(errorText(error)))
+                  }} />
+                <output>{config.bubbleOpacity ?? 100}%</output>
+              </label>
+            </section>
             <section className="settings-card glass">
               <div className="card-title-row">
                 <h3 className="card-title">全局快捷键</h3>

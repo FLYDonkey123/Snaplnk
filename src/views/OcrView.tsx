@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { useLayoutEffect, useEffect, useMemo, useRef, useState } from 'react'
 import { ToolIcon } from '../components/icons'
 import { createId } from '../engine/annotationEngine'
 import {
@@ -203,6 +204,18 @@ function parseVlmStructuredBlocks(raw: unknown, imgWidth: number, imgHeight: num
 }
 
 export function OcrView() {
+  useEffect(() => {
+    const escape = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat) return
+      // Native popups consume Escape in Edge. Also guard synthetic events on an open select.
+      if (e.target instanceof HTMLSelectElement && CSS.supports('selector(:open)') && e.target.matches(':open')) return
+      e.preventDefault()
+      if (isTauri()) void getCurrentWindow().close()
+      else window.close()
+    }
+    window.addEventListener('keydown', escape)
+    return () => window.removeEventListener('keydown', escape)
+  }, [])
   const [config, setConfig] = useState<AppConfig>(() => structuredClone(DEFAULT_CONFIG))
   const [meta, setMeta] = useState<ExtendedConfigMeta>(() => readExtendedMeta())
   const [secretStatus, setSecretStatus] = useState<Record<string, boolean>>({})
@@ -238,7 +251,7 @@ export function OcrView() {
   const canvasFrameIdRef = useRef<string | null>(null)
   const activeFrameIdRef = useRef<string | null>(parseInitialSessionFromUrl()?.frameId ?? null)
   const imgRef = useRef<HTMLImageElement | null>(null)
-  const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map())
+  const comparisonRef = useRef<HTMLDivElement>(null)
   const runSeqRef = useRef(0)
   const sessionPushedRef = useRef(false)
   const vlmStreamRef = useRef(vlmStream)
@@ -962,12 +975,34 @@ export function OcrView() {
     }
   }
 
-  function selectBlock(id: string | null, scrollCard = false) {
-    setActiveBlockId(id)
-    if (scrollCard && id) {
-      cardRefs.current.get(id)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  // Anchor each paragraph to the source coordinates. Only move a later block
+  // down when a longer translation in the same column would cover it.
+  useLayoutEffect(() => {
+    const sheet = comparisonRef.current
+    if (!sheet || !displaySize.width) return
+    const positioned: { left: number; right: number; bottom: number }[] = []
+    const fields = Array.from(sheet.querySelectorAll<HTMLTextAreaElement>('.ocr-comparison-text'))
+    if (!CSS.supports('field-sizing', 'content')) {
+      for (const field of fields) field.style.height = 'auto'
+      const heights = fields.map(field => field.scrollHeight)
+      fields.forEach((field, index) => { field.style.height = heights[index] + 'px' })
     }
-  }
+    const entries = fields
+      .map(node => ({ node, left: node.offsetLeft, right: node.offsetLeft + node.offsetWidth,
+        top: Number(node.dataset.y), height: node.offsetHeight }))
+      .sort((a, b) => a.top - b.top)
+    let bottom = 0
+    for (const entry of entries) {
+      let y = entry.top
+      for (const other of positioned) {
+        if (entry.left < other.right && entry.right > other.left) y = Math.max(y, other.bottom + 8)
+      }
+      entry.node.style.top = y + 'px'
+      positioned.push({ ...entry, bottom: y + entry.height })
+      bottom = Math.max(bottom, y + entry.height)
+    }
+    sheet.style.minHeight = Math.max(displaySize.height, bottom + 12) + 'px'
+  }, [blocks, displaySize, viewMode, tab, imageUrl])
 
   async function handleCopyAll() {
     const text =
@@ -1130,7 +1165,7 @@ export function OcrView() {
                           left,
                           top,
                           width,
-                          height,
+                          minHeight: height,
                           background: block.bgColor,
                           color: block.fgColor,
                           fontSize: `${layout.fontSize}px`,
@@ -1162,9 +1197,9 @@ export function OcrView() {
                       className={`ocr-detect-box${isActive ? ' is-active' : ''}`}
                       style={{ left, top, width, height }}
                       title={block.text}
-                      onMouseEnter={() => selectBlock(block.id, false)}
+                      onMouseEnter={() => setActiveBlockId(block.id)}
                       onMouseLeave={() => setActiveBlockId(null)}
-                      onClick={() => selectBlock(block.id, true)}
+                      onClick={() => setActiveBlockId(block.id)}
                     />
                   )
                 })}
@@ -1493,81 +1528,39 @@ export function OcrView() {
             renderImageStage('overlay')
           )
         ) : tab === 'translate' ? (
-          <div className="ocr-split">
-            {renderImageStage('boxes')}
-            <section className="ocr-panel glass">
-              <div className="ocr-panel-head">
-                <div className="ocr-panel-title">
-                  <span>原文 · 译文对照 ({blocks.length})</span>
-                </div>
-                <label className="ocr-merge-toggle">
-                  <input
-                    type="checkbox"
-                    checked={smartMerge}
-                    onChange={(event) => setSmartMerge(event.target.checked)}
-                  />
-                  <span>智能合并换行</span>
-                </label>
+          <section className="ocr-comparison glass">
+            <div className="ocr-comparison-page" style={{ width: imageSize.width || '100%' }}>
+              {imageUrl && <img ref={imgRef} src={imageUrl} alt="截屏画面" draggable={false} />}
+              <div className="ocr-comparison-sheet" ref={comparisonRef} aria-label="译文">
+                {!blocks.length && (vlmStream.output || vlmStream.error || (loading ? '正在识别并翻译…' : '未检测到文字块'))}
+                {blocks.map(block => {
+                  const anchored = block.hasBox !== false && imageSize.width > 0
+                  const x = anchored ? Math.min(95, block.bounds.x * 100 / imageSize.width) : 2
+                  const width = anchored ? Math.min(100 - x, Math.max(8, block.bounds.width * 100 / imageSize.width)) : 96
+                  return (
+                    <textarea key={block.id} className="ocr-comparison-text" rows={1}
+                      aria-label={block.text} title={block.text}
+                      data-y={anchored ? block.bounds.y * scaleY : 0}
+                      style={{ left: x + '%', width: width + '%',
+                        fontSize: block.bounds.height > 48 ? 16 : Math.max(15, Math.min(23, block.bounds.height * scaleY * 0.64)) }}
+                      value={block.translatedText}
+                      placeholder={loading ? '翻译中…' : '可编辑译文'}
+                      onChange={event => {
+                        const translatedText = event.currentTarget.value
+                        const update = (prev: OcrTextBlock[]) => prev.map(item =>
+                          item.id === block.id ? { ...item, translatedText } : item)
+                        if (granularity === 'paragraph') setParagraphBlocks(update)
+                        else setLineBlocks(update)
+                      }} />
+                  )
+                })}
               </div>
-
-              {blocks.length === 0 && (vlmStream.output || vlmStream.streaming) ? (
-                <div className="translate-output-scroll">
-                  {vlmStream.output}
-                  {vlmStream.streaming && <span className="stream-caret" aria-hidden="true" />}
-                </div>
-              ) : (
-                <div className="ocr-cards">
-                  {blocks.length === 0 ? (
-                    <div className="history-empty">{loading ? '正在识别并翻译…' : '未检测到文字块'}</div>
-                  ) : (
-                    blocks.map((block, index) => (
-                      <div
-                        key={block.id}
-                        ref={(el) => {
-                          if (el) cardRefs.current.set(block.id, el)
-                          else cardRefs.current.delete(block.id)
-                        }}
-                        className={`ocr-pair-card${activeBlockId === block.id ? ' is-active' : ''}`}
-                        onMouseEnter={() => setActiveBlockId(block.id)}
-                        onMouseLeave={() => setActiveBlockId(null)}
-                      >
-                        <div className="ocr-pair-meta">
-                          <span>#{index + 1} · 置信度 {Math.round(block.confidence * 100)}%</span>
-                          <button
-                            type="button"
-                            className="btn ghost"
-                            onClick={() =>
-                              void navigator.clipboard
-                                .writeText(block.translatedText || block.text)
-                                .then(() => notify('已复制该段'))
-                                .catch(() => {})
-                            }
-                          >
-                            复制
-                          </button>
-                        </div>
-                        <div className="ocr-pair-source">{block.text}</div>
-                        <textarea
-                          className="ocr-pair-edit"
-                          value={block.translatedText}
-                          placeholder={loading ? '翻译中…' : '译文可在此直接编辑'}
-                          onChange={(event) => {
-                            const val = event.target.value
-                            const updater = (prev: OcrTextBlock[]) =>
-                              prev.map((item) =>
-                                item.id === block.id ? { ...item, translatedText: val } : item,
-                              )
-                            if (granularity === 'paragraph') setParagraphBlocks(updater)
-                            else setLineBlocks(updater)
-                          }}
-                        />
-                      </div>
-                    ))
-                  )}
-                </div>
-              )}
-            </section>
-          </div>
+              <label className="ocr-merge-toggle">
+                <input type="checkbox" checked={smartMerge} onChange={e => setSmartMerge(e.target.checked)} />
+                复制时智能合并换行
+              </label>
+            </div>
+          </section>
         ) : (
           <div className="ocr-split">
             {renderImageStage('boxes')}

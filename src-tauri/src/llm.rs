@@ -128,7 +128,7 @@ impl Connection {
         body.as_object_mut().unwrap().extend(self.extra.clone());
         if self.disable {
             match (self.url.host_str().unwrap_or(""), self.model.as_str()) {
-                ("api.deepseek.com", "deepseek-v4-flash" | "deepseek-v4-pro")
+                ("api.deepseek.com", "deepseek-flash" | "deepseek-v4-pro")
                 | (
                     "open.bigmodel.cn",
                     "glm-4.5" | "glm-4.5-air" | "glm-4.5-flash" | "glm-4.6" | "glm-4.7",
@@ -403,7 +403,7 @@ mod tests {
             assert!(extra(Some(bad)).is_err())
         }
         for (host, model, field) in [
-            ("api.deepseek.com", "deepseek-v4-flash", "thinking"),
+            ("api.deepseek.com", "deepseek-flash", "thinking"),
             ("open.bigmodel.cn", "glm-4.5", "thinking"),
             (
                 "ark.cn-beijing.volces.com",
@@ -411,7 +411,8 @@ mod tests {
                 "thinking",
             ),
             ("dashscope.aliyuncs.com", "qwen3-32b", "enable_thinking"),
-            ("api.deepseek.com", "deepseek-reasoner", ""),
+            ("api.deepseek.com", "deepseek-v4-pro", "thinking"),
+            ("proxy.example.com", "deepseek-flash", ""),
             ("example.org", "glm-4.5", ""),
         ] {
             let c = Connection {

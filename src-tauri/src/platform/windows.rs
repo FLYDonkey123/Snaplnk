@@ -25,8 +25,8 @@ use windows_sys::Win32::{
     System::{
         DataExchange::{
             CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-            GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
-            OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+            GetClipboardFormatNameW, GetClipboardOwner, GetClipboardSequenceNumber,
+            IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
         },
         Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE},
         Ole::CF_UNICODETEXT,
@@ -1208,8 +1208,6 @@ impl OpenedClipboard {
 
     fn backup(&self) -> Result<Vec<(u32, TextBackup)>> {
         unsafe {
-            let png = RegisterClipboardFormatW(windows_sys::w!("PNG"));
-            let mime = RegisterClipboardFormatW(windows_sys::w!("image/png"));
             let mut formats = Vec::new();
             let mut id = 0;
             loop {
@@ -1224,7 +1222,7 @@ impl OpenedClipboard {
                 formats.push(id);
             }
             let mut remaining = 32 * 1024 * 1024;
-            backup_formats(&formats, [png, mime])?
+            backup_formats(&formats)?
                 .into_iter()
                 .map(|format| {
                     let data = GetClipboardData(format);
@@ -1251,7 +1249,27 @@ impl OpenedClipboard {
 
 const SPECIAL: &str = "剪贴板包含文件或特殊格式，无法无损备份。请先保存内容后再划词。";
 const LARGE: &str = "剪贴板内容超过 32 MiB，无法无损备份。请先保存内容后再划词。";
-fn backup_formats(formats: &[u32], png: [u32; 2]) -> Result<Vec<u32>> {
+fn known_global_format(id: u32) -> bool {
+    if id < 0xc000 {
+        return false;
+    }
+    let mut name = [0u16; 256];
+    let len = unsafe { GetClipboardFormatNameW(id, name.as_mut_ptr(), name.len() as i32) };
+    len > 0
+        && matches!(
+            String::from_utf16_lossy(&name[..len as usize]).as_str(),
+            "PNG"
+                | "image/png"
+                | "Chromium internal source RFH token"
+                | "Chromium internal source URL"
+                | "HTML Format"
+                | "Rich Text Format"
+                | "Rich Text Format Without Objects"
+                | "UniformResourceLocator"
+                | "UniformResourceLocatorW"
+        )
+}
+fn backup_formats(formats: &[u32]) -> Result<Vec<u32>> {
     // Windows synthesizes CF_BITMAP from DIB and ANSI/OEM text from Unicode.
     let mut result = vec![];
     for &id in formats {
@@ -1259,7 +1277,7 @@ fn backup_formats(formats: &[u32], png: [u32; 2]) -> Result<Vec<u32>> {
             2 if formats.contains(&8) || formats.contains(&17) => continue,
             1 | 7 | 16 if formats.contains(&TEXT_FORMAT) => continue,
             8 | 17 | TEXT_FORMAT => {}
-            _ if png.contains(&id) => {}
+            _ if known_global_format(id) => {}
             _ => return Err(SPECIAL.into()),
         }
         result.push(id);
@@ -1627,15 +1645,58 @@ mod tests {
     }
 
     #[test]
+    fn browser_rich_text_round_trip() {
+        let mut remaining = 32 * 1024 * 1024;
+        let mut copies = Vec::new();
+        for name in [
+            "Chromium internal source RFH token",
+            "Chromium internal source URL",
+            "HTML Format",
+            "Rich Text Format",
+            "HTML Format unknown",
+        ] {
+            let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
+            unsafe {
+                let id = windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(
+                    wide.as_ptr(),
+                );
+                assert_ne!(id, 0);
+                if name.ends_with("unknown") {
+                    assert!(backup_formats(&[id]).is_err());
+                    continue;
+                }
+                assert_eq!(backup_formats(&[id]).unwrap(), [id]);
+                let original = TextBackup(GlobalAlloc(GMEM_MOVEABLE, 8));
+                GlobalLock(original.0)
+                    .cast::<u64>()
+                    .write((id as u64) << 32 | 0xff00);
+                GlobalUnlock(original.0);
+                copies.push((id, duplicate_memory(original.0, &mut remaining).unwrap()));
+            }
+        }
+        let mut restored = 0;
+        restore_formats(copies, |id, mem| unsafe {
+            let owner = TextBackup(mem);
+            assert_eq!(
+                GlobalLock(owner.0).cast::<u64>().read(),
+                (id as u64) << 32 | 0xff00
+            );
+            GlobalUnlock(owner.0);
+            restored += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(restored, 4);
+    }
+    #[test]
     fn image_memory_round_trip_and_unsupported_formats() {
-        assert_eq!(
-            backup_formats(&[17, 8, 2, 50000], [50000, 50001]).unwrap(),
-            [17, 8, 50000]
-        );
-        assert_eq!(
-            backup_formats(&[15, 13], [50000, 50001]).unwrap_err(),
-            SPECIAL
-        );
+        let png = unsafe {
+            windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(windows_sys::w!(
+                "PNG"
+            ))
+        };
+        assert_eq!(backup_formats(&[17, 8, 2, png]).unwrap(), [17, 8, png]);
+        assert_eq!(backup_formats(&[15, 13]).unwrap_err(), SPECIAL);
         unsafe {
             let data = TextBackup(GlobalAlloc(GMEM_MOVEABLE, 8));
             GlobalLock(data.0).cast::<u64>().write(0xabcdef1234567890);

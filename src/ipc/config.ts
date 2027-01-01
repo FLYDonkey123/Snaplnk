@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import {
-  DEFAULT_CONFIG,
+  DEFAULT_CONFIG, canonicalModel, normalizeBubbleOpacity,
   extraError,
   extractOrigin,
   getTraditionalPreset,
@@ -51,7 +51,10 @@ function previewSecretKey(providerId: string): string {
 
 function normalizeConfig(raw: Partial<AppConfig> | null | undefined): AppConfig {
   const providers = Array.isArray(raw?.providers) && raw.providers.length > 0
-    ? raw.providers
+    ? raw.providers.map(p => ({
+      ...p, model: canonicalModel(p.baseUrl, p.model),
+      visionModel: p.visionModel && canonicalModel(p.baseUrl, p.visionModel),
+    }))
     : structuredClone(DEFAULT_CONFIG.providers)
   const engines = mergeTraditionalEngines(raw?.engines)
   const activeTranslator =
@@ -70,6 +73,7 @@ function normalizeConfig(raw: Partial<AppConfig> | null | undefined): AppConfig 
     systemPrompt: raw?.systemPrompt ?? '',
     engines,
     activeTranslator,
+    bubbleOpacity: normalizeBubbleOpacity(raw?.bubbleOpacity),
     ocrProfile: raw?.ocrProfile === 'server' ? 'server' : 'mobile',
   }
 }
@@ -98,10 +102,10 @@ export async function saveConfig(config: AppConfig): Promise<void> {
   const providers = config.providers.map((item) => ({
     id: item.id,
     baseUrl: item.baseUrl.trim(),
-    model: item.model.trim(),
+    model: canonicalModel(item.baseUrl, item.model.trim()),
     disableThinking: item.disableThinking,
     extraBodyJson: item.extraBodyJson,
-    visionModel: item.visionModel?.trim() ? item.visionModel.trim() : null,
+    visionModel: item.visionModel?.trim() ? canonicalModel(item.baseUrl, item.visionModel.trim()) : null,
   }))
   const activeTranslator = sanitizeActiveTranslator({
     providers,
@@ -120,10 +124,41 @@ export async function saveConfig(config: AppConfig): Promise<void> {
     ocrProfile: config.ocrProfile === 'server' ? 'server' : 'mobile',
   }
   if (!isTauri()) {
-    writeJson(PREVIEW_CONFIG_KEY, payload)
+    writeJson(PREVIEW_CONFIG_KEY, { ...payload, bubbleOpacity: (await getConfig()).bubbleOpacity })
     return
   }
   await invoke<void>('config_save', { input: payload })
+}
+
+export async function saveBubbleOpacity(value: number) {
+  const bubbleOpacity = normalizeBubbleOpacity(value)
+  if (isTauri()) return invoke<void>('config_save', { input: { bubbleOpacity } })
+  writeJson(PREVIEW_CONFIG_KEY, { ...readJson(PREVIEW_CONFIG_KEY, DEFAULT_CONFIG), bubbleOpacity })
+}
+
+export function watchBubbleOpacity(update: (value: number) => void) {
+  let disposed = false
+  let revision = 0
+  const apply = (value?: number) => {
+    revision++
+    if (!disposed) update(normalizeBubbleOpacity(value))
+  }
+  const refresh = async () => {
+    const before = revision
+    const config = await getConfig()
+    if (revision === before) apply(config.bubbleOpacity)
+  }
+  const onStorage = (e: StorageEvent) => {
+    if (e.key === PREVIEW_CONFIG_KEY) void refresh()
+  }
+  const off = isTauri() ? listen<number>('bubble-opacity', e => apply(e.payload)) : null
+  if (!off) window.addEventListener('storage', onStorage)
+  void Promise.resolve(off).then(refresh).catch(() => {})
+  return () => {
+    disposed = true
+    window.removeEventListener('storage', onStorage)
+    void off?.then(remove => remove()).catch(() => {})
+  }
 }
 
 export async function setSecret(providerId: string, apiKey: string): Promise<void> {

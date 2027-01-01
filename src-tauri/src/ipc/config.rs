@@ -78,7 +78,11 @@ pub async fn config_save(app: AppHandle, input: serde_json::Value) -> Reply<()> 
         let mut next = data.clone();
         next.config = merge_config(&data.config, input)?;
         let changed = next.config.ocr_profile != data.config.ocr_profile;
+        let opacity_changed = next.config.bubble_opacity != data.config.bubble_opacity;
         save(&store, &mut data, next)?;
+        if opacity_changed {
+            let _ = app.emit("bubble-opacity", data.config.bubble_opacity);
+        }
         // Serialize profile changes with config writes, including rapid A/B/A switches.
         if changed {
             app.state::<std::sync::Arc<crate::ocr::Models>>()
@@ -92,8 +96,22 @@ pub async fn config_save(app: AppHandle, input: serde_json::Value) -> Reply<()> 
 // v1 clients only know providers, activeId and targetLanguage. Explicit null
 // clears the vision slot; omission preserves it unless its provider was removed.
 fn merge_config(old: &Models, input: serde_json::Value) -> Reply<Models> {
+    // Slider writes do not carry unrelated drafts or stale translator settings.
+    if input
+        .as_object()
+        .is_some_and(|obj| obj.len() == 1 && obj.contains_key("bubbleOpacity"))
+    {
+        let mut next = old.clone();
+        next.bubble_opacity = serde_json::from_value(input["bubbleOpacity"].clone())
+            .map_err(|_| invalid("透明度无效"))?;
+        next.normalize();
+        return Ok(next);
+    }
     let mut next: Models =
         serde_json::from_value(input.clone()).map_err(|_| invalid("模型配置格式无效"))?;
+    if input.get("bubbleOpacity").is_none() {
+        next.bubble_opacity = old.bubble_opacity;
+    }
     if input.get("ocrProfile").is_none() {
         next.ocr_profile = old.ocr_profile;
     }
@@ -132,6 +150,7 @@ fn merge_config(old: &Models, input: serde_json::Value) -> Reply<Models> {
                 .and_then(|entry| entry.vision_model.clone());
         }
     }
+    next.normalize();
     next.validate().map_err(invalid)?;
     Ok(next)
 }
@@ -723,6 +742,35 @@ mod tests {
         );
         input["providers"][0]["extraBodyJson"] = "[]".into();
         assert!(merge_config(&old, input).is_err());
+    }
+    #[test]
+    fn aliases_and_opacity_migrate_only_on_official_host() {
+        let mut old = Models::default();
+        assert_eq!(old.bubble_opacity, 100);
+        old.bubble_opacity = 68;
+        let mut raw = serde_json::to_value(&old).unwrap();
+        raw.as_object_mut().unwrap().remove("bubbleOpacity");
+        assert_eq!(
+            serde_json::from_value::<Models>(raw.clone())
+                .unwrap()
+                .bubble_opacity,
+            100
+        );
+        for alias in ["deepseek-chat", "deepseek-reasoner", "deepseek-v4-flash"] {
+            raw["providers"][0]["model"] = alias.into();
+            raw["providers"][1]["model"] = alias.into();
+            let next = merge_config(&old, raw.clone()).ok().unwrap();
+            assert_eq!(next.providers[0].provider.model, "deepseek-flash");
+            assert_eq!(next.providers[1].provider.model, alias);
+            assert_eq!(next.bubble_opacity, 68);
+        }
+        let partial = merge_config(&old, serde_json::json!({"bubbleOpacity":75}))
+            .ok()
+            .unwrap();
+        assert_eq!(partial.bubble_opacity, 75);
+        assert_eq!(partial.providers.len(), old.providers.len());
+        raw["bubbleOpacity"] = 12.into();
+        assert_eq!(merge_config(&old, raw).ok().unwrap().bubble_opacity, 40);
     }
     #[test]
     fn legacy_save_preserves_active_ocr_profile() {

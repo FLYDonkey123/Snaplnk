@@ -1108,19 +1108,10 @@ export function runEngineSelfCheck(): void {
     'm3 bubble engine switch preserves latest ocrProfile without rollback',
   )
 
-  // 2) Long translation auto-scales down to 7px floor and ellipsizes cleanly without clipping
-  const overflowLayout = computeOverlayFontSize(
-    '这是一段非常非常长的中文翻译文本，用于验证在较小的原图覆写矩形框内，先自动缩小字号至更小下限并在依然溢出时追加省略号而不会静默裁切丢失。',
-    120,
-    32,
-  )
-  assert(
-    overflowLayout.fontSize === 7 &&
-      overflowLayout.truncated === true &&
-      overflowLayout.lines.length * overflowLayout.lineHeight <= 32 &&
-      (overflowLayout.lines[overflowLayout.lines.length - 1] ?? '').endsWith('…'),
-    'm3 long translation scales to 7px floor and appends ellipsis within box height',
-  )
+  const longTranslation = '长译文自适应缩小到最小字号后应扩展框高并完整保留内容。'.repeat(4)
+  const overflowLayout = computeOverlayFontSize(longTranslation, 120, 32)
+  assert(overflowLayout.fontSize === 7 && !overflowLayout.truncated &&
+    overflowLayout.lines.join('') === longTranslation, 'overlay keeps the last line')
 
   // 3) Server OCR profile size matches backend manifest (~194 MB / 203909085 bytes)
   assert(

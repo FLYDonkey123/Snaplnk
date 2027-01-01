@@ -288,7 +288,15 @@ export function VectorCanvas({
   useEffect(() => {
     if (textBox) {
       textOpen.current = true
-      textRef.current?.focus()
+      const editor = textRef.current
+      editor?.focus({ preventScroll: true })
+      const frame = requestAnimationFrame(() => {
+        if (editor?.isConnected && textRef.current === editor && textOpen.current &&
+            document.activeElement !== editor && document.activeElement === document.body) {
+          editor.focus({ preventScroll: true })
+        }
+      })
+      return () => cancelAnimationFrame(frame)
     }
   }, [textBox])
 
@@ -510,6 +518,7 @@ export function VectorCanvas({
       return
     }
     if (tool === 'text') {
+      event.preventDefault()
       const stage = stageRef.current?.getBoundingClientRect()
       setTextBox({
         x: point.x,
@@ -676,12 +685,14 @@ export function VectorCanvas({
           style={{ left: textBox.cssX, top: textBox.cssY, color, fontSize }}
           onPointerDown={(event) => event.stopPropagation()}
           onKeyDown={(event) => {
+            // Enter may unmount this editor before the window's capture shortcuts run.
+            event.stopPropagation()
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return
             if (event.key === 'Escape') {
               event.preventDefault()
-              event.stopPropagation()
               textOpen.current = false
               setTextBox(null)
-            } else if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+            } else if (event.key === 'Enter' && !event.shiftKey) {
               event.preventDefault()
               finishText(event.currentTarget.value)
             }

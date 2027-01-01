@@ -507,7 +507,7 @@ export function TranslateView() {
           <select
             className="model-select"
             aria-label="当前翻译引擎"
-            title="一键切换传统极速机翻或大模型引擎"
+            title={activeDisplay.label}
             value={encodeTranslatorValue(activeTranslator)}
             onChange={(event) => {
               const parsed = decodeTranslatorValue(event.target.value)
@@ -524,7 +524,7 @@ export function TranslateView() {
             {llmOptions.length > 0 && (
               <optgroup label="大模型">
                 {llmOptions.map((opt) => (
-                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                  <option key={opt.value} value={opt.value} title={opt.label}>{opt.shortLabel}</option>
                 ))}
               </optgroup>
             )}

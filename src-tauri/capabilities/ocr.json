@@ -1,0 +1,5 @@
+{
+  "identifier": "ocr-close",
+  "windows": ["ocr"],
+  "permissions": ["core:window:allow-close"]
+}
