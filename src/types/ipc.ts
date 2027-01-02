@@ -166,6 +166,8 @@ export interface Config {
   systemPrompt?: string
   engines?: TraditionalEngineConfig[]
   activeTranslator?: ActiveTranslator | null
+  captureToolOrder?: string[]
+  annotationToolOrder?: string[]
   bubbleOpacity?: number
   ocrProfile?: OcrProfile
 }
@@ -446,7 +448,7 @@ export interface Commands {
   annotation_set_mode: { input: ModeChange, result: void }
   annotation_capture_with_ink: { input: void, result: Frame }
   config_get: { input: void, result: Config }
-  config_save: { input: Config | { bubbleOpacity: number }, result: void }
+  config_save: { input: Config | Pick<Config, 'bubbleOpacity' | 'captureToolOrder' | 'annotationToolOrder'>, result: void }
   secret_set: { input: Secret, result: void }
   secret_has: { input: ProviderRef, result: boolean }
   secret_delete: { input: ProviderRef, result: void }

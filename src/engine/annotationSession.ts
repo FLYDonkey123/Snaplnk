@@ -1,19 +1,10 @@
+import { ANNOTATION_ORDER, orderedTools, toolAtKey, type DrawId } from './configModel.ts'
 import type { AnnotationEngine } from './annotationEngine'
 import type { AnnotationMode } from '../types/ipc'
 
 export type AnnotationBoardSurface = 'transparent' | 'whiteboard' | 'blackboard'
 
-export type AnnotationDrawTool =
-  | 'select'
-  | 'pen'
-  | 'laser'
-  | 'highlighter'
-  | 'rect'
-  | 'ellipse'
-  | 'line'
-  | 'arrow'
-  | 'text'
-  | 'eraser'
+export type AnnotationDrawTool = DrawId
 
 export interface AnnotationState {
   active: boolean
@@ -62,18 +53,7 @@ export interface AnnotationKeyResult {
   tool?: AnnotationDrawTool
 }
 
-export const ANNOTATION_DRAW_TOOLS: { id: AnnotationDrawTool; label: string; keyHint?: string }[] = [
-  { id: 'select', label: '选择编辑', keyHint: '1' },
-  { id: 'pen', label: '画笔', keyHint: '2' },
-  { id: 'laser', label: '激光笔', keyHint: '3' },
-  { id: 'highlighter', label: '荧光笔', keyHint: '4' },
-  { id: 'rect', label: '矩形', keyHint: '5' },
-  { id: 'ellipse', label: '圆形', keyHint: '6' },
-  { id: 'line', label: '直线', keyHint: '7' },
-  { id: 'arrow', label: '箭头', keyHint: '8' },
-  { id: 'text', label: '文字' },
-  { id: 'eraser', label: '橡皮擦' },
-]
+export const ANNOTATION_DRAW_TOOLS = orderedTools(ANNOTATION_ORDER)
 
 export const ANNOTATION_COLORS = [
   '#e81123',
@@ -175,7 +155,7 @@ export function applyAnnotationAction(
     case 'setMode':
       return {
         state: withEngineSnapshot({ ...state, mode: action.mode }, engine),
-        toast: action.mode === 'draw' ? '批注模式 · 1~8 切工具 / Esc 清屏 / Ctrl+Z 撤销' : '穿透模式 · 鼠标穿透桌面',
+        toast: action.mode === 'draw' ? '批注模式 · 1–9、0 切工具 / Esc 清屏 / Ctrl+Z 撤销' : '穿透模式 · 鼠标穿透桌面',
       }
     case 'setTool':
       return { state: withEngineSnapshot({ ...state, tool: action.tool }, engine), toast: null }
@@ -235,7 +215,7 @@ export function isTargetWindowEvent(eventTargetLabel: string | null | undefined,
 
 /**
  * Keyboard handler strictly scoped to draw mode.
- * In passthrough mode, ALL keys (1~8, Delete, Esc, Ctrl+Z, etc.) are ignored 100%.
+ * In passthrough mode, ALL keys (1–9、0, Delete, Esc, Ctrl+Z, etc.) are ignored 100%.
  */
 export function handleAnnotationKey(
   event: AnnotationKeyEventLike,
@@ -243,6 +223,7 @@ export function handleAnnotationKey(
   engine: AnnotationEngine,
   typing = false,
   selectedId: string | null = null,
+  order: readonly AnnotationDrawTool[] = ANNOTATION_ORDER,
 ): AnnotationKeyResult {
   if (mode !== 'draw' || typing) {
     return { handled: false, kind: null, changed: false }
@@ -258,12 +239,9 @@ export function handleAnnotationKey(
     return { handled: true, kind: 'deleteSelected', changed: engine.removeIds([selectedId]) }
   }
 
-  if (!meta && !alt && event.key >= '1' && event.key <= '8') {
-    const idx = Number(event.key) - 1
-    const picked = ANNOTATION_DRAW_TOOLS[idx]
-    if (picked) {
-      return { handled: true, kind: 'tool', changed: true, tool: picked.id }
-    }
+  const picked = toolAtKey(order, event.key)
+  if (!meta && !alt && picked) {
+    return { handled: true, kind: 'tool', changed: true, tool: picked }
   }
 
   if (!meta) return { handled: false, kind: null, changed: false }

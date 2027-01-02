@@ -844,7 +844,7 @@ export function runEngineSelfCheck(): void {
   assert(hitTest([fittedBlur!, fittedSpot!], 50, 70)?.id === 'b1', 'm2 hitTest hits blur shape')
   assert(hitTest([fittedBlur!, fittedSpot!], 190, 190)?.id === 'sp1', 'm2 hitTest hits spotlight shape')
 
-  // v0.2.0 M2: Annotation draw-mode 1~8 shortcuts & wheel width vs 100% passthrough isolation
+  // v0.2.0 M2: Annotation draw-mode 1–9、0 shortcuts & wheel width vs 100% passthrough isolation
   const keyEngine = new AnnotationEngine()
   keyEngine.bounds = { x: 0, y: 0, width: 1000, height: 800 }
   keyEngine.add(rect('k-rect', 10, 10, 60, 40))
@@ -852,7 +852,7 @@ export function runEngineSelfCheck(): void {
   const passDel = handleAnnotationKey({ key: 'Delete' }, 'passthrough', keyEngine, false, 'k-rect')
   assert(
     passNum.handled === false && passDel.handled === false && keyEngine.items.length === 1,
-    'm2 passthrough mode ignores 1~8 and Delete keys 100%',
+    'm2 passthrough mode ignores 1–9、0 and Delete keys 100%',
   )
   const drawLaserKey = handleAnnotationKey({ key: '3' }, 'draw', keyEngine, false)
   assert(drawLaserKey.handled && drawLaserKey.kind === 'tool' && drawLaserKey.tool === 'laser', 'm2 draw mode key 3 switches to laser')

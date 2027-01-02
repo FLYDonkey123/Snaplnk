@@ -1,3 +1,4 @@
+import { useToolOrders } from '../ipc/config'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { AnnotationToolbarControls } from '../components/AnnotationToolbarControls'
 import { FloatingToolbar } from '../components/FloatingToolbar'
@@ -34,6 +35,7 @@ function viewportSize(): { width: number; height: number } {
 }
 
 export function AnnotationView() {
+  const { annotationToolOrder } = useToolOrders()
   const engineRef = useRef<AnnotationEngine | null>(null)
   if (!engineRef.current) engineRef.current = new AnnotationEngine()
   const engine = engineRef.current
@@ -163,7 +165,7 @@ export function AnnotationView() {
         }
         const next = withEngineSnapshot({ ...stateRef.current, mode }, engine)
         commitState(next, false)
-        notify(mode === 'draw' ? '批注模式 · 1~8 切工具 / Esc 清屏 / Ctrl+Z 撤销' : '穿透模式 · 鼠标穿透桌面')
+        notify(mode === 'draw' ? '批注模式 · 1–9、0 切工具 / Esc 清屏 / Ctrl+Z 撤销' : '穿透模式 · 鼠标穿透桌面')
       },
       onState: (patch) => {
         if (!alive) return
@@ -207,13 +209,15 @@ export function AnnotationView() {
     const onKeyDown = (event: KeyboardEvent) => {
       const typing =
         document.activeElement instanceof HTMLTextAreaElement ||
-        document.activeElement instanceof HTMLInputElement
+        document.activeElement instanceof HTMLInputElement ||
+        (document.activeElement instanceof HTMLElement && document.activeElement.isContentEditable)
       const result = handleAnnotationKey(
         event,
         stateRef.current.mode,
         engine,
         typing,
         selectedShapeIdRef.current,
+        annotationToolOrder,
       )
       if (!result.handled) return
       event.preventDefault()
@@ -264,7 +268,7 @@ export function AnnotationView() {
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('wheel', onWheel)
     }
-  }, [state.mode, engine])
+  }, [state.mode, engine, annotationToolOrder])
 
   async function handlePreviewToggleMode() {
     const nextMode = stateRef.current.mode === 'draw' ? 'passthrough' : 'draw'
@@ -321,7 +325,7 @@ export function AnnotationView() {
               <small>瞬墨 · SnapInk 实时批注 Pro 预览</small>
               <h2>Epic Pen 桌面批注画板</h2>
               <p>
-                当前模式：{isPassthrough ? '穿透模式（100% 穿透，不拦截按键）' : '批注模式（1~8 盲切工具 · Shift 正形 · 滚轮调粗细 · Esc 清屏）'} · 背景：{SURFACE_LABELS[state.surface]}
+                当前模式：{isPassthrough ? '穿透模式（100% 穿透，不拦截按键）' : '批注模式（1–9、0 盲切工具 · Shift 正形 · 滚轮调粗细 · Esc 清屏）'} · 背景：{SURFACE_LABELS[state.surface]}
               </p>
             </div>
           </div>
@@ -356,6 +360,7 @@ export function AnnotationView() {
       {previewMode && (
         <FloatingToolbar storageKey="annotation-preview">
           <AnnotationToolbarControls
+            order={annotationToolOrder}
             state={state}
             busyCapture={capturing}
             onToggleMode={() => void handlePreviewToggleMode()}

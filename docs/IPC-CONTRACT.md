@@ -1,4 +1,4 @@
-# SnapInk 1.0.0 IPC
+# SnapInk 1.1.0 IPC
 
 以 [Tauri 注册表](../src-tauri/src/lib.rs) 和 [Rust 命令实现](../src-tauri/src/ipc/) 为准。通过 `@tauri-apps/api/core` 调用 `invoke("capture_get_monitors")` 或 `invoke("capture_start", { input: { mode: "ocr" } })`。表内只列 input 内部字段，— 代表不传参数或返回 null。问号表示可省略，Rust Option 也接受 null。默认枚举和字段使用 camelCase。旧的 scripts/ipc.mjs 未覆盖所有扩展，不能直接用它覆盖现有类型。
 
@@ -71,7 +71,12 @@ State = `{active:boolean,mode:"draw"|"passthrough",visible:boolean,board:"transp
 
 读取与保存时仅对 api.deepseek.com 将 deepseek-chat、deepseek-reasoner、deepseek-v4-flash 迁移为 deepseek-flash，保留 deepseek-v4-pro。
 
-Models = `{providers:[{id,baseUrl,model,visionModel?:string|null,disableThinking?:boolean,extraBodyJson?:string}],activeId:string|null,visionId?:string|null,targetLanguage,systemPrompt?,engines?:Engine[],activeTranslator?:Translator|null,ocrProfile?:Profile,bubbleOpacity?:number}`。
+工具顺序按字段独立规范化，仅保留合法字符串 ID 首次出现的位置，按默认顺序补齐。旧配置缺字段或值不是数组时使用默认顺序。前十位对应 1–9、0。
+
+- `captureToolOrder` 默认依次为 select、rect、ellipse、line、arrow、pen、highlighter、text、mosaic、blur、spotlight、step、eraser、laser。
+- `annotationToolOrder` 默认依次为 select、pen、laser、highlighter、rect、ellipse、line、arrow、text、eraser。
+
+Models = `{providers:[{id,baseUrl,model,visionModel?:string|null,disableThinking?:boolean,extraBodyJson?:string}],activeId:string|null,visionId?:string|null,targetLanguage,systemPrompt?,engines?:Engine[],activeTranslator?:Translator|null,ocrProfile?:Profile,bubbleOpacity?:number,captureToolOrder?:string[],annotationToolOrder?:string[]}`。
 
 - Engine = `{id,kind:"bing"|"google"|"tencent"|"baidu"|"youdao"|"deepl",enabled:boolean,appId?,region?,customEndpoint?}`。Translator = `{kind:"traditional"|"llm",id}`。Profile 取 `mobile`（默认）或 `server`。引擎和提供方 ID 须唯一。
 - 读取配置会解析有效翻译器，LLM 缺少凭据时优先回退至已启用的 Bing，再选其他可用免密引擎。保存兼容 vlmProviderId、vlmModel。省略引擎、活动翻译器、OCR 档位、视觉字段或提示词时尽量保留旧值，显式 null 清除视觉选择。服务地址须为 HTTPS 或本机 HTTP，不含凭据、查询、片段。LLM 地址自动补齐 /chat/completions。
@@ -80,7 +85,7 @@ Models = `{providers:[{id,baseUrl,model,visionModel?:string|null,disableThinking
 | 命令 | input | 返回及语义 |
 |---|---|---|
 | config_get | — | Models，不含密钥 |
-| config_save | Models 或 `{bubbleOpacity:number}` | 全量保存时省略透明度保留旧值。单字段写入仅更新透明度（40–100 整数，默认 100），更改后广播 `bubble-opacity` 数值事件。 |
+| config_save | Models 或仅含透明度、工具顺序的非空补丁 | 省略的透明度及两套顺序保留原值。透明度（40–100 整数，默认 100）更改后广播 `bubble-opacity`。顺序更改后广播 `toolbar-order`，载荷为两套完整顺序。 |
 | secret_set | {providerId,apiKey} | —，先保存提供方，密钥按 ID 和服务来源存入系统凭据库 |
 | secret_has | {providerId} | boolean |
 | secret_delete | {providerId} | — |

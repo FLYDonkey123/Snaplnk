@@ -43,23 +43,29 @@ console.log('Release YAML, PowerShell syntax, signing order and three negative c
 // Execute the real workflow block with a fake signature and an offline gh stub.
 const prepare = steps.find(s => s.name === 'Prepare release notes and latest.json').run
 const repo = 'https://github.com/example/SnapInk'
-const policy = '[Code signing policy](' + repo + '/blob/v1.0.0/SECURITY.md)'
-const compare = '[Full Changelog](' + repo + '/compare/v0.3.3...v1.0.0)'
+const policy = '[Code signing policy](' + repo + '/blob/v1.1.0/SECURITY.md)'
+const compare = '[Full Changelog](' + repo + '/compare/v1.0.0...v1.1.0)'
 const fixture = mkdtempSync(join(tmpdir(), 'snapink-notes-'))
 const output = join(fixture, 'src-tauri/target/release')
 try {
   mkdirSync(join(output, 'bundle/nsis'), { recursive: true })
-  const installer = join(output, 'bundle/nsis/SnapInk_1.0.0_x64-setup.exe')
+  const installer = join(output, 'bundle/nsis/SnapInk_1.1.0_x64-setup.exe')
   writeFileSync(installer, '')
   writeFileSync(installer + '.sig', 'dGVzdA==')
   writeFileSync(join(fixture, 'blocks.json'), JSON.stringify(blocks))
+  const log = readFileSync('CHANGELOG.md', 'utf8')
+  const current = log.split(/^## /m)[1]
+  assert.match(current, /^\[1\.1\.0\]/)
+  const notes = current.slice(current.indexOf('\n')).trim()
+  assert.ok(notes.includes('工具栏') && notes.includes('数字键'))
   const cases = [
-    ['## [1.0.0] GA\r\n正式版\r\n### More\r\n内容\r\n## [v0.3.3]\r\nold', '正式版\r\n### More\r\n内容\n\n' + compare],
-    ['## [1.0.01]\nwrong\n## [v1.0.0]\nGA\n## [0.3.3]\nold', 'GA\n\n' + compare],
-    ['## [1.0.0]\nfirst', 'first\n\n[Full Changelog](' + repo + '/commits/v1.0.0)'],
-    ['## [1.0.0-rc.1]\nwrong', 'generated'],
-    ['## [1.0.0]\n\n## [0.3.3]\nold', 'generated'],
-    [null, 'SnapInk v1.0.0'],
+    [log, notes + '\n\n' + compare],
+    ['## [1.1.0] GA\r\n正式版\r\n### More\r\n内容\r\n## [v1.0.0]\r\nold', '正式版\r\n### More\r\n内容\n\n' + compare],
+    ['## [1.1.01]\nwrong\n## [v1.1.0]\nGA\n## [1.0.0]\nold', 'GA\n\n' + compare],
+    ['## [1.1.0]\nfirst', 'first\n\n[Full Changelog](' + repo + '/commits/v1.1.0)'],
+    ['## [1.1.0-rc.1]\nwrong', 'generated'],
+    ['## [1.1.0]\n\n## [1.0.0]\nold', 'generated'],
+    [null, 'SnapInk v1.1.0'],
   ]
   writeFileSync(join(fixture, 'cases.json'), JSON.stringify(cases))
   const script = `
@@ -76,12 +82,12 @@ try {
       $json = [IO.File]::ReadAllText("$PWD/$release/latest.json") | ConvertFrom-Json
       if ($body -cne ($case[1] + "\`n\`n${policy}") -or $json.notes -cne $body) { throw "Wrong notes: $body" }
     }
-    Write-Output "PowerShell $($PSVersionTable.PSVersion) workflow syntax and six offline notes cases passed"
+    Write-Output "PowerShell $($PSVersionTable.PSVersion) workflow syntax and seven offline notes cases including the current CHANGELOG passed"
   `
   for (const shell of ['powershell.exe', 'pwsh.exe']) {
     const result = execFileSync(shell, ['-NoProfile', '-Command', script], {
       cwd: fixture, encoding: 'utf8',
-      env: { ...process.env, VERSION: '1.0.0', GITHUB_REF_NAME: 'v1.0.0', GITHUB_REPOSITORY: 'example/SnapInk' },
+      env: { ...process.env, VERSION: '1.1.0', GITHUB_REF_NAME: 'v1.1.0', GITHUB_REPOSITORY: 'example/SnapInk' },
     })
     console.log(result.trim())
   }

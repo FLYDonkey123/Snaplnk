@@ -1,3 +1,5 @@
+import { useToolOrders } from '../ipc/config'
+import { orderedTools, toolAtKey } from '../engine/configModel'
 import { CaptureSession, requireCanvas, type CaptureTicket, type SelectionDrag } from '../engine/captureSession'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { FloatingToolbar, pickVisibleRect, type ToolbarRect } from '../components/FloatingToolbar'
@@ -35,23 +37,6 @@ import { call, errorText, isTauri, onEvent, type CaptureReadyPayload, type Clien
 import { openOcrResult } from '../ipc/ocr'
 import { pngBlob, savePinImage } from '../pins/store'
 import type { CaptureMode, Frame, HistoryItem, LoadedFrameResult, Rect, Target } from '../types/ipc'
-
-const TOOLS: { id: AnnotationTool; label: string; keyHint?: string }[] = [
-  { id: 'select', label: '选择编辑', keyHint: '1' },
-  { id: 'rect', label: '矩形', keyHint: '2' },
-  { id: 'ellipse', label: '圆形', keyHint: '3' },
-  { id: 'line', label: '直线', keyHint: '4' },
-  { id: 'arrow', label: '箭头', keyHint: '5' },
-  { id: 'pen', label: '画笔', keyHint: '6' },
-  { id: 'highlighter', label: '荧光笔', keyHint: '7' },
-  { id: 'text', label: '文字', keyHint: '8' },
-  { id: 'mosaic', label: '马赛克', keyHint: '9' },
-  { id: 'blur', label: '高斯模糊' },
-  { id: 'spotlight', label: '聚光灯' },
-  { id: 'step', label: '序号' },
-  { id: 'eraser', label: '橡皮擦' },
-  { id: 'laser', label: '激光笔' },
-]
 
 const COLORS = ['#e81123', '#ff8c00', '#fce100', '#107c10', '#00b7c3', '#0078d4', '#744da9', '#1b1b1b', '#ffffff']
 const WIDTHS = [2, 4, 8]
@@ -260,6 +245,7 @@ function makePreview(): { frame: Frame; canvas: HTMLCanvasElement; targets: Targ
 }
 
 export function CaptureView() {
+  const { captureToolOrder } = useToolOrders()
   const engineRef = useRef<AnnotationEngine | null>(null)
   if (!engineRef.current) engineRef.current = new AnnotationEngine()
   const engine = engineRef.current
@@ -813,7 +799,7 @@ export function CaptureView() {
     return () => window.removeEventListener('resize', onResize)
   }, [])
 
-  // Keyboard shortcuts: Esc, C (color), Enter (copy), 1-9 (tools), Delete/Backspace (delete selected), Ctrl+Z/Y/C/S
+  // Keyboard shortcuts: Esc, C (color), Enter (copy), 1–9/0 (tools), Delete/Backspace (delete selected), Ctrl+Z/Y/C/S
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const typing = document.activeElement instanceof HTMLTextAreaElement || document.activeElement instanceof HTMLInputElement
@@ -838,7 +824,7 @@ export function CaptureView() {
         void closeRef.current()
         return
       }
-      // Isolate all capture hotkeys (Enter/C/1-9/Delete/Ctrl+C/Ctrl+S) while HistoryDrawer is open
+      // Isolate all capture hotkeys (Enter/C/1–9/0/Delete/Ctrl+C/Ctrl+S) while HistoryDrawer is open
       if (typing || (document.activeElement instanceof HTMLElement && document.activeElement.isContentEditable) || historyOpenRef.current) return
       const meta = event.ctrlKey || event.metaKey
 
@@ -853,18 +839,13 @@ export function CaptureView() {
         return
       }
 
-      // Number keys 1~9 switch annotation tools when selection is active
-      if (!meta && !event.altKey && selectionRef.current && !scrollStateRef.current && !historyOpenRef.current) {
-        if (event.key >= '1' && event.key <= '9') {
-          const idx = Number(event.key) - 1
-          const picked = TOOLS[idx]
-          if (picked) {
-            event.preventDefault()
-            setTool(picked.id)
-            if (picked.id !== 'select') setSelectedShapeId(null)
-            return
-          }
-        }
+      const picked = toolAtKey(captureToolOrder, event.key)
+      if (picked && !meta && !event.altKey && selectionRef.current &&
+          !scrollStateRef.current && scrollOpRef.current === 'idle') {
+        event.preventDefault()
+        setTool(picked)
+        if (picked !== 'select') setSelectedShapeId(null)
+        return
       }
 
       if (!meta && event.key.toLowerCase() === 'c') {
@@ -908,7 +889,7 @@ export function CaptureView() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [engine])
+  }, [engine, captureToolOrder])
 
   // Mouse wheel adjusts stroke width when a selection is active
   useEffect(() => {
@@ -1757,7 +1738,7 @@ export function CaptureView() {
       {selection && !rubber && !scrollState && (
         <FloatingToolbar storageKey="capture" reserveDrawer={historyOpen} anchor={anchor} bounds={activeMonitorRect} visibleRects={visibleMonitorRects}>
           <div className="toolbar-group">
-            {TOOLS.map((item) => (
+            {orderedTools(captureToolOrder).map((item) => (
               <button
                 key={item.id}
                 type="button"

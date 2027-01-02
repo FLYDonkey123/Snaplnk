@@ -1,8 +1,8 @@
 # SnapInk（瞬墨）
 
-Windows x64 上的托盘截屏、批注和翻译工具。**v1.0.0** 首次运行显示三步引导，之后从托盘或快捷键进入各项功能。
+Windows x64 上的托盘截屏、批注和翻译工具。**v1.1.0** 首次运行显示三步引导，之后从托盘或快捷键进入各项功能。
 
-从可信发布方的 GitHub Releases 选择 `SnapInk_1.0.0_x64-setup.exe` 按当前用户安装，或**完整解压** `SnapInk_1.0.0_x64-portable.zip` 后运行 `snapink.exe`。请保留同目录下的 `onnxruntime.dll` 和许可文件。便携版免安装，仍会使用系统应用数据目录和凭据管理器。要保持免安装方式，请下载新版 ZIP 替换程序，内置更新会启动 NSIS 安装器。
+从可信发布方的 GitHub Releases 选择 `SnapInk_1.1.0_x64-setup.exe` 按当前用户安装，或**完整解压** `SnapInk_1.1.0_x64-portable.zip` 后运行 `snapink.exe`。请保留同目录下的 `onnxruntime.dll` 和许可文件。便携版免安装，仍会使用系统应用数据目录和凭据管理器。要保持免安装方式，请下载新版 ZIP 替换程序，内置更新会启动 NSIS 安装器。
 
 ## 系统要求与启动检查
 
@@ -10,13 +10,13 @@ Windows x64 上的托盘截屏、批注和翻译工具。**v1.0.0** 首次运行
 - 本地 OCR 使用 [微软 ONNX Runtime 1.24.2 CPU 版](https://github.com/microsoft/onnxruntime/releases/tag/v1.24.2)，无需 DirectML。若出现加载失败，请从微软[下载并安装或修复 Visual C++ v14 x64](https://aka.ms/vc14/vc_redist.x64.exe)，参见[官方运行库说明](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170)。程序包不捆绑 VC++、DirectML 或 WebView2 运行库。请勿从第三方 DLL 站点补文件。
 - NSIS 安装完成后和两种版本的主程序启动前都会检查环境。仅 OCR 组件不可用时，截图等功能仍可使用。可在程序目录的 PowerShell 执行 `(Start-Process .\snapink.exe -ArgumentList '--check-runtime' -Wait -PassThru).ExitCode` 静默检查。返回 `0` 表示通过，`10` 表示缺少 WebView2，`11` 表示 OCR 组件缺失或摘要不匹配，需完整解压或重装，`12` 表示组件无法加载，需检查系统与微软运行库。
 
-## v1.0.0 正式版
+## v1.1.0 正式版
 
 - **从截取到分享**。按 F1 框选控件或滚动截长图，直接标注、遮盖敏感内容，按 Ctrl+T 将结果贴在桌面。演示时用 Alt+D 在实时画面上批注。
 - **从识字到翻译**。下载模型后，Alt+O 可在本机识字。需要译文时，可选划词、截屏或输入翻译。下文列出了各模式会发送的数据。
 - **按自己的习惯使用**。首次启动可配置快捷键和翻译服务。之后从托盘打开设置，调整模型、气泡透明度或查看离线许可。
 
-本次正式版汇总 v0.1.0 至 v0.3.3 的功能与修复，沿用 v0.3.3 的操作方式。详见[版本记录](CHANGELOG.md)。Windows 签名适用范围见[代码签名政策](SECURITY.md#code-signing-policy)。
+在设置的「工具栏排序」中拖拽工具或点击上移、下移，分别调整截图和屏幕批注顺序。更改自动保存，两栏可各自恢复默认。数字键按当前位序切换，第 11 位起没有数字键。详见[版本记录](CHANGELOG.md)。Windows 签名适用范围见[代码签名政策](SECURITY.md#code-signing-policy)。
 
 ## 快速使用
 
@@ -35,8 +35,8 @@ Windows x64 上的托盘截屏、批注和翻译工具。**v1.0.0** 首次运行
 
 | 场景 | 窗口内操作 |
 |---|---|
-| 截屏 | 1–9 依次选择编辑、矩形、圆形、直线、箭头、画笔、荧光笔、文字、马赛克。C 复制取色值，Enter 或 Ctrl+C 复制选区，Ctrl+S 保存，Esc 取消或退出 |
-| 批注绘制 | 1–8 依次选择编辑、画笔、激光笔、荧光笔、矩形、圆形、直线、箭头。Esc 清屏，穿透模式下键鼠直接交给桌面 |
+| 截屏 | 选区内按 1–9、0 默认依次选择编辑、矩形、圆形、直线、箭头、画笔、荧光笔、文字、马赛克、高斯模糊。C 复制取色值，Enter 或 Ctrl+C 复制选区，Ctrl+S 保存，Esc 取消或退出 |
+| 批注绘制 | 1–9、0 默认依次选择编辑、画笔、激光笔、荧光笔、矩形、圆形、直线、箭头、文字、橡皮擦。Esc 清屏，穿透模式下键鼠直接交给桌面 |
 | 截屏与批注 | 滚轮调整线宽，Delete 或 Backspace 删除选中图元，Ctrl+Z 撤销，Ctrl+Y 或 Ctrl+Shift+Z 重做 |
 
 截图历史可从 F1 截屏界面打开，支持恢复、删除和清空。复制、保存、贴图、滚动拼接等操作可能在本地 `history/` 目录留下 PNG，最多保存 30 条、总计 100 MiB。处理敏感截图后请按需清理。滚动截屏会向选区中心发送滚轮输入，检测到画面静止或达到长图上限后停止。
@@ -103,7 +103,7 @@ npx tauri build --bundles nsis --config src-tauri/tauri.unsigned.conf.json -- --
 | Secret | `TAURI_SIGNING_PRIVATE_KEY` | `snapink.key` 的完整文本 |
 | Secret | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 生成密钥时设置的密码 |
 
-3. 使 `package.json`、`package-lock.json` 的顶层与 `packages[""]`、`src-tauri/Cargo.toml`、两份 Tauri 配置与 Cargo.lock 根包版本一致。前端直接读取 package.json。在 CHANGELOG.md 中用 `## [1.0.0]` 这样的标题记录对应版本，发布时该节正文同时用于 GitHub Release 和 latest.json。CI 和发布流程均执行 `scripts/check-release.mjs` 核对版本和随包许可。确认仓库已启用 Issues，默认分支包含 [.github/ISSUE_TEMPLATE](.github/ISSUE_TEMPLATE) 的两份表单。提交并推送代码，再推送匹配标签，如 `git tag v1.0.0` 和 `git push origin v1.0.0`。仓库须允许 Actions 写入 Releases。
+3. 使 `package.json`、`package-lock.json` 的顶层与 `packages[""]`、`src-tauri/Cargo.toml`、两份 Tauri 配置与 Cargo.lock 根包版本一致。前端直接读取 package.json。在 CHANGELOG.md 中用 `## [1.1.0]` 这样的标题记录对应版本，发布时该节正文同时用于 GitHub Release 和 latest.json。CI 和发布流程均执行 `scripts/check-release.mjs` 核对版本和随包许可。确认仓库已启用 Issues，默认分支包含 [.github/ISSUE_TEMPLATE](.github/ISSUE_TEMPLATE) 的两份表单。提交并推送代码，再推送匹配标签，如 `git tag v1.1.0` 和 `git push origin v1.1.0`。仓库须允许 Actions 写入 Releases。
 4. [release.yml](.github/workflows/release.yml) 在 Windows x64 上检查版本、Rust 许可、TypeScript、前端构建、Rust 格式与测试。随后 Tauri CLI 构建 NSIS，Tauri CLI 为安装包签名。流水线限制安装包不超过 10 MiB，生成 ZIP 与 `latest.json`，用所配公钥验证安装包和签名中的版本，再将安装包、`.sig`、便携 ZIP、清单一并发布。预发布标签不会替换稳定版更新源。
 
 Actions 自动注入当前 `github.repository`，不会加载本地无签名发行配置。本地可信构建可在编译前设置 `$env:SNAPINK_GITHUB_REPO = 'owner/repo'`，或在 [tauri.conf.json](src-tauri/tauri.conf.json) 指定完整的 GitHub Releases 更新清单端点。`plugins.updater.pubkey` 默认为空，构建变量 `SNAPINK_UPDATER_PUBKEY` 可覆写该槽位。仓库与公钥均在编译时确定，启动时的环境变量不能改写。`requireSignedVersion` 要求签名绑定发布版本。

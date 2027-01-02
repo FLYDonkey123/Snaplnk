@@ -1,3 +1,4 @@
+import { useToolOrders } from '../ipc/config'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { AnnotationToolbarControls } from '../components/AnnotationToolbarControls'
 import { FloatingToolbar, type ToolbarOrientation } from '../components/FloatingToolbar'
@@ -24,6 +25,7 @@ import { errorText, isTauri } from '../ipc/client'
 const RESIZE_DEBOUNCE_MS = 32
 
 export function AnnotationToolbarView() {
+  const { annotationToolOrder } = useToolOrders()
   const [state, setState] = useState<AnnotationState>(() => ({ ...DEFAULT_ANNOTATION_STATE }))
   const [orientation, setOrientation] = useState<ToolbarOrientation>('horizontal')
   const [capturing, setCapturing] = useState(false)
@@ -215,6 +217,7 @@ export function AnnotationToolbarView() {
         onOrientationChange={setOrientation}
       >
         <AnnotationToolbarControls
+          order={annotationToolOrder}
           state={state}
           busyCapture={capturing}
           onToggleMode={() => void handleToggleMode()}

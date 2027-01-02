@@ -1,15 +1,17 @@
 import {
   ANNOTATION_COLORS,
-  ANNOTATION_DRAW_TOOLS,
+  type AnnotationDrawTool,
   ANNOTATION_WIDTHS,
   SURFACE_LABELS,
   type AnnotationAction,
   type AnnotationState,
 } from '../engine/annotationSession'
+import { orderedTools } from '../engine/configModel'
 import { ToolIcon } from './icons'
 
 export function AnnotationToolbarControls({
   state,
+  order,
   busyCapture = false,
   onToggleMode,
   onAction,
@@ -17,6 +19,7 @@ export function AnnotationToolbarControls({
   onExit,
 }: {
   state: AnnotationState
+  order: readonly AnnotationDrawTool[]
   busyCapture?: boolean
   onToggleMode: () => void
   onAction: (action: AnnotationAction) => void
@@ -43,7 +46,7 @@ export function AnnotationToolbarControls({
 
         <span className="bar-sep" />
 
-        {ANNOTATION_DRAW_TOOLS.map((item) => (
+        {orderedTools(order).map((item) => (
           <button
             key={item.id}
             type="button"

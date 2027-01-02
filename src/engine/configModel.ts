@@ -12,6 +12,44 @@ import type {
   TranslatorKind,
 } from '../types/ipc'
 
+export const CAPTURE_ORDER = [
+  'select', 'rect', 'ellipse', 'line', 'arrow', 'pen', 'highlighter', 'text',
+  'mosaic', 'blur', 'spotlight', 'step', 'eraser', 'laser',
+] as const
+export const ANNOTATION_ORDER = [
+  'select', 'pen', 'laser', 'highlighter', 'rect', 'ellipse', 'line', 'arrow', 'text', 'eraser',
+] as const
+export type CaptureId = typeof CAPTURE_ORDER[number]
+export type DrawId = typeof ANNOTATION_ORDER[number]
+export const TOOL_LABELS: Record<CaptureId, string> = {
+  select: '选择编辑', rect: '矩形', ellipse: '圆形', line: '直线', arrow: '箭头',
+  pen: '画笔', highlighter: '荧光笔', text: '文字', mosaic: '马赛克', blur: '高斯模糊',
+  spotlight: '聚光灯', step: '序号', eraser: '橡皮擦', laser: '激光笔',
+}
+
+export function normalizeToolOrder<T extends string>(raw: unknown, defaults: readonly T[]): T[] {
+  const valid = new Set<unknown>(defaults)
+  const ids = Array.isArray(raw) ? raw.filter((id): id is T => valid.has(id)) : []
+  return [...new Set([...ids, ...defaults])]
+}
+
+export function normalizeOrders(raw?: Partial<Config> | null) {
+  return {
+    captureToolOrder: normalizeToolOrder(raw?.captureToolOrder, CAPTURE_ORDER),
+    annotationToolOrder: normalizeToolOrder(raw?.annotationToolOrder, ANNOTATION_ORDER),
+  }
+}
+export type ToolOrders = ReturnType<typeof normalizeOrders>
+
+const digits = '1234567890'
+export function toolAtKey<T>(order: readonly T[], key: string): T | undefined {
+  return key.length === 1 ? order[digits.indexOf(key)] : undefined
+}
+
+export function orderedTools<T extends CaptureId>(order: readonly T[]) {
+  return order.map((id, index) => ({ id, label: TOOL_LABELS[id], keyHint: digits[index] }))
+}
+
 export type ThemeMode = 'system' | 'light' | 'dark'
 export type { ActiveTranslator, OcrProfile, TraditionalEngineConfig, TraditionalEngineId, TranslatorKind }
 
@@ -28,6 +66,8 @@ export interface AppConfig extends Omit<Config, 'providers' | 'engines' | 'activ
   engines: TraditionalEngineConfig[]
   activeTranslator: ActiveTranslator | null
   ocrProfile: OcrProfile
+  captureToolOrder: CaptureId[]
+  annotationToolOrder: DrawId[]
 }
 
 export interface AppSettings extends Settings {
@@ -405,6 +445,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   systemPrompt: '',
   engines: structuredClone(DEFAULT_TRADITIONAL_ENGINES),
   activeTranslator: { ...DEFAULT_ACTIVE_TRANSLATOR },
+  ...normalizeOrders(),
   bubbleOpacity: 100,
   ocrProfile: 'mobile',
 }

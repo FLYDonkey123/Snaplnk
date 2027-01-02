@@ -25,6 +25,16 @@ pub struct Models {
     pub ocr_profile: OcrProfile,
     #[serde(default = "full_opacity")]
     pub bubble_opacity: u8,
+    #[serde(
+        default = "annotation_tool_order",
+        deserialize_with = "read_annotation_tool_order"
+    )]
+    pub annotation_tool_order: Vec<String>,
+    #[serde(
+        default = "capture_tool_order",
+        deserialize_with = "read_capture_tool_order"
+    )]
+    pub capture_tool_order: Vec<String>,
     #[serde(default = "presets")]
     pub engines: Vec<TranslatorEngineConfig>,
     #[serde(default)]
@@ -57,6 +67,76 @@ impl Default for ActiveTranslator {
         }
     }
 }
+const CAPTURE_TOOLS: &[&str] = &[
+    "select",
+    "rect",
+    "ellipse",
+    "line",
+    "arrow",
+    "pen",
+    "highlighter",
+    "text",
+    "mosaic",
+    "blur",
+    "spotlight",
+    "step",
+    "eraser",
+    "laser",
+];
+const ANNOTATION_TOOLS: &[&str] = &[
+    "select",
+    "pen",
+    "laser",
+    "highlighter",
+    "rect",
+    "ellipse",
+    "line",
+    "arrow",
+    "text",
+    "eraser",
+];
+
+fn tool_order(value: serde_json::Value, defaults: &[&str]) -> Vec<String> {
+    let mut result = Vec::with_capacity(defaults.len());
+    let ids = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str());
+    for id in ids.chain(defaults.iter().copied()) {
+        if defaults.contains(&id) && !result.iter().any(|s| s == id) {
+            result.push(id.to_owned());
+        }
+    }
+    result
+}
+
+fn capture_tool_order() -> Vec<String> {
+    tool_order(serde_json::Value::Null, CAPTURE_TOOLS)
+}
+
+fn read_capture_tool_order<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<String>, D::Error> {
+    Ok(tool_order(
+        serde_json::Value::deserialize(d)?,
+        CAPTURE_TOOLS,
+    ))
+}
+
+fn annotation_tool_order() -> Vec<String> {
+    tool_order(serde_json::Value::Null, ANNOTATION_TOOLS)
+}
+
+fn read_annotation_tool_order<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<String>, D::Error> {
+    Ok(tool_order(
+        serde_json::Value::deserialize(d)?,
+        ANNOTATION_TOOLS,
+    ))
+}
+
 fn full_opacity() -> u8 {
     100
 }
@@ -195,6 +275,8 @@ impl Default for Models {
         Self {
             ocr_profile: OcrProfile::default(),
             bubble_opacity: full_opacity(),
+            annotation_tool_order: annotation_tool_order(),
+            capture_tool_order: capture_tool_order(),
             engines: crate::translators::presets(),
             active_translator: Some(ActiveTranslator::default()),
             providers: presets

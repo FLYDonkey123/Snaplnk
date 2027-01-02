@@ -1,7 +1,8 @@
+import { useEffect, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import {
-  DEFAULT_CONFIG, canonicalModel, normalizeBubbleOpacity,
+  normalizeOrders, type ToolOrders, DEFAULT_CONFIG, canonicalModel, normalizeBubbleOpacity,
   extraError,
   extractOrigin,
   getTraditionalPreset,
@@ -73,6 +74,7 @@ function normalizeConfig(raw: Partial<AppConfig> | null | undefined): AppConfig 
     systemPrompt: raw?.systemPrompt ?? '',
     engines,
     activeTranslator,
+    ...normalizeOrders(raw),
     bubbleOpacity: normalizeBubbleOpacity(raw?.bubbleOpacity),
     ocrProfile: raw?.ocrProfile === 'server' ? 'server' : 'mobile',
   }
@@ -113,7 +115,9 @@ export async function saveConfig(config: AppConfig): Promise<void> {
     engines,
     activeTranslator: config.activeTranslator ?? null,
   })
-  const payload: AppConfig = {
+  // Independent toolbar preferences have their own partial writes. A translator
+  // window may still hold the order from before a settings change.
+  const payload: Omit<AppConfig, keyof ToolOrders> = {
     providers,
     activeId: config.activeId ?? null,
     targetLanguage: config.targetLanguage,
@@ -124,10 +128,45 @@ export async function saveConfig(config: AppConfig): Promise<void> {
     ocrProfile: config.ocrProfile === 'server' ? 'server' : 'mobile',
   }
   if (!isTauri()) {
-    writeJson(PREVIEW_CONFIG_KEY, { ...payload, bubbleOpacity: (await getConfig()).bubbleOpacity })
+    writeJson(PREVIEW_CONFIG_KEY, { ...readJson(PREVIEW_CONFIG_KEY, DEFAULT_CONFIG), ...payload })
     return
   }
   await invoke<void>('config_save', { input: payload })
+}
+
+export async function saveToolOrder<K extends keyof ToolOrders>(key: K, order: ToolOrders[K]) {
+  const input = { [key]: normalizeOrders({ [key]: order })[key] }
+  if (isTauri()) return invoke<void>('config_save', { input })
+  writeJson(PREVIEW_CONFIG_KEY, { ...readJson(PREVIEW_CONFIG_KEY, DEFAULT_CONFIG), ...input })
+}
+
+export function useToolOrders() {
+  const [orders, setOrders] = useState(() => normalizeOrders())
+  useEffect(() => {
+    let disposed = false
+    let revision = 0
+    const apply = (value: ToolOrders) => {
+      revision++
+      if (!disposed) setOrders(normalizeOrders(value))
+    }
+    const refresh = async () => {
+      const before = revision
+      const config = await getConfig()
+      if (revision === before) apply(config)
+    }
+    const storage = (e: StorageEvent) => {
+      if (e.key === PREVIEW_CONFIG_KEY || e.key === null) void refresh()
+    }
+    const off = isTauri() ? listen<ToolOrders>('toolbar-order', e => apply(e.payload)) : null
+    if (!off) window.addEventListener('storage', storage)
+    void Promise.resolve(off).catch(() => {}).then(refresh).catch(() => {})
+    return () => {
+      disposed = true
+      window.removeEventListener('storage', storage)
+      void off?.then(remove => remove()).catch(() => {})
+    }
+  }, [])
+  return orders
 }
 
 export async function saveBubbleOpacity(value: number) {

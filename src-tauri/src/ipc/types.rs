@@ -182,6 +182,10 @@ pub struct Provider {
 pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ocr_profile: Option<OcrProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotation_tool_order: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_tool_order: Option<Vec<String>>,
     pub providers: Vec<Provider>,
     pub active_id: Option<String>,
     pub target_language: String,

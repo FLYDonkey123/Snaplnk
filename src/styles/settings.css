@@ -1200,3 +1200,35 @@
 .license-dialog .about-text { margin-top: 12px; max-height: 62vh; }
 .license-dialog .btn:last-child { margin-left: auto; }
 .about-title button.badge { cursor: pointer; }
+
+.order-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 272px), 1fr));
+  gap: 20px;
+  margin-top: 12px;
+}
+.order-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px;
+  border-bottom: 1px solid var(--stroke);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+.order-row[data-target="true"] {
+  background: var(--accent-soft);
+  outline: 1px solid var(--accent);
+}
+.order-row kbd {
+  text-align: center;
+  width: 22px;
+  line-height: 21px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 5px;
+}
+.order-row svg { width: 16px; height: 16px; }
+.order-name { flex: 1; font-size: 13px; }
+.order-list .btn { padding: 4px 7px; min-height: 26px; font-size: 12px; }

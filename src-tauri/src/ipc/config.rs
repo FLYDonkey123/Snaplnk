@@ -78,8 +78,19 @@ pub async fn config_save(app: AppHandle, input: serde_json::Value) -> Reply<()> 
         let mut next = data.clone();
         next.config = merge_config(&data.config, input)?;
         let changed = next.config.ocr_profile != data.config.ocr_profile;
+        let orders_changed = next.config.capture_tool_order != data.config.capture_tool_order
+            || next.config.annotation_tool_order != data.config.annotation_tool_order;
         let opacity_changed = next.config.bubble_opacity != data.config.bubble_opacity;
         save(&store, &mut data, next)?;
+        if orders_changed {
+            let _ = app.emit(
+                "toolbar-order",
+                serde_json::json!({
+                    "captureToolOrder": data.config.capture_tool_order,
+                    "annotationToolOrder": data.config.annotation_tool_order,
+                }),
+            );
+        }
         if opacity_changed {
             let _ = app.emit("bubble-opacity", data.config.bubble_opacity);
         }
@@ -96,19 +107,33 @@ pub async fn config_save(app: AppHandle, input: serde_json::Value) -> Reply<()> 
 // v1 clients only know providers, activeId and targetLanguage. Explicit null
 // clears the vision slot; omission preserves it unless its provider was removed.
 fn merge_config(old: &Models, input: serde_json::Value) -> Reply<Models> {
-    // Slider writes do not carry unrelated drafts or stale translator settings.
-    if input
-        .as_object()
-        .is_some_and(|obj| obj.len() == 1 && obj.contains_key("bubbleOpacity"))
-    {
-        let mut next = old.clone();
-        next.bubble_opacity = serde_json::from_value(input["bubbleOpacity"].clone())
-            .map_err(|_| invalid("透明度无效"))?;
+    // Independent preferences never carry stale provider drafts.
+    if let Some(fields) = input.as_object().filter(|fields| {
+        !fields.is_empty()
+            && fields.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "bubbleOpacity" | "captureToolOrder" | "annotationToolOrder"
+                )
+            })
+    }) {
+        let mut raw = serde_json::to_value(old).map_err(|_| invalid("配置格式无效"))?;
+        for (key, value) in fields {
+            raw[key] = value.clone();
+        }
+        let mut next: Models = serde_json::from_value(raw).map_err(|_| invalid("配置格式无效"))?;
         next.normalize();
         return Ok(next);
     }
     let mut next: Models =
         serde_json::from_value(input.clone()).map_err(|_| invalid("模型配置格式无效"))?;
+    if input.get("captureToolOrder").is_none() {
+        next.capture_tool_order.clone_from(&old.capture_tool_order);
+    }
+    if input.get("annotationToolOrder").is_none() {
+        next.annotation_tool_order
+            .clone_from(&old.annotation_tool_order);
+    }
     if input.get("bubbleOpacity").is_none() {
         next.bubble_opacity = old.bubble_opacity;
     }
@@ -771,6 +796,66 @@ mod tests {
         assert_eq!(partial.providers.len(), old.providers.len());
         raw["bubbleOpacity"] = 12.into();
         assert_eq!(merge_config(&old, raw).ok().unwrap().bubble_opacity, 40);
+    }
+    #[test]
+    fn independent_toolbar_orders_migrate_and_round_trip() {
+        let old = Models::default();
+        let mut legacy = serde_json::to_value(&old).unwrap();
+        for key in ["captureToolOrder", "annotationToolOrder", "bubbleOpacity"] {
+            legacy.as_object_mut().unwrap().remove(key);
+        }
+        let default: Models = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(default.capture_tool_order.len(), 14);
+        assert_eq!(default.annotation_tool_order.len(), 10);
+        let first = merge_config(
+            &old,
+            serde_json::json!({"captureToolOrder":["laser","laser",null,1,"bad","pen"]}),
+        )
+        .ok()
+        .unwrap();
+        let patch = serde_json::json!({"annotationToolOrder":["blur","eraser","eraser"],"bubbleOpacity":78});
+        let second = merge_config(&first, patch).ok().unwrap();
+        let saved = merge_config(&second, legacy).ok().unwrap();
+        assert_eq!(
+            saved.capture_tool_order,
+            [
+                "laser",
+                "pen",
+                "select",
+                "rect",
+                "ellipse",
+                "line",
+                "arrow",
+                "highlighter",
+                "text",
+                "mosaic",
+                "blur",
+                "spotlight",
+                "step",
+                "eraser"
+            ]
+        );
+        assert_eq!(
+            saved.annotation_tool_order,
+            [
+                "eraser",
+                "select",
+                "pen",
+                "laser",
+                "highlighter",
+                "rect",
+                "ellipse",
+                "line",
+                "arrow",
+                "text"
+            ]
+        );
+        assert_eq!(saved.bubble_opacity, 78);
+        let reset = merge_config(&saved, serde_json::json!({"annotationToolOrder":"laser"}))
+            .ok()
+            .unwrap();
+        assert_eq!(reset.annotation_tool_order, default.annotation_tool_order);
+        assert_eq!(reset.capture_tool_order, saved.capture_tool_order);
     }
     #[test]
     fn legacy_save_preserves_active_ocr_profile() {

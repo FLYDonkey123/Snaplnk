@@ -2,6 +2,7 @@ import { useShortcutRecorder } from '../components/useShortcutRecorder'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { AboutSettings } from '../components/AboutSettings'
 import { OnboardingModal } from '../components/OnboardingModal'
+import { orderedTools, type CaptureId, type ToolOrders } from '../engine/configModel'
 import { ToolIcon } from '../components/icons'
 import {
   ACTION_META,
@@ -61,7 +62,7 @@ import {
   getConfig,
   getSettings,
   hasSecret,
-  saveConfig, saveBubbleOpacity,
+  saveConfig, saveBubbleOpacity, saveToolOrder,
   setAutostart,
   setSecret,
   subscribeSettingsEvents,
@@ -88,7 +89,76 @@ interface TestResult {
   message?: string
 }
 
+function OrderList<T extends CaptureId>({ title, order, defaults, onChange }: {
+  title: string
+  order: T[]
+  defaults: T[]
+  onChange: (order: T[]) => void
+}) {
+  const [target, setTarget] = useState<number | null>(null)
+  function move(from: number, to: number) {
+    if (to === from || to < 0 || to >= order.length) return
+    const next = [...order]
+    next.splice(to, 0, ...next.splice(from, 1))
+    onChange(next)
+  }
+
+  // Pointer capture also works when WebView2 intercepts native HTML file drops.
+  function destination(list: HTMLElement, x: number, y: number) {
+    const row = document.elementFromPoint(x, y)?.closest<HTMLElement>('[data-position]')
+    return row && list.contains(row) ? Number(row.dataset.position) : null
+  }
+
+  return (
+    <div className="order-list" role="group" aria-label={title}>
+      <div className="card-title-row">
+        <strong>{title}</strong>
+        <button type="button" className="btn" onClick={() => onChange([...defaults])}>恢复默认</button>
+      </div>
+      {orderedTools(order).map(({ id, label, keyHint }, i) => (
+        <div key={id} className="order-row" data-position={i} data-tool={id}
+          data-target={target === i}
+          onPointerDown={e => {
+            if (e.button !== 0 || (e.target as Element).closest('button')) return
+            e.currentTarget.setPointerCapture(e.pointerId)
+          }}
+          onPointerMove={e => {
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              setTarget(destination(e.currentTarget.parentElement!, e.clientX, e.clientY))
+            }
+          }}
+          onPointerUp={e => {
+            if (!e.currentTarget.hasPointerCapture(e.pointerId)) return
+            const to = destination(e.currentTarget.parentElement!, e.clientX, e.clientY)
+            setTarget(null)
+            if (to !== null) move(i, to)
+          }}
+          onLostPointerCapture={() => setTarget(null)}>
+          <span aria-hidden="true">⠿</span>
+          <kbd title={keyHint || '无数字键'}>{keyHint || '—'}</kbd>
+          <ToolIcon name={id} />
+          <span className="order-name">{label}</span>
+          <button type="button" className="btn" disabled={!i} aria-label={label + '上移'}
+            onClick={() => move(i, i - 1)}>上移</button>
+          <button type="button" className="btn" disabled={i === order.length - 1} aria-label={label + '下移'}
+            onClick={() => move(i, i + 1)}>下移</button>
+        </div>
+      ))}
+    </div>
+  )
+}
+
 export function SettingsView() {
+  const orderWrites = useRef(Promise.resolve())
+  function changeOrder<K extends keyof ToolOrders>(key: K, order: ToolOrders[K]) {
+    setConfig(prev => ({ ...prev, [key]: order }))
+    orderWrites.current = orderWrites.current.then(() => saveToolOrder(key, order)).catch(async error => {
+      notify('保存工具顺序失败：' + errorText(error))
+      const saved = await getConfig().catch(() => null)
+      if (saved) setConfig(prev => prev[key] === order ? { ...prev, [key]: saved[key] } : prev)
+    })
+  }
+
   const opacityWrites = useRef(Promise.resolve())
   const [tab, setTab] = useState<NavTab>('models')
   const mainRef = useRef<HTMLElement>(null)
@@ -211,6 +281,8 @@ export function SettingsView() {
           systemPrompt: loadedConfig.systemPrompt ?? '',
           engines,
           activeTranslator: loadedConfig.activeTranslator ?? null,
+          captureToolOrder: loadedConfig.captureToolOrder,
+          annotationToolOrder: loadedConfig.annotationToolOrder,
           bubbleOpacity: loadedConfig.bubbleOpacity,
           ocrProfile: normalizeOcrProfile(loadedConfig.ocrProfile),
         }
@@ -1529,6 +1601,18 @@ export function SettingsView() {
                   }} />
                 <output>{config.bubbleOpacity ?? 100}%</output>
               </label>
+            </section>
+            <section className="settings-card glass">
+              <div className="card-title-row">
+                <h3 className="card-title">工具栏排序</h3>
+              </div>
+              <p className="field-hint">拖拽工具或点击上移、下移，自动保存。前十位对应 1–9、0，— 表示无数字键。</p>
+              <div className="order-columns">
+                <OrderList title="截图工具栏" order={config.captureToolOrder}
+                  defaults={DEFAULT_CONFIG.captureToolOrder} onChange={order => changeOrder('captureToolOrder', order)} />
+                <OrderList title="屏幕批注工具栏" order={config.annotationToolOrder}
+                  defaults={DEFAULT_CONFIG.annotationToolOrder} onChange={order => changeOrder('annotationToolOrder', order)} />
+              </div>
             </section>
             <section className="settings-card glass">
               <div className="card-title-row">
