@@ -1,4 +1,6 @@
-import { readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import { parse } from 'yaml'
@@ -35,8 +37,54 @@ execFileSync('pwsh', ['-NoProfile', '-Command', `
   foreach ($script in (Get-ChildItem scripts/*.ps1)) {
     [void][scriptblock]::Create([IO.File]::ReadAllText($script.FullName))
   }
-  foreach ($block in ([Console]::In.ReadToEnd() | ConvertFrom-Json)) {
-    [void][scriptblock]::Create($block)
-  }
-`], { input: JSON.stringify(blocks) })
+`])
 console.log('Release YAML, PowerShell syntax, signing order and three negative cases passed')
+
+// Execute the real workflow block with a fake signature and an offline gh stub.
+const prepare = steps.find(s => s.name === 'Prepare release notes and latest.json').run
+const repo = 'https://github.com/example/SnapInk'
+const policy = '[Code signing policy](' + repo + '/blob/v1.0.0/SECURITY.md)'
+const compare = '[Full Changelog](' + repo + '/compare/v0.3.3...v1.0.0)'
+const fixture = mkdtempSync(join(tmpdir(), 'snapink-notes-'))
+const output = join(fixture, 'src-tauri/target/release')
+try {
+  mkdirSync(join(output, 'bundle/nsis'), { recursive: true })
+  const installer = join(output, 'bundle/nsis/SnapInk_1.0.0_x64-setup.exe')
+  writeFileSync(installer, '')
+  writeFileSync(installer + '.sig', 'dGVzdA==')
+  writeFileSync(join(fixture, 'blocks.json'), JSON.stringify(blocks))
+  const cases = [
+    ['## [1.0.0] GA\r\n正式版\r\n### More\r\n内容\r\n## [v0.3.3]\r\nold', '正式版\r\n### More\r\n内容\n\n' + compare],
+    ['## [1.0.01]\nwrong\n## [v1.0.0]\nGA\n## [0.3.3]\nold', 'GA\n\n' + compare],
+    ['## [1.0.0]\nfirst', 'first\n\n[Full Changelog](' + repo + '/commits/v1.0.0)'],
+    ['## [1.0.0-rc.1]\nwrong', 'generated'],
+    ['## [1.0.0]\n\n## [0.3.3]\nold', 'generated'],
+    [null, 'SnapInk v1.0.0'],
+  ]
+  writeFileSync(join(fixture, 'cases.json'), JSON.stringify(cases))
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    function gh { $global:LASTEXITCODE = 0; if ($null -ne $case[0]) { 'generated' } }
+    foreach ($block in ([IO.File]::ReadAllText("$PWD/blocks.json") | ConvertFrom-Json)) {
+      [void][scriptblock]::Create($block)
+    }
+    foreach ($case in ([IO.File]::ReadAllText("$PWD/cases.json") | ConvertFrom-Json)) {
+      if ($null -eq $case[0]) { Remove-Item -LiteralPath CHANGELOG.md }
+      else { [IO.File]::WriteAllText("$PWD/CHANGELOG.md", $case[0]) }
+      ${prepare}
+      $body = [IO.File]::ReadAllText("$PWD/$release/notes.md")
+      $json = [IO.File]::ReadAllText("$PWD/$release/latest.json") | ConvertFrom-Json
+      if ($body -cne ($case[1] + "\`n\`n${policy}") -or $json.notes -cne $body) { throw "Wrong notes: $body" }
+    }
+    Write-Output "PowerShell $($PSVersionTable.PSVersion) workflow syntax and six offline notes cases passed"
+  `
+  for (const shell of ['powershell.exe', 'pwsh.exe']) {
+    const result = execFileSync(shell, ['-NoProfile', '-Command', script], {
+      cwd: fixture, encoding: 'utf8',
+      env: { ...process.env, VERSION: '1.0.0', GITHUB_REF_NAME: 'v1.0.0', GITHUB_REPOSITORY: 'example/SnapInk' },
+    })
+    console.log(result.trim())
+  }
+} finally {
+  rmSync(fixture, { recursive: true, force: true })
+}

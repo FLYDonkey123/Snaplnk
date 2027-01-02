@@ -1,4 +1,4 @@
-# SnapInk 0.3.3 IPC
+# SnapInk 1.0.0 IPC
 
 以 [Tauri 注册表](../src-tauri/src/lib.rs) 和 [Rust 命令实现](../src-tauri/src/ipc/) 为准。通过 `@tauri-apps/api/core` 调用 `invoke("capture_get_monitors")` 或 `invoke("capture_start", { input: { mode: "ocr" } })`。表内只列 input 内部字段，— 代表不传参数或返回 null。问号表示可省略，Rust Option 也接受 null。默认枚举和字段使用 camelCase。旧的 scripts/ipc.mjs 未覆盖所有扩展，不能直接用它覆盖现有类型。
 

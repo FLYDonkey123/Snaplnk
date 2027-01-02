@@ -186,13 +186,39 @@ jobs:
           $signature = [IO.File]::ReadAllText("$($installer.FullName).sig").Trim()
           if (!$signature -or $signature -match '\s') { throw 'Expected a single nonempty updater signature' }
           [void][Convert]::FromBase64String($signature)
-          $notes = gh api --method POST "repos/$env:GITHUB_REPOSITORY/releases/generate-notes" -f "tag_name=$env:GITHUB_REF_NAME" --jq .body
-          if ($LASTEXITCODE) { throw 'Could not generate release notes' }
-          # Empty first-release notes must still produce a notes file and a JSON string.
-          $notes = ($notes -join [Environment]::NewLine).Trim()
-          if (!$notes) { $notes = "SnapInk $env:GITHUB_REF_NAME" }
+          # Sections are newest first. The next release heading supplies the comparison tag.
+          $notes = ''
+          $repo = "https://github.com/$env:GITHUB_REPOSITORY"
+          if (Test-Path -LiteralPath CHANGELOG.md -PathType Leaf) {
+            $log = [IO.File]::ReadAllText("$PWD/CHANGELOG.md")
+            $sections = [regex]::Matches($log, '(?m)^##[ \t]+\[v?([^\]\r\n]+)\][^\r\n]*')
+            for ($i = 0; $i -lt $sections.Count; $i++) {
+              $heading = $sections[$i]
+              if ($heading.Groups[1].Value -cne $env:VERSION) { continue }
+              $start = $heading.Index + $heading.Length
+              $end = $log.Length
+              if ($i + 1 -lt $sections.Count) { $end = $sections[$i + 1].Index }
+              $notes = $log.Substring($start, $end - $start).Trim()
+              if ($notes) {
+                $url = "$repo/commits/$env:GITHUB_REF_NAME"
+                if ($i + 1 -lt $sections.Count) {
+                  $previous = $sections[$i + 1].Groups[1].Value
+                  $url = "$repo/compare/v${previous}...$env:GITHUB_REF_NAME"
+                }
+                $notes += "`n`n[Full Changelog]($url)"
+              }
+              break
+            }
+          }
+          if (!$notes) {
+            $generated = gh api --method POST "repos/$env:GITHUB_REPOSITORY/releases/generate-notes" -f "tag_name=$env:GITHUB_REF_NAME" --jq .body
+            if ($LASTEXITCODE) { throw 'Could not generate release notes' }
+            $notes = ($generated -join [Environment]::NewLine).Trim()
+            if (!$notes) { $notes = "SnapInk $env:GITHUB_REF_NAME" }
+          }
           $notes += "`n`n[Code signing policy](https://github.com/$env:GITHUB_REPOSITORY/blob/$env:GITHUB_REF_NAME/SECURITY.md)"
-          Set-Content -LiteralPath "$release/notes.md" -Value $notes -Encoding utf8NoBOM
+          $utf8 = [Text.UTF8Encoding]::new($false)
+          [IO.File]::WriteAllText("$PWD/$release/notes.md", $notes, $utf8)
           $manifest = @{
             version = $env:VERSION
             notes = $notes
@@ -204,7 +230,7 @@ jobs:
               }
             }
           }
-          $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath "$release/latest.json" -Encoding utf8NoBOM
+          [IO.File]::WriteAllText("$PWD/$release/latest.json", ($manifest | ConvertTo-Json -Depth 5), $utf8)
       - name: Verify the final bytes, update manifest and signed version
         shell: pwsh
         env:
